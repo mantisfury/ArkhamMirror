@@ -42,7 +42,7 @@ SELECT id, name FROM public.arkham_packets WHERE tenant_id IS NULL;
 Use the recovery script below from the repository root after verifying one record. Substitute its actual kind, record ID and destination tenant UUID. Valid kinds are `letter`, `letter_template`, `report`, `report_template`, `report_schedule` and `packet`. For a held letter, inspect its stored body, metadata, recipient and source before running the script. Running it for a letter explicitly approves the text for that organization, including when the letter already has the correct owner.
 
 ```sh
-psql -v kind=letter -v record_id=RECORD_ID -v tenant_id=TENANT_UUID -f migrations/recover_document_owner.sql
+psql -v kind=letter -v record_id=RECORD_ID -v tenant_id=TENANT_UUID -f scripts/recover_document_owner.sql
 ```
 
 Recover a linked local template before its letter or report schedule. The script stops on conflicting ownership or an unresolved local template. For a packet it checks its constituent rows and assigns its unowned contents, shares and versions in the same transaction. Repeating an assignment to the verified owner is safe. A recovered report still requires a newly generated export. Shared Templates and their revisions have a [separate recovery procedure](../packages/arkham-shard-templates/README.md#recover-templates-after-upgrading).

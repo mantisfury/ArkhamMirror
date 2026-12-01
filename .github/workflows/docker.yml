@@ -95,6 +95,7 @@ jobs:
       - name: Test the release candidate with PostgreSQL
         run: |
           docker compose up -d --no-build --wait --wait-timeout 240
+          test "$(docker inspect --format '{{.RestartCount}}' "$(docker compose ps -q postgres)")" = 0
           test "$(docker compose port app 8100)" = "127.0.0.1:8100"
           test "$(docker compose port postgres 5432)" = "127.0.0.1:5432"
           DOMAIN=arkham.invalid ACME_EMAIL=ci@example.org docker compose \
