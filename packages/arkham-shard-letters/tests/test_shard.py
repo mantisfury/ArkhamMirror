@@ -4,6 +4,9 @@ Tests for Letters Shard - Shard Implementation
 
 import pytest
 from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
+
+from arkham_frame.middleware.tenant import get_current_tenant_id, set_current_tenant_id
 
 from arkham_shard_letters.shard import LettersShard
 from arkham_shard_letters.models import (
@@ -28,7 +31,17 @@ def mock_frame():
 
 
 @pytest.fixture
-async def shard(mock_frame):
+def tenant():
+    previous = get_current_tenant_id()
+    set_current_tenant_id(uuid4())
+    try:
+        yield
+    finally:
+        set_current_tenant_id(previous)
+
+
+@pytest.fixture
+async def shard(mock_frame, tenant):
     """Create a letters shard instance."""
     shard = LettersShard()
     await shard.initialize(mock_frame)
@@ -43,7 +56,7 @@ class TestShardInitialization:
         """Test shard initialization."""
         shard = LettersShard()
         assert shard.name == "letters"
-        assert shard.version == "0.1.1"
+        assert shard.version == "0.1.2"
         assert not shard._initialized
 
         await shard.initialize(mock_frame)
@@ -269,7 +282,7 @@ class TestTemplateApplication:
         """Test applying non-existent template."""
         shard.get_template = AsyncMock(return_value=None)
 
-        with pytest.raises(ValueError, match="Template .* not found"):
+        with pytest.raises(LookupError, match="Letter template not found"):
             await shard.apply_template(
                 template_id="nonexistent",
                 title="Test",
@@ -297,6 +310,7 @@ class TestLetterExport:
         shard.get_letter = AsyncMock(return_value=test_letter)
         mock_frame.database.execute = AsyncMock()
 
+        mock_frame.database.execute_affected.return_value = 1
         result = await shard.export_letter(
             letter_id="letter-1",
             export_format=ExportFormat.TXT,
@@ -313,14 +327,8 @@ class TestLetterExport:
         """Test exporting non-existent letter."""
         shard.get_letter = AsyncMock(return_value=None)
 
-        result = await shard.export_letter(
-            letter_id="nonexistent",
-            export_format=ExportFormat.PDF,
-        )
-
-        assert result.success is False
-        assert len(result.errors) > 0
-        assert "not found" in result.errors[0].lower()
+        with pytest.raises(LookupError, match="Letter not found"):
+            await shard.export_letter(letter_id="nonexistent", export_format=ExportFormat.PDF)
 
 
 class TestStatistics:

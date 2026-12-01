@@ -3,11 +3,11 @@
 # Analytical report generation from investigation data
 
 name: reports
-version: "0.1.1"
+version: "0.1.2"
 description: Analytical report generation - creates summary reports, entity profiles, timeline reports, and custom analytical outputs
 entry_point: arkham_shard_reports:ReportsShard
 api_prefix: /api/reports
-requires_frame: ">=0.1.1"
+requires_frame: ">=0.1.2"
 
 navigation:
   category: Export

@@ -304,6 +304,8 @@ The Frame provides 17 core services available to all shards:
 | **Packets** | Investigation bundles | Versioning, sharing, access control |
 | **Templates** | Template management | Jinja2 syntax, versioning, validation |
 
+For the permissions, export changes and recovery procedure in the document security update, see the [Reports and Letters upgrade guide](docs/document-security-upgrade.md).
+
 ---
 
 ## Tech Stack

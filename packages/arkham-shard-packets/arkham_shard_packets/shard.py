@@ -13,15 +13,11 @@ import os
 import tempfile
 import zipfile
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
-import httpx
-
 from arkham_frame import ArkhamShard
-
-# Base URL for internal API calls
-INTERNAL_API_BASE = "http://127.0.0.1:8100"
 
 from .models import (
     ContentType,
@@ -55,7 +51,7 @@ class PacketsShard(ArkhamShard):
     """
 
     name = "packets"
-    version = "0.1.0"
+    version = "0.1.2"
     description = "Investigation packet management for bundling and sharing materials"
 
     def __init__(self):
@@ -201,24 +197,8 @@ class PacketsShard(ArkhamShard):
         # ===========================================
         # Multi-tenancy Migration
         # ===========================================
-        await self._db.execute("""
-            DO $$
-            DECLARE
-                tables_to_update TEXT[] := ARRAY['arkham_packets', 'arkham_packet_contents', 'arkham_packet_shares', 'arkham_packet_versions'];
-                tbl TEXT;
-            BEGIN
-                FOREACH tbl IN ARRAY tables_to_update LOOP
-                    IF NOT EXISTS (
-                        SELECT 1 FROM information_schema.columns
-                        WHERE table_schema = 'public'
-                        AND table_name = tbl
-                        AND column_name = 'tenant_id'
-                    ) THEN
-                        EXECUTE format('ALTER TABLE %I ADD COLUMN tenant_id UUID', tbl);
-                    END IF;
-                END LOOP;
-            END $$;
-        """)
+        for table in ("arkham_packets", "arkham_packet_contents", "arkham_packet_shares", "arkham_packet_versions"):
+            await self._db.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS tenant_id UUID")
 
         await self._db.execute("""
             CREATE INDEX IF NOT EXISTS idx_packets_tenant
@@ -290,18 +270,11 @@ class PacketsShard(ArkhamShard):
         if not self._db:
             return None
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            row = await self._db.fetch_one(
-                "SELECT * FROM arkham_packets WHERE id = :packet_id AND tenant_id = :tenant_id",
-                {"packet_id": packet_id, "tenant_id": str(tenant_id)},
-            )
-        else:
-            row = await self._db.fetch_one(
-                "SELECT * FROM arkham_packets WHERE id = :packet_id",
-                {"packet_id": packet_id},
-            )
+        tenant_id = self.get_tenant_id()
+        row = await self._db.fetch_one(
+            "SELECT * FROM arkham_packets WHERE id = :packet_id AND tenant_id = :tenant_id",
+            {"packet_id": packet_id, "tenant_id": str(tenant_id)},
+        )
         return self._row_to_packet(row) if row else None
 
     async def list_packets(
@@ -314,14 +287,8 @@ class PacketsShard(ArkhamShard):
         if not self._db:
             return []
 
-        query = "SELECT * FROM arkham_packets WHERE 1=1"
-        params: Dict[str, Any] = {}
-
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            query += " AND tenant_id = :tenant_id"
-            params["tenant_id"] = str(tenant_id)
+        query = "SELECT * FROM arkham_packets WHERE tenant_id = :tenant_id"
+        params: Dict[str, Any] = {"tenant_id": str(self.get_tenant_id())}
 
         if filter:
             if filter.status:
@@ -478,6 +445,12 @@ class PacketsShard(ArkhamShard):
         if packet.status != PacketStatus.DRAFT:
             raise ValueError(f"Cannot add content to {packet.status} packet")
 
+        if content_type == ContentType.REPORT:
+            report = await self._report_metadata(content_id)
+            if report is None:
+                raise ValueError("Report is unavailable in this organization")
+            content_title = report["title"]
+
         content_entry_id = str(uuid4())
         now = datetime.utcnow()
 
@@ -518,18 +491,11 @@ class PacketsShard(ArkhamShard):
         if not self._db:
             return False
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            await self._db.execute(
-                "DELETE FROM arkham_packet_contents WHERE id = :id AND packet_id = :packet_id AND tenant_id = :tenant_id",
-                {"id": content_entry_id, "packet_id": packet_id, "tenant_id": str(tenant_id)},
-            )
-        else:
-            await self._db.execute(
-                "DELETE FROM arkham_packet_contents WHERE id = :id AND packet_id = :packet_id",
-                {"id": content_entry_id, "packet_id": packet_id},
-            )
+        tenant_id = self.get_tenant_id()
+        await self._db.execute(
+            "DELETE FROM arkham_packet_contents WHERE id = :id AND packet_id = :packet_id AND tenant_id = :tenant_id",
+            {"id": content_entry_id, "packet_id": packet_id, "tenant_id": str(tenant_id)},
+        )
 
         await self._update_packet_counts(packet_id)
 
@@ -548,19 +514,18 @@ class PacketsShard(ArkhamShard):
         if not self._db:
             return []
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            rows = await self._db.fetch_all(
-                "SELECT * FROM arkham_packet_contents WHERE packet_id = :packet_id AND tenant_id = :tenant_id ORDER BY order_num, added_at",
-                {"packet_id": packet_id, "tenant_id": str(tenant_id)},
-            )
-        else:
-            rows = await self._db.fetch_all(
-                "SELECT * FROM arkham_packet_contents WHERE packet_id = :packet_id ORDER BY order_num, added_at",
-                {"packet_id": packet_id},
-            )
-        return [self._row_to_content(row) for row in rows]
+        tenant_id = self.get_tenant_id()
+        rows = await self._db.fetch_all(
+            "SELECT * FROM arkham_packet_contents WHERE packet_id = :packet_id AND tenant_id = :tenant_id ORDER BY order_num, added_at",
+            {"packet_id": packet_id, "tenant_id": str(tenant_id)},
+        )
+        contents = [self._row_to_content(row) for row in rows]
+        for item in contents:
+            if item.content_type == ContentType.REPORT:
+                # Old packets cached the picker label before report ownership was enforced.
+                report = await self._report_metadata(item.content_id)
+                item.content_title = report["title"] if report else "Unavailable report"
+        return contents
 
     async def share_packet(
         self,
@@ -614,38 +579,23 @@ class PacketsShard(ArkhamShard):
         if not self._db:
             return []
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            rows = await self._db.fetch_all(
-                "SELECT * FROM arkham_packet_shares WHERE packet_id = :packet_id AND tenant_id = :tenant_id ORDER BY shared_at DESC",
-                {"packet_id": packet_id, "tenant_id": str(tenant_id)},
-            )
-        else:
-            rows = await self._db.fetch_all(
-                "SELECT * FROM arkham_packet_shares WHERE packet_id = :packet_id ORDER BY shared_at DESC",
-                {"packet_id": packet_id},
-            )
+        tenant_id = self.get_tenant_id()
+        rows = await self._db.fetch_all(
+            "SELECT * FROM arkham_packet_shares WHERE packet_id = :packet_id AND tenant_id = :tenant_id ORDER BY shared_at DESC",
+            {"packet_id": packet_id, "tenant_id": str(tenant_id)},
+        )
         return [self._row_to_share(row) for row in rows]
 
-    async def revoke_share(self, share_id: str) -> bool:
+    async def revoke_share(self, packet_id: str, share_id: str) -> bool:
         """Revoke a packet share."""
         if not self._db:
             return False
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            await self._db.execute(
-                "DELETE FROM arkham_packet_shares WHERE id = :id AND tenant_id = :tenant_id",
-                {"id": share_id, "tenant_id": str(tenant_id)},
-            )
-        else:
-            await self._db.execute(
-                "DELETE FROM arkham_packet_shares WHERE id = :id",
-                {"id": share_id},
-            )
-        return True
+        removed = await self._db.execute_affected(
+            "DELETE FROM arkham_packet_shares WHERE id = :id AND packet_id = :packet_id AND tenant_id = :tenant_id",
+            {"id": share_id, "packet_id": packet_id, "tenant_id": str(self.get_tenant_id())},
+        )
+        return bool(removed)
 
     async def export_packet(
         self,
@@ -661,8 +611,9 @@ class PacketsShard(ArkhamShard):
         errors: List[str] = []
 
         # Create output file
-        filename = f"packet_{packet_id[:8]}.{format.value}"
-        file_path = os.path.join(self._packets_dir, filename)
+        directory = self._tenant_bundle_directory()
+        directory.mkdir(exist_ok=True, mode=0o700)
+        file_path = str(directory / f"packet_{uuid4()}.{format.value}")
 
         if format == ExportFormat.ZIP:
             file_size, contents_exported = await self._export_to_zip(
@@ -735,32 +686,31 @@ class PacketsShard(ArkhamShard):
             }
 
             # Fetch and bundle each content item
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                for content in contents:
-                    content_data = await self._fetch_content_data(
-                        client, content.content_type, content.content_id
-                    )
+            for content in contents:
+                content_data = await self._fetch_content_data(
+                    content.content_type, content.content_id
+                )
 
-                    if content_data:
-                        # Add to manifest
-                        content_entry = {
-                            "id": content.id,
-                            "content_type": content.content_type.value,
-                            "content_id": content.content_id,
-                            "content_title": content.content_title,
-                            "order": content.order,
-                            "added_at": content.added_at.isoformat(),
-                            "added_by": content.added_by,
-                            "filename": f"contents/{content.content_type.value}_{content.content_id}.json",
-                        }
-                        manifest["contents"].append(content_entry)
+                if content_data:
+                    # Add to manifest
+                    content_entry = {
+                        "id": content.id,
+                        "content_type": content.content_type.value,
+                        "content_id": content.content_id,
+                        "content_title": content.content_title,
+                        "order": content.order,
+                        "added_at": content.added_at.isoformat(),
+                        "added_by": content.added_by,
+                        "filename": f"contents/{content.content_type.value}_{contents_exported + 1}.json",
+                    }
+                    manifest["contents"].append(content_entry)
 
-                        # Add content file to ZIP
-                        content_json = json.dumps(content_data, indent=2, default=str)
-                        zf.writestr(content_entry["filename"], content_json)
-                        contents_exported += 1
-                    else:
-                        errors.append(f"Failed to fetch {content.content_type.value}:{content.content_id}")
+                    # Add content file to ZIP
+                    content_json = json.dumps(content_data, indent=2, default=str)
+                    zf.writestr(content_entry["filename"], content_json)
+                    contents_exported += 1
+                else:
+                    errors.append(f"Failed to fetch {content.content_type.value}:{content.content_id}")
 
             # Write manifest
             manifest_json = json.dumps(manifest, indent=2, default=str)
@@ -799,28 +749,27 @@ class PacketsShard(ArkhamShard):
         }
 
         # Fetch each content item
-        async with httpx.AsyncClient(timeout=60.0) as client:
-            for content in contents:
-                content_data = await self._fetch_content_data(
-                    client, content.content_type, content.content_id
-                )
+        for content in contents:
+            content_data = await self._fetch_content_data(
+                content.content_type, content.content_id
+            )
 
-                content_entry = {
-                    "id": content.id,
-                    "content_type": content.content_type.value,
-                    "content_id": content.content_id,
-                    "content_title": content.content_title,
-                    "order": content.order,
-                    "added_at": content.added_at.isoformat(),
-                    "added_by": content.added_by,
-                    "data": content_data,
-                }
-                export_data["contents"].append(content_entry)
+            content_entry = {
+                "id": content.id,
+                "content_type": content.content_type.value,
+                "content_id": content.content_id,
+                "content_title": content.content_title,
+                "order": content.order,
+                "added_at": content.added_at.isoformat(),
+                "added_by": content.added_by,
+                "data": content_data,
+            }
+            export_data["contents"].append(content_entry)
 
-                if content_data:
-                    contents_exported += 1
-                else:
-                    errors.append(f"Failed to fetch {content.content_type.value}:{content.content_id}")
+            if content_data:
+                contents_exported += 1
+            else:
+                errors.append(f"Failed to fetch {content.content_type.value}:{content.content_id}")
 
         with open(file_path, 'w', encoding='utf-8') as f:
             json.dump(export_data, f, indent=2, default=str)
@@ -828,41 +777,28 @@ class PacketsShard(ArkhamShard):
         file_size = os.path.getsize(file_path) if os.path.exists(file_path) else 0
         return file_size, contents_exported
 
-    async def _fetch_content_data(
-        self,
-        client: httpx.AsyncClient,
-        content_type: ContentType,
-        content_id: str,
-    ) -> Optional[Dict[str, Any]]:
-        """Fetch content data from appropriate shard API."""
-        try:
-            endpoint_map = {
-                ContentType.DOCUMENT: f"/api/documents/{content_id}",
-                ContentType.ENTITY: f"/api/entities/{content_id}",
-                ContentType.CLAIM: f"/api/claims/{content_id}",
-                ContentType.ACH_MATRIX: f"/api/ach/matrix/{content_id}",
-                ContentType.TIMELINE: f"/api/timeline/events?id={content_id}",
-                ContentType.CONTRADICTION: f"/api/contradictions/{content_id}",
-                ContentType.PATTERN: f"/api/patterns/{content_id}",
-                ContentType.REPORT: f"/api/reports/{content_id}",
-                ContentType.GRAPH: f"/api/graph/{content_id}",
-            }
+    def _tenant_bundle_directory(self) -> Path:
+        return Path(self._packets_dir).resolve() / str(self.get_tenant_id())
 
-            endpoint = endpoint_map.get(content_type)
-            if not endpoint:
-                logger.warning(f"Unknown content type: {content_type}")
-                return None
-
-            response = await client.get(f"{INTERNAL_API_BASE}{endpoint}")
-            if response.status_code == 200:
-                return response.json()
-            else:
-                logger.warning(f"Failed to fetch {content_type.value}:{content_id}: {response.status_code}")
-                return None
-
-        except Exception as e:
-            logger.error(f"Error fetching {content_type.value}:{content_id}: {e}")
+    async def _report_metadata(self, report_id: str) -> Optional[Dict[str, Any]]:
+        """Get the few fields needed by Packets using the current authenticated tenant."""
+        self.get_tenant_id()
+        reports = getattr(self.frame.app.state, "reports_shard", None)
+        report = await reports.get_report(report_id) if reports is not None else None
+        if report is None:
             return None
+        return {
+            "id": report.id, "title": report.title, "report_type": report.report_type.value,
+            "status": report.status.value, "output_format": report.output_format.value,
+        }
+
+    async def _fetch_content_data(
+        self, content_type: ContentType, content_id: str
+    ) -> Optional[Dict[str, Any]]:
+        """Expand only sources that provide a tenant-checked in-process lookup."""
+        if content_type == ContentType.REPORT:
+            return await self._report_metadata(content_id)
+        return {"reference_only": True, "content_type": content_type.value, "content_id": content_id}
 
     async def import_packet(
         self,
@@ -870,6 +806,12 @@ class PacketsShard(ArkhamShard):
         merge_mode: str = "replace",
     ) -> PacketImportResult:
         """Import a packet from a file bundle."""
+        # The API accepts server-side paths. Only this organization's staged bundles are eligible.
+        directory = self._tenant_bundle_directory()
+        source = Path(file_path).resolve()
+        if source.parent != directory or source.suffix not in {".json", ".zip"} or not source.is_file():
+            raise ValueError("Choose a JSON or ZIP file in this organization's packet directory")
+        file_path = str(source)
         errors: List[str] = []
         contents_imported = 0
         packet_id = None
@@ -1025,18 +967,11 @@ class PacketsShard(ArkhamShard):
         if not self._db:
             return []
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            rows = await self._db.fetch_all(
-                "SELECT * FROM arkham_packet_versions WHERE packet_id = :packet_id AND tenant_id = :tenant_id ORDER BY version_number DESC",
-                {"packet_id": packet_id, "tenant_id": str(tenant_id)},
-            )
-        else:
-            rows = await self._db.fetch_all(
-                "SELECT * FROM arkham_packet_versions WHERE packet_id = :packet_id ORDER BY version_number DESC",
-                {"packet_id": packet_id},
-            )
+        tenant_id = self.get_tenant_id()
+        rows = await self._db.fetch_all(
+            "SELECT * FROM arkham_packet_versions WHERE packet_id = :packet_id AND tenant_id = :tenant_id ORDER BY version_number DESC",
+            {"packet_id": packet_id, "tenant_id": str(tenant_id)},
+        )
         return [self._row_to_version(row) for row in rows]
 
     async def get_statistics(self) -> PacketStatistics:
@@ -1044,61 +979,58 @@ class PacketsShard(ArkhamShard):
         if not self._db:
             return PacketStatistics()
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        tenant_filter = " WHERE tenant_id = :tenant_id" if tenant_id else ""
-        tenant_filter_and = " AND tenant_id = :tenant_id" if tenant_id else ""
-        params = {"tenant_id": str(tenant_id)} if tenant_id else {}
+        tenant_id = self.get_tenant_id()
+        params = {"tenant_id": str(tenant_id)}
 
         # Total packets
         total = await self._db.fetch_one(
-            f"SELECT COUNT(*) as count FROM arkham_packets{tenant_filter}",
+            "SELECT COUNT(*) as count FROM arkham_packets WHERE tenant_id = :tenant_id",
             params,
         )
         total_packets = total["count"] if total else 0
 
         # By status
         status_rows = await self._db.fetch_all(
-            f"SELECT status, COUNT(*) as count FROM arkham_packets{tenant_filter} GROUP BY status",
+            "SELECT status, COUNT(*) as count FROM arkham_packets WHERE tenant_id = :tenant_id GROUP BY status",
             params,
         )
         by_status = {row["status"]: row["count"] for row in status_rows}
 
         # By visibility
         vis_rows = await self._db.fetch_all(
-            f"SELECT visibility, COUNT(*) as count FROM arkham_packets{tenant_filter} GROUP BY visibility",
+            "SELECT visibility, COUNT(*) as count FROM arkham_packets WHERE tenant_id = :tenant_id GROUP BY visibility",
             params,
         )
         by_visibility = {row["visibility"]: row["count"] for row in vis_rows}
 
         # Total contents
         total_contents_row = await self._db.fetch_one(
-            f"SELECT COUNT(*) as count FROM arkham_packet_contents{tenant_filter}",
+            "SELECT COUNT(*) as count FROM arkham_packet_contents WHERE tenant_id = :tenant_id",
             params,
         )
         total_contents = total_contents_row["count"] if total_contents_row else 0
 
         # By content type
         content_type_rows = await self._db.fetch_all(
-            f"SELECT content_type, COUNT(*) as count FROM arkham_packet_contents{tenant_filter} GROUP BY content_type",
+            "SELECT content_type, COUNT(*) as count FROM arkham_packet_contents WHERE tenant_id = :tenant_id GROUP BY content_type",
             params,
         )
         by_content_type = {row["content_type"]: row["count"] for row in content_type_rows}
 
         # Shares
         total_shares_row = await self._db.fetch_one(
-            f"SELECT COUNT(*) as count FROM arkham_packet_shares{tenant_filter}",
+            "SELECT COUNT(*) as count FROM arkham_packet_shares WHERE tenant_id = :tenant_id",
             params,
         )
         total_shares = total_shares_row["count"] if total_shares_row else 0
 
         # Averages
         avg_contents = await self._db.fetch_one(
-            f"SELECT AVG(contents_count) as avg FROM arkham_packets{tenant_filter}",
+            "SELECT AVG(contents_count) as avg FROM arkham_packets WHERE tenant_id = :tenant_id",
             params,
         )
         avg_size = await self._db.fetch_one(
-            f"SELECT AVG(size_bytes) as avg FROM arkham_packets{tenant_filter}",
+            "SELECT AVG(size_bytes) as avg FROM arkham_packets WHERE tenant_id = :tenant_id",
             params,
         )
 
@@ -1121,30 +1053,18 @@ class PacketsShard(ArkhamShard):
         if not self._db:
             return 0
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
+        tenant_id = self.get_tenant_id()
 
         if status:
-            if tenant_id:
-                result = await self._db.fetch_one(
-                    "SELECT COUNT(*) as count FROM arkham_packets WHERE status = :status AND tenant_id = :tenant_id",
-                    {"status": status, "tenant_id": str(tenant_id)},
-                )
-            else:
-                result = await self._db.fetch_one(
-                    "SELECT COUNT(*) as count FROM arkham_packets WHERE status = :status",
-                    {"status": status},
-                )
+            result = await self._db.fetch_one(
+                "SELECT COUNT(*) as count FROM arkham_packets WHERE status = :status AND tenant_id = :tenant_id",
+                {"status": status, "tenant_id": str(tenant_id)},
+            )
         else:
-            if tenant_id:
-                result = await self._db.fetch_one(
-                    "SELECT COUNT(*) as count FROM arkham_packets WHERE tenant_id = :tenant_id",
-                    {"tenant_id": str(tenant_id)},
-                )
-            else:
-                result = await self._db.fetch_one(
-                    "SELECT COUNT(*) as count FROM arkham_packets"
-                )
+            result = await self._db.fetch_one(
+                "SELECT COUNT(*) as count FROM arkham_packets WHERE tenant_id = :tenant_id",
+                {"tenant_id": str(tenant_id)},
+            )
 
         return result["count"] if result else 0
 
@@ -1156,8 +1076,7 @@ class PacketsShard(ArkhamShard):
             return
 
         import json
-        # Include tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
+        tenant_id = self.get_tenant_id()
         params = {
             "id": packet.id,
             "name": packet.name,
@@ -1172,28 +1091,18 @@ class PacketsShard(ArkhamShard):
             "size_bytes": packet.size_bytes,
             "checksum": packet.checksum,
             "metadata": json.dumps(packet.metadata),
-            "tenant_id": str(tenant_id) if tenant_id else None,
+            "tenant_id": str(tenant_id),
         }
 
         if update:
-            if tenant_id:
-                await self._db.execute("""
-                    UPDATE arkham_packets SET
-                        name=:name, description=:description, status=:status, visibility=:visibility,
-                        created_by=:created_by, created_at=:created_at, updated_at=:updated_at,
-                        version=:version, contents_count=:contents_count, size_bytes=:size_bytes,
-                        checksum=:checksum, metadata=:metadata, tenant_id=:tenant_id
-                    WHERE id=:id AND tenant_id=:tenant_id
-                """, params)
-            else:
-                await self._db.execute("""
-                    UPDATE arkham_packets SET
-                        name=:name, description=:description, status=:status, visibility=:visibility,
-                        created_by=:created_by, created_at=:created_at, updated_at=:updated_at,
-                        version=:version, contents_count=:contents_count, size_bytes=:size_bytes,
-                        checksum=:checksum, metadata=:metadata
-                    WHERE id=:id
-                """, params)
+            await self._db.execute("""
+                UPDATE arkham_packets SET
+                    name=:name, description=:description, status=:status, visibility=:visibility,
+                    created_by=:created_by, created_at=:created_at, updated_at=:updated_at,
+                    version=:version, contents_count=:contents_count, size_bytes=:size_bytes,
+                    checksum=:checksum, metadata=:metadata, tenant_id=:tenant_id
+                WHERE id=:id AND tenant_id=:tenant_id
+            """, params)
         else:
             await self._db.execute("""
                 INSERT INTO arkham_packets (
@@ -1210,8 +1119,7 @@ class PacketsShard(ArkhamShard):
         if not self._db:
             return
 
-        # Include tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
+        tenant_id = self.get_tenant_id()
         await self._db.execute("""
             INSERT INTO arkham_packet_contents (
                 id, packet_id, content_type, content_id, content_title,
@@ -1227,7 +1135,7 @@ class PacketsShard(ArkhamShard):
             "added_at": content.added_at.isoformat(),
             "added_by": content.added_by,
             "order_num": content.order,
-            "tenant_id": str(tenant_id) if tenant_id else None,
+            "tenant_id": str(tenant_id),
         })
 
     async def _save_share(self, share: PacketShare) -> None:
@@ -1235,8 +1143,7 @@ class PacketsShard(ArkhamShard):
         if not self._db:
             return
 
-        # Include tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
+        tenant_id = self.get_tenant_id()
         await self._db.execute("""
             INSERT INTO arkham_packet_shares (
                 id, packet_id, shared_with, permissions,
@@ -1251,7 +1158,7 @@ class PacketsShard(ArkhamShard):
             "shared_at": share.shared_at.isoformat(),
             "expires_at": share.expires_at.isoformat() if share.expires_at else None,
             "access_token": share.access_token,
-            "tenant_id": str(tenant_id) if tenant_id else None,
+            "tenant_id": str(tenant_id),
         })
 
     async def _save_version(self, version: PacketVersion) -> None:
@@ -1259,8 +1166,7 @@ class PacketsShard(ArkhamShard):
         if not self._db:
             return
 
-        # Include tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
+        tenant_id = self.get_tenant_id()
         await self._db.execute("""
             INSERT INTO arkham_packet_versions (
                 id, packet_id, version_number, created_at,
@@ -1274,7 +1180,7 @@ class PacketsShard(ArkhamShard):
             "created_at": version.created_at.isoformat(),
             "changes_summary": version.changes_summary,
             "snapshot_path": version.snapshot_path,
-            "tenant_id": str(tenant_id) if tenant_id else None,
+            "tenant_id": str(tenant_id),
         })
 
     async def _update_packet_counts(self, packet_id: str) -> None:
@@ -1282,34 +1188,19 @@ class PacketsShard(ArkhamShard):
         if not self._db:
             return
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            count_row = await self._db.fetch_one(
-                "SELECT COUNT(*) as count FROM arkham_packet_contents WHERE packet_id = :packet_id AND tenant_id = :tenant_id",
-                {"packet_id": packet_id, "tenant_id": str(tenant_id)},
-            )
-        else:
-            count_row = await self._db.fetch_one(
-                "SELECT COUNT(*) as count FROM arkham_packet_contents WHERE packet_id = :packet_id",
-                {"packet_id": packet_id},
-            )
+        tenant_id = self.get_tenant_id()
+        count_row = await self._db.fetch_one(
+            "SELECT COUNT(*) as count FROM arkham_packet_contents WHERE packet_id = :packet_id AND tenant_id = :tenant_id",
+            {"packet_id": packet_id, "tenant_id": str(tenant_id)},
+        )
         count = count_row["count"] if count_row else 0
 
-        if tenant_id:
-            await self._db.execute("""
-                UPDATE arkham_packets SET
-                    contents_count = :contents_count,
-                    updated_at = :updated_at
-                WHERE id = :id AND tenant_id = :tenant_id
-            """, {"contents_count": count, "updated_at": datetime.utcnow().isoformat(), "id": packet_id, "tenant_id": str(tenant_id)})
-        else:
-            await self._db.execute("""
-                UPDATE arkham_packets SET
-                    contents_count = :contents_count,
-                    updated_at = :updated_at
-                WHERE id = :id
-            """, {"contents_count": count, "updated_at": datetime.utcnow().isoformat(), "id": packet_id})
+        await self._db.execute("""
+            UPDATE arkham_packets SET
+                contents_count = :contents_count,
+                updated_at = :updated_at
+            WHERE id = :id AND tenant_id = :tenant_id
+        """, {"contents_count": count, "updated_at": datetime.utcnow().isoformat(), "id": packet_id, "tenant_id": str(tenant_id)})
 
     async def _create_version_snapshot(
         self,

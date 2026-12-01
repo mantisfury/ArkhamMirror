@@ -6,7 +6,11 @@ Tests for FastAPI routes and endpoints.
 
 import pytest
 from datetime import datetime
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
+from types import SimpleNamespace
+from uuid import uuid4
+
+from arkham_frame.auth.dependencies import current_active_user, get_async_session
 
 from fastapi.testclient import TestClient
 from arkham_shard_reports.api import router
@@ -25,7 +29,7 @@ from arkham_shard_reports.models import (
 def mock_shard():
     """Create a mock ReportsShard."""
     shard = MagicMock()
-    shard.version = "0.1.1"
+    shard.version = "0.1.2"
     shard._db = MagicMock()
     shard._events = MagicMock()
     shard._llm = None
@@ -34,6 +38,7 @@ def mock_shard():
 
     # Mock async methods
     shard.generate_report = AsyncMock()
+    shard.get_artifact = AsyncMock(return_value=b"<p>Report</p>")
     shard.get_report = AsyncMock()
     shard.list_reports = AsyncMock()
     shard.delete_report = AsyncMock()
@@ -57,8 +62,12 @@ def client(mock_shard):
     app = FastAPI()
     app.include_router(router)
 
-    with patch("arkham_shard_reports.api._get_shard", return_value=mock_shard):
-        yield TestClient(app)
+    app.state.reports_shard = mock_shard
+    tenant = SimpleNamespace(id=uuid4(), is_active=True)
+    principal = SimpleNamespace(role="analyst", tenant_id=tenant.id)
+    app.dependency_overrides[current_active_user] = lambda: principal
+    app.dependency_overrides[get_async_session] = lambda: SimpleNamespace(get=AsyncMock(return_value=tenant))
+    return TestClient(app)
 
 
 class TestHealthEndpoint:
@@ -70,7 +79,7 @@ class TestHealthEndpoint:
         assert response.status_code == 200
         data = response.json()
         assert data["status"] == "healthy"
-        assert data["version"] == "0.1.1"
+        assert data["version"] == "0.1.2"
         assert "services" in data
 
 
@@ -110,8 +119,8 @@ class TestReportsCRUD:
         assert response.status_code == 200
         data = response.json()
         assert data["total"] == 1
-        assert len(data["reports"]) == 1
-        assert data["reports"][0]["id"] == "rep-1"
+        assert len(data["items"]) == 1
+        assert data["items"][0]["id"] == "rep-1"
 
     def test_create_report(self, client, mock_shard):
         """Test creating a report."""
@@ -302,7 +311,7 @@ class TestSchedules:
 
     def test_create_schedule_template_not_found(self, client, mock_shard):
         """Test creating a schedule with non-existent template."""
-        mock_shard.get_template.return_value = None
+        mock_shard.create_schedule.side_effect = LookupError("Report template not found")
 
         response = client.post(
             "/api/reports/schedules",
@@ -387,8 +396,8 @@ class TestFilteredLists:
         response = client.get("/api/reports/pending")
         assert response.status_code == 200
         data = response.json()
-        assert len(data["reports"]) == 1
-        assert data["reports"][0]["status"] == "pending"
+        assert len(data["items"]) == 1
+        assert data["items"][0]["status"] == "pending"
 
     def test_list_completed_reports(self, client, mock_shard):
         """Test listing completed reports."""
@@ -404,7 +413,7 @@ class TestFilteredLists:
         response = client.get("/api/reports/completed")
         assert response.status_code == 200
         data = response.json()
-        assert len(data["reports"]) == 1
+        assert len(data["items"]) == 1
 
     def test_list_failed_reports(self, client, mock_shard):
         """Test listing failed reports."""
@@ -421,5 +430,5 @@ class TestFilteredLists:
         response = client.get("/api/reports/failed")
         assert response.status_code == 200
         data = response.json()
-        assert len(data["reports"]) == 1
-        assert data["reports"][0]["error"] is not None
+        assert len(data["items"]) == 1
+        assert data["items"][0]["error"] is not None

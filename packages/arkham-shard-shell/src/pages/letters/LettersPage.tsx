@@ -5,13 +5,14 @@
  * including FOIA requests, complaints, legal correspondence, etc.
  */
 
-import { useState, useCallback } from 'react';
+import { useState } from 'react';
 import { Icon } from '../../components/common/Icon';
+import { TemplateFields, readTemplateValues, type TemplateField } from '../../components/common/TemplateFields';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { useFetch } from '../../hooks/useFetch';
 import { usePaginatedFetch } from '../../hooks';
-import { apiFetch, apiPost } from '../../utils/api';
+import { apiDelete, apiDownload, apiFetch, apiPost, apiPut } from '../../utils/api';
 import './LettersPage.css';
 
 // Types
@@ -29,6 +30,7 @@ interface Letter {
   updated_at: string;
   finalized_at: string | null;
   sent_at: string | null;
+  last_export_path: string | null;
 }
 
 interface Template {
@@ -48,13 +50,7 @@ interface SharedTemplate {
   description: string;
   template_type: string;
   content: string;
-  placeholders: Array<{
-    name: string;
-    description: string;
-    data_type: string;
-    default_value: string | null;
-    required: boolean;
-  }>;
+  placeholders: TemplateField[];
   created_at: string;
   updated_at: string;
 }
@@ -94,9 +90,10 @@ const STATUS_COLORS: Record<string, string> = {
 
 export function LettersPage() {
   const { toast } = useToast();
+  const { hasRole } = useAuth();
+  const canEdit = hasRole('analyst');
   const [viewMode, setViewMode] = useState<ViewMode>('list');
   const [selectedLetter, setSelectedLetter] = useState<Letter | null>(null);
-  const [_selectedTemplate, setSelectedTemplate] = useState<Template | null>(null);
   const [filterStatus, setFilterStatus] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState('');
 
@@ -107,6 +104,7 @@ export function LettersPage() {
     error: lettersError,
     refetch: refetchLetters,
   } = usePaginatedFetch<Letter>('/api/letters/', {
+    request: apiFetch,
     params: {
       status: filterStatus || undefined,
       search: searchQuery || undefined,
@@ -114,7 +112,7 @@ export function LettersPage() {
   });
 
   const { data: templates, loading: loadingTemplates } = useFetch<Template[]>(
-    '/api/letters/templates'
+    '/api/letters/templates', { request: apiFetch }
   );
 
   // Fetch shared templates from Templates shard
@@ -122,12 +120,7 @@ export function LettersPage() {
     '/api/letters/templates/shared', { request: apiFetch }
   );
 
-  const { data: stats } = useFetch<Statistics>('/api/letters/stats');
-
-  const handleCreateFromTemplate = useCallback((template: Template) => {
-    setSelectedTemplate(template);
-    setViewMode('template');
-  }, []);
+  const { data: stats } = useFetch<Statistics>('/api/letters/stats', { request: apiFetch });
 
   const handleCreateLetter = async (data: {
     title: string;
@@ -138,40 +131,18 @@ export function LettersPage() {
     subject?: string;
   }) => {
     try {
-      const response = await fetch('/api/letters/', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(data),
-      });
-
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.detail || 'Failed to create letter');
-      }
-
-      const letter = await response.json();
+      await apiPost('/api/letters/', data);
       toast.success('Letter created successfully');
       setViewMode('list');
       refetchLetters();
-      return letter;
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to create letter');
-      throw err;
     }
   };
 
   const handleUpdateLetter = async (letterId: string, updates: Partial<Letter>) => {
     try {
-      const response = await fetch(`/api/letters/${letterId}`, {
-        method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(updates),
-      });
-
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.detail || 'Failed to update letter');
-      }
+      await apiPut(`/api/letters/${encodeURIComponent(letterId)}`, updates);
 
       toast.success('Letter updated successfully');
       refetchLetters();
@@ -187,14 +158,7 @@ export function LettersPage() {
     }
 
     try {
-      const response = await fetch(`/api/letters/${letterId}`, {
-        method: 'DELETE',
-      });
-
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.detail || 'Failed to delete letter');
-      }
+      await apiDelete(`/api/letters/${encodeURIComponent(letterId)}`);
 
       toast.success('Letter deleted');
       refetchLetters();
@@ -203,25 +167,25 @@ export function LettersPage() {
     }
   };
 
-  const handleExportLetter = async (letterId: string, format: string) => {
+  const handleExportLetter = async (letterId: string) => {
     try {
-      const response = await fetch(`/api/letters/${letterId}/export`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ export_format: format }),
+      const path = `/api/letters/${encodeURIComponent(letterId)}`;
+      await apiPost(`${path}/export`, {
+        export_format: 'pdf',
       });
-
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.detail || 'Failed to export letter');
-      }
-
-      const result = await response.json();
-      toast.success(`Letter exported to ${format.toUpperCase()}`);
       refetchLetters();
-      return result;
+      await apiDownload(`${path}/download`, 'pdf');
+      toast.success('Letter exported to PDF');
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to export letter');
+    }
+  };
+
+  const handleDownloadLetter = async (letterId: string) => {
+    try {
+      await apiDownload(`/api/letters/${encodeURIComponent(letterId)}/download`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : 'Failed to download letter');
     }
   };
 
@@ -257,15 +221,17 @@ export function LettersPage() {
               onClick={() => setViewMode('template')}
             >
               <Icon name="FileText" size={16} />
-              Use Template
+              {canEdit ? 'Use Template' : 'Browse Templates'}
             </button>
-            <button
-              className="btn btn-primary"
-              onClick={() => setViewMode('create')}
-            >
-              <Icon name="Plus" size={16} />
-              New Letter
-            </button>
+            {canEdit && (
+              <button
+                className="btn btn-primary"
+                onClick={() => setViewMode('create')}
+              >
+                <Icon name="Plus" size={16} />
+                New Letter
+              </button>
+            )}
           </div>
         )}
 
@@ -275,7 +241,6 @@ export function LettersPage() {
             onClick={() => {
               setViewMode('list');
               setSelectedLetter(null);
-              setSelectedTemplate(null);
             }}
           >
             <Icon name="ArrowLeft" size={16} />
@@ -401,24 +366,37 @@ export function LettersPage() {
                           setSelectedLetter(letter);
                           setViewMode('edit');
                         }}
-                        title="Edit"
+                        title={canEdit ? 'Edit' : 'View'}
                       >
-                        <Icon name="Edit" size={16} />
+                        <Icon name={canEdit ? 'Edit' : 'Eye'} size={16} />
                       </button>
-                      <button
-                        className="btn-icon"
-                        onClick={() => handleExportLetter(letter.id, 'pdf')}
-                        title="Export to PDF"
-                      >
-                        <Icon name="Download" size={16} />
-                      </button>
-                      <button
-                        className="btn-icon danger"
-                        onClick={() => handleDeleteLetter(letter.id)}
-                        title="Delete"
-                      >
-                        <Icon name="Trash2" size={16} />
-                      </button>
+                      {letter.last_export_path && (
+                        <button
+                          className="btn-icon"
+                          onClick={() => handleDownloadLetter(letter.id)}
+                          title="Download last export"
+                        >
+                          <Icon name="Download" size={16} />
+                        </button>
+                      )}
+                      {canEdit && (
+                        <button
+                          className="btn-icon"
+                          onClick={() => handleExportLetter(letter.id)}
+                          title="Export to PDF"
+                        >
+                          <Icon name="Download" size={16} />
+                        </button>
+                      )}
+                      {canEdit && (
+                        <button
+                          className="btn-icon danger"
+                          onClick={() => handleDeleteLetter(letter.id)}
+                          title="Delete"
+                        >
+                          <Icon name="Trash2" size={16} />
+                        </button>
+                      )}
                     </div>
                   </div>
                 ))}
@@ -427,17 +405,19 @@ export function LettersPage() {
               <div className="letters-empty">
                 <Icon name="FileSignature" size={48} />
                 <h3>No letters yet</h3>
-                <p>Create your first letter using a template or from scratch</p>
-                <div className="empty-actions">
-                  <button className="btn btn-primary" onClick={() => setViewMode('template')}>
-                    <Icon name="FileText" size={16} />
-                    Browse Templates
-                  </button>
-                  <button className="btn btn-secondary" onClick={() => setViewMode('create')}>
-                    <Icon name="Plus" size={16} />
-                    Create From Scratch
-                  </button>
-                </div>
+                {canEdit && <p>Create your first letter using a template or from scratch</p>}
+                {canEdit && (
+                  <div className="empty-actions">
+                    <button className="btn btn-primary" onClick={() => setViewMode('template')}>
+                      <Icon name="FileText" size={16} />
+                      Browse Templates
+                    </button>
+                    <button className="btn btn-secondary" onClick={() => setViewMode('create')}>
+                      <Icon name="Plus" size={16} />
+                      Create From Scratch
+                    </button>
+                  </div>
+                )}
               </div>
             )}
           </>
@@ -449,8 +429,8 @@ export function LettersPage() {
             sharedTemplates={sharedTemplatesData?.templates || []}
             sharedError={sharedError}
             loading={loadingTemplates || loadingShared}
-            onSelect={handleCreateFromTemplate}
-            onSelectShared={letter => {
+            canEdit={canEdit}
+            onCreated={letter => {
               setSelectedLetter(letter);
               setViewMode('edit');
               refetchLetters();
@@ -458,14 +438,14 @@ export function LettersPage() {
           />
         )}
 
-        {viewMode === 'create' && (
+        {canEdit && viewMode === 'create' && (
           <LetterEditor
             onCreate={handleCreateLetter}
             onCancel={() => setViewMode('list')}
           />
         )}
 
-        {viewMode === 'edit' && selectedLetter && (
+        {canEdit && viewMode === 'edit' && selectedLetter && (
           <LetterEditor
             letter={selectedLetter}
             onUpdate={(updates) => handleUpdateLetter(selectedLetter.id, updates)}
@@ -474,6 +454,15 @@ export function LettersPage() {
               setSelectedLetter(null);
             }}
           />
+        )}
+        {!canEdit && viewMode === 'edit' && selectedLetter && (
+          <article className="letter-editor editor-form">
+            <h2>{selectedLetter.title}</h2>
+            {selectedLetter.recipient_name && <p>{selectedLetter.recipient_name}</p>}
+            {selectedLetter.recipient_address && <p>{selectedLetter.recipient_address}</p>}
+            {selectedLetter.subject && <h3>{selectedLetter.subject}</h3>}
+            <p style={{ whiteSpace: 'pre-wrap' }}>{selectedLetter.content}</p>
+          </article>
         )}
       </main>
     </div>
@@ -486,34 +475,48 @@ interface TemplateSelectorProps {
   sharedTemplates: SharedTemplate[];
   sharedError: Error | null;
   loading: boolean;
-  onSelect: (template: Template) => void;
-  onSelectShared: (letter: Letter) => void;
+  canEdit: boolean;
+  onCreated: (letter: Letter) => void;
 }
 
-function TemplateSelector({ templates, sharedTemplates, sharedError, loading, onSelect, onSelectShared }: TemplateSelectorProps) {
+function TemplateSelector({ templates, sharedTemplates, sharedError, loading, canEdit, onCreated }: TemplateSelectorProps) {
   const { toast } = useToast();
-  const { hasRole } = useAuth();
-  const canUseSharedTemplates = hasRole('analyst');
   const [filterType, setFilterType] = useState<string>('');
   const [activeTab, setActiveTab] = useState<'local' | 'shared'>('shared');
+  const [selected, setSelected] = useState<SharedTemplate | Template | null>(null);
+  const [creating, setCreating] = useState(false);
 
   const filteredTemplates = templates.filter(t =>
     !filterType || t.letter_type === filterType
   );
 
-  const handleUseSharedTemplate = async (template: SharedTemplate) => {
+  const fieldsFor = (template: SharedTemplate | Template): TemplateField[] =>
+    'template_type' in template ? template.placeholders : template.placeholders.map(name => ({
+      name, data_type: 'string', required: template.required_placeholders.includes(name),
+    }));
+
+  const handleUseTemplate = async (template: SharedTemplate | Template, form?: HTMLFormElement) => {
+    if (template.placeholders.length && !form) {
+      setSelected(template);
+      return;
+    }
+    setCreating(true);
     try {
-      // Create letter from shared template
-      const letter = await apiPost<Letter>('/api/letters/from-shared-template', {
+      const shared = 'template_type' in template;
+      const endpoint = shared ? '/api/letters/from-shared-template' : '/api/letters/apply-template';
+      const values = form ? readTemplateValues(fieldsFor(template), form) : {};
+      const letter = await apiPost<Letter>(endpoint, {
         template_id: template.id,
         title: `Letter from ${template.name}`,
-        placeholder_values: {},
+        placeholder_values: shared ? values : Object.entries(values).map(([key, value]) => ({ key, value })),
       });
 
       toast.success('Letter created from template');
-      onSelectShared(letter);
+      onCreated(letter);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to use template');
+    } finally {
+      setCreating(false);
     }
   };
 
@@ -523,6 +526,24 @@ function TemplateSelector({ templates, sharedTemplates, sharedError, loading, on
         <Icon name="Loader2" size={32} className="spin" />
         <span>Loading templates...</span>
       </div>
+    );
+  }
+
+  if (selected && canEdit) {
+    return (
+      <form className="letter-editor editor-form" onSubmit={e => {
+        e.preventDefault();
+        handleUseTemplate(selected, e.currentTarget);
+      }}>
+        <h2>{selected.name}</h2>
+        <TemplateFields fields={fieldsFor(selected)} />
+        <div className="editor-actions">
+          <button type="button" className="btn btn-secondary" onClick={() => setSelected(null)} disabled={creating}>
+            Cancel
+          </button>
+          <button type="submit" className="btn btn-primary" disabled={creating}>Create Letter</button>
+        </div>
+      </form>
     );
   }
 
@@ -567,8 +588,8 @@ function TemplateSelector({ templates, sharedTemplates, sharedError, loading, on
                       {template.placeholders.length} placeholders
                     </span>
                   </div>
-                  {canUseSharedTemplates && (
-                    <button className="btn btn-sm btn-primary" onClick={() => handleUseSharedTemplate(template)}>
+                  {canEdit && (
+                    <button className="btn btn-sm btn-primary" disabled={creating} onClick={() => handleUseTemplate(template)}>
                       Use Template
                     </button>
                   )}
@@ -601,7 +622,7 @@ function TemplateSelector({ templates, sharedTemplates, sharedError, loading, on
           {filteredTemplates.length > 0 ? (
             <div className="templates-grid">
               {filteredTemplates.map(template => (
-                <div key={template.id} className="template-card" onClick={() => onSelect(template)}>
+                <div key={template.id} className="template-card">
                   <div className="template-icon">
                     <Icon name={LETTER_TYPES.find(t => t.value === template.letter_type)?.icon || 'FileText'} size={24} />
                   </div>
@@ -613,6 +634,11 @@ function TemplateSelector({ templates, sharedTemplates, sharedError, loading, on
                       {template.placeholders.length} placeholders
                     </span>
                   </div>
+                  {canEdit && (
+                    <button className="btn btn-sm btn-primary" disabled={creating} onClick={() => handleUseTemplate(template)}>
+                      Use Template
+                    </button>
+                  )}
                 </div>
               ))}
             </div>

@@ -1,5 +1,6 @@
 """Safe display of shared-template content in report files."""
 
+from html import escape
 from html.parser import HTMLParser
 
 import nh3
@@ -15,6 +16,11 @@ _DOCUMENT_HTML = nh3.Cleaner(
     attributes={"*": set()},
     link_rel=None,
 )
+
+
+def markup_text(value: object) -> str:
+    """Escape a literal value for HTML and ReportLab paragraph text."""
+    return escape(str(value))
 
 
 def shared_document_html(rendered: str) -> str:

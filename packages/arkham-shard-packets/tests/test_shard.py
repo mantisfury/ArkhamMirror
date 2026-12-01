@@ -7,6 +7,9 @@ Tests for the PacketsShard implementation.
 import pytest
 from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
+
+from arkham_frame.middleware.tenant import set_current_tenant_id
 
 from arkham_shard_packets.shard import PacketsShard
 from arkham_shard_packets.models import (
@@ -25,16 +28,25 @@ def mock_frame():
     frame.database = MagicMock()
     frame.events = MagicMock()
     frame.storage = None
+    frame.get_service.side_effect = lambda name: getattr(frame, name)
 
     # Mock database methods
     frame.database.execute = AsyncMock()
     frame.database.fetch_one = AsyncMock(return_value=None)
     frame.database.fetch_all = AsyncMock(return_value=[])
+    frame.database.execute_affected = AsyncMock(return_value=0)
 
     # Mock event methods
     frame.events.emit = AsyncMock()
 
     return frame
+
+
+@pytest.fixture(autouse=True)
+def tenant():
+    set_current_tenant_id(uuid4())
+    yield
+    set_current_tenant_id(None)
 
 
 @pytest.fixture
@@ -56,7 +68,7 @@ class TestShardMetadata:
     def test_shard_version(self):
         """Verify shard version is set."""
         shard = PacketsShard()
-        assert shard.version == "0.1.0"
+        assert shard.version == "0.1.2"
 
     def test_shard_description(self):
         """Verify shard has description."""
@@ -236,9 +248,9 @@ class TestPacketSharing:
     @pytest.mark.asyncio
     async def test_revoke_share(self, shard):
         """Test revoking a share."""
-        result = await shard.revoke_share("share-1")
-        # Should return True even if not found (delete succeeds)
-        assert isinstance(result, bool)
+        assert not await shard.revoke_share("packet-1", "share-1")
+        shard._db.execute_affected.return_value = 1
+        assert await shard.revoke_share("packet-1", "share-1")
 
 
 class TestPacketExport:
@@ -251,12 +263,11 @@ class TestPacketExport:
             await shard.export_packet("nonexistent")
 
     @pytest.mark.asyncio
-    async def test_import_packet(self, shard):
-        """Test importing a packet."""
-        result = await shard.import_packet("/path/to/file.zip")
-
-        assert result.packet_id is not None
-        assert result.import_source == "/path/to/file.zip"
+    async def test_import_packet_outside_organization(self, shard, tmp_path):
+        bundle = tmp_path / "bundle.json"
+        bundle.write_text("{}")
+        with pytest.raises(ValueError, match="organization"):
+            await shard.import_packet(str(bundle))
 
 
 class TestPacketVersions:

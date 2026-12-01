@@ -1,13 +1,13 @@
 [project]
 name = "arkham-shard-packets"
-version = "0.1.0"
+version = "0.1.2"
 description = "Investigation packet management for ArkhamFrame - bundle and share documents, entities, and analyses"
 license = {text = "MIT"}
 readme = "README.md"
 requires-python = ">=3.10"
 
 dependencies = [
-    "arkham-frame>=0.1.0",
+    "arkham-frame>=0.1.2",
     "pydantic>=2.0.0",
 ]
 

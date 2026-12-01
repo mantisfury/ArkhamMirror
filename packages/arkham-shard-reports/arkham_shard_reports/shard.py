@@ -5,25 +5,19 @@ Analytical report generation for ArkhamFrame - creates summary reports,
 entity profiles, timeline reports, and custom analytical outputs.
 """
 
-import io
 import json
 import logging
-import os
+import re
 import tempfile
 from datetime import datetime
 from html import escape
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
-import httpx
-
 from arkham_frame import ArkhamShard
 
-# Base URL for internal API calls
-INTERNAL_API_BASE = "http://127.0.0.1:8100"
-
 from .models import (
-    GeneratedSection,
     Report,
     ReportFilter,
     ReportFormat,
@@ -34,9 +28,19 @@ from .models import (
     ReportTemplate,
     ReportType,
 )
-from .shared_output import shared_document_html, shared_document_text
+from .sources import ReportInputError, fetch_report_content
+from .shared_output import markup_text, shared_document_html, shared_document_text
 
 logger = logging.getLogger(__name__)
+
+# Exclude the potentially large artifact from list and detail lookups.
+_REPORT_FIELDS = """id, report_type, title, status, created_at, completed_at, parameters,
+    output_format, file_size, error, metadata, tenant_scoped, artifact IS NOT NULL AS has_artifact"""
+
+
+
+_OWNED_SCHEDULES = """FROM arkham_report_schedules s JOIN arkham_report_templates t
+    ON t.id = s.template_id AND t.tenant_id = s.tenant_id WHERE s.tenant_id = :tenant_id"""
 
 
 class ReportsShard(ArkhamShard):
@@ -52,7 +56,7 @@ class ReportsShard(ArkhamShard):
     """
 
     name = "reports"
-    version = "0.1.1"
+    version = "0.1.2"
     description = "Analytical report generation - summary reports, entity profiles, timeline reports"
 
     def __init__(self):
@@ -64,7 +68,6 @@ class ReportsShard(ArkhamShard):
         self._storage = None
         self._workers = None
         self._initialized = False
-        self._reports_dir = None
 
     async def initialize(self, frame) -> None:
         """Initialize shard with frame services."""
@@ -74,10 +77,6 @@ class ReportsShard(ArkhamShard):
         self._llm = getattr(frame, "llm", None)
         self._storage = getattr(frame, "storage", None)
         self._workers = getattr(frame, "workers", None)
-
-        # Setup reports output directory
-        self._reports_dir = os.path.join(tempfile.gettempdir(), "arkham_reports")
-        os.makedirs(self._reports_dir, exist_ok=True)
 
         # Create database schema
         await self._create_schema()
@@ -184,27 +183,9 @@ class ReportsShard(ArkhamShard):
             CREATE INDEX IF NOT EXISTS idx_schedules_enabled ON arkham_report_schedules(enabled)
         """)
 
-        # ===========================================
-        # Multi-tenancy Migration
-        # ===========================================
-        await self._db.execute("""
-            DO $$
-            DECLARE
-                tables_to_update TEXT[] := ARRAY['arkham_reports', 'arkham_report_templates', 'arkham_report_schedules'];
-                tbl TEXT;
-            BEGIN
-                FOREACH tbl IN ARRAY tables_to_update LOOP
-                    IF NOT EXISTS (
-                        SELECT 1 FROM information_schema.columns
-                        WHERE table_schema = 'public'
-                        AND table_name = tbl
-                        AND column_name = 'tenant_id'
-                    ) THEN
-                        EXECUTE format('ALTER TABLE %I ADD COLUMN tenant_id UUID', tbl);
-                    END IF;
-                END LOOP;
-            END $$;
-        """)
+        # A historical row without a known owner must stay unassigned.
+        for table in ("arkham_reports", "arkham_report_templates", "arkham_report_schedules"):
+            await self._db.execute(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS tenant_id UUID")
 
         await self._db.execute("""
             CREATE INDEX IF NOT EXISTS idx_reports_tenant
@@ -221,6 +202,12 @@ class ReportsShard(ArkhamShard):
             ON arkham_report_schedules(tenant_id)
         """)
 
+        # A pre-upgrade file can contain data collected without tenant context.
+        # Only artifacts produced by the tenant-scoped generator enter this column.
+        await self._db.execute("""
+            ALTER TABLE arkham_reports ADD COLUMN IF NOT EXISTS artifact BYTEA,
+                                      ADD COLUMN IF NOT EXISTS tenant_scoped BOOLEAN NOT NULL DEFAULT FALSE
+        """)
         logger.debug("Reports schema created/verified")
 
     # === Public API Methods - Reports ===
@@ -234,6 +221,11 @@ class ReportsShard(ArkhamShard):
         template_id: Optional[str] = None,
     ) -> Report:
         """Generate a new report."""
+        self.get_tenant_id()
+        parameters = parameters or {}
+        self._validate_parameters(parameters)
+        if not 1 <= len(title) <= 500:
+            raise ReportInputError("Report titles must contain 1 to 500 characters.")
         report_id = str(uuid4())
         now = datetime.utcnow()
 
@@ -243,43 +235,18 @@ class ReportsShard(ArkhamShard):
             title=title,
             status=ReportStatus.PENDING,
             created_at=now,
-            parameters=parameters or {},
+            parameters=parameters,
             output_format=output_format,
         )
 
         await self._save_report(report)
 
-        # Emit event
-        if self._events:
-            await self._events.emit(
-                "reports.report.scheduled",
-                {
-                    "report_id": report_id,
-                    "report_type": report_type.value,
-                    "title": title,
-                    "output_format": output_format.value,
-                },
-                source=self.name,
-            )
+        await self._notify("reports.report.scheduled", {
+            "report_id": report_id, "report_type": report_type.value, "title": title, "output_format": output_format.value,
+        })
 
-        # Queue generation if workers available, otherwise generate inline
-        try:
-            if self._workers:
-                await self._workers.enqueue(
-                    pool="reports",
-                    job_id=f"report-gen-{report_id}",
-                    payload={
-                        "report_id": report_id,
-                        "action": "generate_report",
-                    },
-                )
-            else:
-                await self._generate_report_inline(report)
-        except Exception as e:
-            # Worker pool not available, generate inline
-            logger.info(f"Workers not available, generating inline: {e}")
-            await self._generate_report_inline(report)
-
+        # Report data must be gathered in the requesting tenant context.
+        await self._generate_report_inline(report)
         return report
 
     async def get_report(self, report_id: str) -> Optional[Report]:
@@ -287,18 +254,11 @@ class ReportsShard(ArkhamShard):
         if not self._db:
             return None
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            row = await self._db.fetch_one(
-                "SELECT * FROM arkham_reports WHERE id = :report_id AND tenant_id = :tenant_id",
-                {"report_id": report_id, "tenant_id": str(tenant_id)},
-            )
-        else:
-            row = await self._db.fetch_one(
-                "SELECT * FROM arkham_reports WHERE id = :report_id",
-                {"report_id": report_id},
-            )
+        tenant_id = self.get_tenant_id()
+        row = await self._db.fetch_one(
+            f"SELECT {_REPORT_FIELDS} FROM arkham_reports WHERE id = :report_id AND tenant_id = :tenant_id",
+            {"report_id": report_id, "tenant_id": str(tenant_id)},
+        )
         return self._row_to_report(row) if row else None
 
     async def list_reports(
@@ -311,14 +271,8 @@ class ReportsShard(ArkhamShard):
         if not self._db:
             return []
 
-        query = "SELECT * FROM arkham_reports WHERE 1=1"
-        params: Dict[str, Any] = {}
-
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            query += " AND tenant_id = :tenant_id"
-            params["tenant_id"] = str(tenant_id)
+        query = f"SELECT {_REPORT_FIELDS} FROM arkham_reports WHERE tenant_id = :tenant_id"
+        params: Dict[str, Any] = {"tenant_id": str(self.get_tenant_id())}
 
         if filter:
             if filter.status:
@@ -346,30 +300,14 @@ class ReportsShard(ArkhamShard):
         if not self._db:
             return False
 
-        # Get report to delete file (get_report already filters by tenant)
         report = await self.get_report(report_id)
         if not report:
             return False
 
-        # Delete file if exists
-        if report.file_path and self._storage:
-            try:
-                await self._storage.delete(report.file_path)
-            except Exception as e:
-                logger.warning(f"Failed to delete report file: {e}")
-
-        # Delete from database with tenant filter
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            await self._db.execute(
-                "DELETE FROM arkham_reports WHERE id = :id AND tenant_id = :tenant_id",
-                {"id": report_id, "tenant_id": str(tenant_id)},
-            )
-        else:
-            await self._db.execute(
-                "DELETE FROM arkham_reports WHERE id = :id",
-                {"id": report_id},
-            )
+        await self._db.execute(
+            "DELETE FROM arkham_reports WHERE id = :id AND tenant_id = :tenant_id",
+            {"id": report_id, "tenant_id": str(self.get_tenant_id())},
+        )
 
         return True
 
@@ -378,28 +316,12 @@ class ReportsShard(ArkhamShard):
         if not self._db:
             return 0
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        tenant_filter = " AND tenant_id = :tenant_id" if tenant_id else ""
-        params: Dict[str, Any] = {"tenant_id": str(tenant_id)} if tenant_id else {}
-
+        query = "SELECT COUNT(*) AS count FROM arkham_reports WHERE tenant_id = :tenant_id"
+        params = {"tenant_id": str(self.get_tenant_id())}
         if status:
+            query += " AND status = :status"
             params["status"] = status
-            result = await self._db.fetch_one(
-                f"SELECT COUNT(*) as count FROM arkham_reports WHERE status = :status{tenant_filter}",
-                params,
-            )
-        else:
-            if tenant_id:
-                result = await self._db.fetch_one(
-                    "SELECT COUNT(*) as count FROM arkham_reports WHERE tenant_id = :tenant_id",
-                    params,
-                )
-            else:
-                result = await self._db.fetch_one(
-                    "SELECT COUNT(*) as count FROM arkham_reports"
-                )
-
+        result = await self._db.fetch_one(query, params)
         return result["count"] if result else 0
 
     # === Public API Methods - Templates ===
@@ -431,17 +353,9 @@ class ReportsShard(ArkhamShard):
 
         await self._save_template(template)
 
-        # Emit event
-        if self._events:
-            await self._events.emit(
-                "reports.template.created",
-                {
-                    "template_id": template_id,
-                    "name": name,
-                    "report_type": report_type.value,
-                },
-                source=self.name,
-            )
+        await self._notify("reports.template.created", {
+            "template_id": template_id, "name": name, "report_type": report_type.value,
+        })
 
         return template
 
@@ -450,18 +364,11 @@ class ReportsShard(ArkhamShard):
         if not self._db:
             return None
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            row = await self._db.fetch_one(
-                "SELECT * FROM arkham_report_templates WHERE id = :template_id AND tenant_id = :tenant_id",
-                {"template_id": template_id, "tenant_id": str(tenant_id)},
-            )
-        else:
-            row = await self._db.fetch_one(
-                "SELECT * FROM arkham_report_templates WHERE id = :template_id",
-                {"template_id": template_id},
-            )
+        tenant_id = self.get_tenant_id()
+        row = await self._db.fetch_one(
+            "SELECT * FROM arkham_report_templates WHERE id = :template_id AND tenant_id = :tenant_id",
+            {"template_id": template_id, "tenant_id": str(tenant_id)},
+        )
         return self._row_to_template(row) if row else None
 
     async def list_templates(
@@ -474,14 +381,8 @@ class ReportsShard(ArkhamShard):
         if not self._db:
             return []
 
-        query = "SELECT * FROM arkham_report_templates WHERE 1=1"
-        params: Dict[str, Any] = {}
-
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            query += " AND tenant_id = :tenant_id"
-            params["tenant_id"] = str(tenant_id)
+        query = "SELECT * FROM arkham_report_templates WHERE tenant_id = :tenant_id"
+        params: Dict[str, Any] = {"tenant_id": str(self.get_tenant_id())}
 
         if report_type:
             query += " AND report_type = :report_type"
@@ -505,6 +406,9 @@ class ReportsShard(ArkhamShard):
         retention_days: int = 30,
     ) -> ReportSchedule:
         """Create a new report schedule."""
+        self._validate_parameters(parameters or {})
+        if not await self.get_template(template_id):
+            raise LookupError("Report template not found")
         schedule_id = str(uuid4())
 
         schedule = ReportSchedule(
@@ -519,17 +423,9 @@ class ReportsShard(ArkhamShard):
 
         await self._save_schedule(schedule)
 
-        # Emit event
-        if self._events:
-            await self._events.emit(
-                "reports.schedule.created",
-                {
-                    "schedule_id": schedule_id,
-                    "template_id": template_id,
-                    "cron_expression": cron_expression,
-                },
-                source=self.name,
-            )
+        await self._notify("reports.schedule.created", {
+            "schedule_id": schedule_id, "template_id": template_id, "cron_expression": cron_expression,
+        })
 
         return schedule
 
@@ -543,14 +439,8 @@ class ReportsShard(ArkhamShard):
         if not self._db:
             return []
 
-        query = "SELECT * FROM arkham_report_schedules WHERE 1=1"
-        params: Dict[str, Any] = {}
-
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            query += " AND tenant_id = :tenant_id"
-            params["tenant_id"] = str(tenant_id)
+        query = f"SELECT s.* {_OWNED_SCHEDULES}"
+        params: Dict[str, Any] = {"tenant_id": str(self.get_tenant_id())}
 
         if enabled_only:
             query += " AND enabled = 1"
@@ -567,18 +457,14 @@ class ReportsShard(ArkhamShard):
         if not self._db:
             return False
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            await self._db.execute(
-                "DELETE FROM arkham_report_schedules WHERE id = :id AND tenant_id = :tenant_id",
-                {"id": schedule_id, "tenant_id": str(tenant_id)},
-            )
-        else:
-            await self._db.execute(
-                "DELETE FROM arkham_report_schedules WHERE id = :id",
-                {"id": schedule_id},
-            )
+        params = {"id": schedule_id, "tenant_id": str(self.get_tenant_id())}
+        if not await self._db.fetch_one(
+            "SELECT id FROM arkham_report_schedules WHERE id = :id AND tenant_id = :tenant_id", params
+        ):
+            return False
+        await self._db.execute(
+            "DELETE FROM arkham_report_schedules WHERE id = :id AND tenant_id = :tenant_id", params
+        )
         return True
 
     # === Statistics ===
@@ -588,11 +474,10 @@ class ReportsShard(ArkhamShard):
         if not self._db:
             return ReportStatistics()
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        tenant_filter = " WHERE tenant_id = :tenant_id" if tenant_id else ""
-        tenant_filter_and = " AND tenant_id = :tenant_id" if tenant_id else ""
-        params = {"tenant_id": str(tenant_id)} if tenant_id else {}
+        tenant_id = self.get_tenant_id()
+        tenant_filter = " WHERE tenant_id = :tenant_id"
+        tenant_filter_and = " AND tenant_id = :tenant_id"
+        params = {"tenant_id": str(tenant_id)}
 
         # Total reports
         total = await self._db.fetch_one(
@@ -628,11 +513,11 @@ class ReportsShard(ArkhamShard):
             params,
         )
         schedules = await self._db.fetch_one(
-            f"SELECT COUNT(*) as count FROM arkham_report_schedules{tenant_filter}",
+            f"SELECT COUNT(*) as count {_OWNED_SCHEDULES}",
             params,
         )
         active_schedules = await self._db.fetch_one(
-            f"SELECT COUNT(*) as count FROM arkham_report_schedules WHERE enabled = 1{tenant_filter_and}",
+            f"SELECT COUNT(*) as count {_OWNED_SCHEDULES} AND s.enabled = 1",
             params,
         )
 
@@ -654,6 +539,21 @@ class ReportsShard(ArkhamShard):
         )
 
     # === Private Helper Methods ===
+
+    @staticmethod
+    def _validate_parameters(parameters: dict) -> None:
+        if "endpoints" in parameters:
+            raise ReportInputError("Custom endpoint URLs are unsupported. Use a shared template or a standard report.")
+        if len(json.dumps(parameters)) > 512_000:
+            raise ReportInputError("Report parameters exceed the size limit.")
+
+    async def _notify(self, event_type: str, payload: dict) -> None:
+        """Notify private shard subscribers after persistence succeeds."""
+        if self._events:
+            try:
+                await self._events.emit(event_type, payload, source=self.name)
+            except Exception:
+                logger.warning("Report event delivery failed for %s", event_type)
 
     def _parse_jsonb(self, value: Any, default: Any = None) -> Any:
         """Parse a JSONB field that may be str, dict, list, or None.
@@ -681,7 +581,7 @@ class ReportsShard(ArkhamShard):
         return default
 
     async def _generate_report_inline(self, report: Report) -> ReportGenerationResult:
-        """Generate report inline (stub implementation)."""
+        """Generate the snapshot in the active tenant context."""
         import time
         start_time = time.time()
 
@@ -691,26 +591,20 @@ class ReportsShard(ArkhamShard):
             await self._save_report(report, update=True)
 
             # Generate content by fetching real data
-            await self._generate_content(report)
+            artifact = await self._generate_content(report)
 
             # Update status to completed
             report.status = ReportStatus.COMPLETED
             report.completed_at = datetime.utcnow()
-            await self._save_report(report, update=True)
+            report.file_path = f"/api/reports/{report.id}/download"
+            report.file_size = len(artifact)
+            await self._save_report(report, update=True, artifact=artifact)
 
             processing_time = (time.time() - start_time) * 1000
 
-            # Emit success event
-            if self._events:
-                await self._events.emit(
-                    "reports.report.generated",
-                    {
-                        "report_id": report.id,
-                        "report_type": report.report_type.value,
-                        "processing_time_ms": processing_time,
-                    },
-                    source=self.name,
-                )
+            await self._notify("reports.report.generated", {
+                "report_id": report.id, "report_type": report.report_type.value, "processing_time_ms": processing_time,
+            })
 
             return ReportGenerationResult(
                 report_id=report.id,
@@ -721,323 +615,43 @@ class ReportsShard(ArkhamShard):
             )
 
         except Exception as e:
-            logger.error(f"Report generation failed: {e}")
+            logger.warning("Report %s generation failed (%s)", report.id, type(e).__name__)
             report.status = ReportStatus.FAILED
-            report.error = str(e)
+            report.error = str(e) if isinstance(e, ReportInputError) else "Report generation failed. Check that its source shards are installed."
+            report.file_path = None
+            report.file_size = None
             await self._save_report(report, update=True)
 
-            # Emit failure event
-            if self._events:
-                await self._events.emit(
-                    "reports.report.failed",
-                    {
-                        "report_id": report.id,
-                        "error": str(e),
-                    },
-                    source=self.name,
-                )
+            await self._notify("reports.report.failed", {"report_id": report.id, "error": report.error})
 
             return ReportGenerationResult(
                 report_id=report.id,
                 success=False,
-                errors=[str(e)],
+                errors=[report.error],
             )
 
-    async def _generate_content(self, report: Report) -> None:
-        """Generate report content by fetching real data from other shards."""
-        # Fetch data based on report type
-        data = await self._fetch_report_data(report)
+    async def get_artifact(self, report_id: str) -> bytes | None:
+        """Read only bytes generated by the tenant-aware renderer for this report."""
+        row = await self._db.fetch_one(
+            """SELECT artifact FROM arkham_reports WHERE id = :id AND tenant_id = :tenant_id
+               AND status = 'completed' AND tenant_scoped AND artifact IS NOT NULL""",
+            {"id": report_id, "tenant_id": str(self.get_tenant_id())},
+        )
+        return bytes(row["artifact"]) if row else None
 
-        # Generate output based on format
-        file_ext = report.output_format.value
-        filename = f"report_{report.id}.{file_ext}"
-        file_path = os.path.join(self._reports_dir, filename)
-
-        if report.output_format == ReportFormat.PDF:
-            await self._generate_pdf(file_path, report, data)
-        elif report.output_format == ReportFormat.HTML:
-            await self._generate_html(file_path, report, data)
-        elif report.output_format == ReportFormat.MARKDOWN:
-            await self._generate_markdown(file_path, report, data)
-        elif report.output_format == ReportFormat.JSON:
-            await self._generate_json(file_path, report, data)
-        else:
-            # Fallback to markdown
-            await self._generate_markdown(file_path, report, data)
-
-        report.file_path = file_path
-        report.file_size = os.path.getsize(file_path) if os.path.exists(file_path) else 0
-
-    async def _fetch_report_data(self, report: Report) -> Dict[str, Any]:
-        """Fetch data from shards based on report type."""
-        data: Dict[str, Any] = {
-            "title": report.title,
-            "report_type": report.report_type.value,
-            "generated_at": datetime.utcnow().isoformat(),
-            "parameters": report.parameters,
-        }
-
-        if (
-            report.report_type == ReportType.CUSTOM
-            and report.parameters.get("from_shared_template")
-            and "rendered_content" in report.parameters
-        ):
-            # The caller already rendered this document in its authenticated tenant.
-            data["content"] = {
-                "rendered_content": report.parameters["rendered_content"],
-                "template_name": report.parameters.get("shared_template_name", ""),
-            }
-            return data
-
-        try:
-            async with httpx.AsyncClient(timeout=60.0) as client:
-                if report.report_type == ReportType.SUMMARY:
-                    data["content"] = await self._fetch_summary_data(client, report.parameters)
-                elif report.report_type == ReportType.ENTITY_PROFILE:
-                    data["content"] = await self._fetch_entity_profile_data(client, report.parameters)
-                elif report.report_type == ReportType.TIMELINE:
-                    data["content"] = await self._fetch_timeline_data(client, report.parameters)
-                elif report.report_type == ReportType.CONTRADICTION:
-                    data["content"] = await self._fetch_contradiction_data(client, report.parameters)
-                elif report.report_type == ReportType.ACH_ANALYSIS:
-                    data["content"] = await self._fetch_ach_data(client, report.parameters)
-                elif report.report_type == ReportType.CUSTOM:
-                    data["content"] = await self._fetch_custom_data(client, report.parameters)
-                else:
-                    data["content"] = {"message": "Unknown report type"}
-        except Exception as e:
-            logger.error(f"Failed to fetch report data: {e}")
-            data["content"] = {"error": str(e)}
-
-        return data
-
-    async def _fetch_summary_data(self, client: httpx.AsyncClient, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Fetch system summary data from multiple shards."""
-        summary = {
-            "documents": {"total": 0, "by_status": {}},
-            "entities": {"total": 0, "by_type": {}},
-            "claims": {"total": 0, "verified": 0, "unverified": 0},
-            "contradictions": {"total": 0, "confirmed": 0},
-            "anomalies": {"total": 0, "by_severity": {}},
-            "timeline_events": {"total": 0},
-        }
-
-        # Documents
-        try:
-            resp = await client.get(f"{INTERNAL_API_BASE}/api/documents/count")
-            if resp.status_code == 200:
-                summary["documents"]["total"] = resp.json().get("count", 0)
-        except Exception as e:
-            logger.warning(f"Failed to fetch documents count: {e}")
-
-        # Entities
-        try:
-            resp = await client.get(f"{INTERNAL_API_BASE}/api/entities/count")
-            if resp.status_code == 200:
-                summary["entities"]["total"] = resp.json().get("count", 0)
-        except Exception as e:
-            logger.warning(f"Failed to fetch entities count: {e}")
-
-        # Claims
-        try:
-            resp = await client.get(f"{INTERNAL_API_BASE}/api/claims/count")
-            if resp.status_code == 200:
-                summary["claims"]["total"] = resp.json().get("count", 0)
-        except Exception as e:
-            logger.warning(f"Failed to fetch claims count: {e}")
-
-        # Contradictions
-        try:
-            resp = await client.get(f"{INTERNAL_API_BASE}/api/contradictions/count")
-            if resp.status_code == 200:
-                summary["contradictions"]["total"] = resp.json().get("count", 0)
-        except Exception as e:
-            logger.warning(f"Failed to fetch contradictions count: {e}")
-
-        # Anomalies
-        try:
-            resp = await client.get(f"{INTERNAL_API_BASE}/api/anomalies/count")
-            if resp.status_code == 200:
-                summary["anomalies"]["total"] = resp.json().get("count", 0)
-        except Exception as e:
-            logger.warning(f"Failed to fetch anomalies count: {e}")
-
-        # Timeline
-        try:
-            resp = await client.get(f"{INTERNAL_API_BASE}/api/timeline/stats")
-            if resp.status_code == 200:
-                stats = resp.json()
-                summary["timeline_events"]["total"] = stats.get("total_events", 0)
-        except Exception as e:
-            logger.warning(f"Failed to fetch timeline stats: {e}")
-
-        return summary
-
-    async def _fetch_entity_profile_data(self, client: httpx.AsyncClient, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Fetch entity profile data."""
-        entity_id = params.get("entity_id")
-        if not entity_id:
-            return {"error": "entity_id parameter required"}
-
-        profile = {"entity": None, "relationships": [], "mentions": [], "claims": []}
-
-        # Get entity details
-        try:
-            resp = await client.get(f"{INTERNAL_API_BASE}/api/entities/{entity_id}")
-            if resp.status_code == 200:
-                profile["entity"] = resp.json()
-        except Exception as e:
-            logger.warning(f"Failed to fetch entity: {e}")
-            return {"error": str(e)}
-
-        # Get relationships
-        try:
-            resp = await client.get(f"{INTERNAL_API_BASE}/api/entities/{entity_id}/relationships")
-            if resp.status_code == 200:
-                profile["relationships"] = resp.json()
-        except Exception as e:
-            logger.warning(f"Failed to fetch relationships: {e}")
-
-        # Get claims mentioning entity
-        try:
-            resp = await client.get(f"{INTERNAL_API_BASE}/api/claims/", params={"entity_id": entity_id, "limit": 20})
-            if resp.status_code == 200:
-                profile["claims"] = resp.json().get("items", [])
-        except Exception as e:
-            logger.warning(f"Failed to fetch claims: {e}")
-
-        return profile
-
-    async def _fetch_timeline_data(self, client: httpx.AsyncClient, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Fetch timeline report data."""
-        timeline = {"events": [], "conflicts": [], "stats": {}}
-
-        fetch_params = {"limit": params.get("limit", 100), "offset": 0}
-        if params.get("start_date"):
-            fetch_params["start_date"] = params["start_date"]
-        if params.get("end_date"):
-            fetch_params["end_date"] = params["end_date"]
-
-        # Get events
-        try:
-            resp = await client.get(f"{INTERNAL_API_BASE}/api/timeline/events", params=fetch_params)
-            if resp.status_code == 200:
-                data = resp.json()
-                timeline["events"] = data.get("events", [])
-        except Exception as e:
-            logger.warning(f"Failed to fetch timeline events: {e}")
-
-        # Get conflicts
-        try:
-            resp = await client.get(f"{INTERNAL_API_BASE}/api/timeline/conflicts")
-            if resp.status_code == 200:
-                timeline["conflicts"] = resp.json().get("conflicts", [])
-        except Exception as e:
-            logger.warning(f"Failed to fetch timeline conflicts: {e}")
-
-        # Get stats
-        try:
-            resp = await client.get(f"{INTERNAL_API_BASE}/api/timeline/stats")
-            if resp.status_code == 200:
-                timeline["stats"] = resp.json()
-        except Exception as e:
-            logger.warning(f"Failed to fetch timeline stats: {e}")
-
-        return timeline
-
-    async def _fetch_contradiction_data(self, client: httpx.AsyncClient, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Fetch contradiction analysis data."""
-        contradictions_data = {"contradictions": [], "stats": {}, "chains": []}
-
-        # Get stats
-        try:
-            resp = await client.get(f"{INTERNAL_API_BASE}/api/contradictions/stats")
-            if resp.status_code == 200:
-                contradictions_data["stats"] = resp.json()
-        except Exception as e:
-            logger.warning(f"Failed to fetch contradiction stats: {e}")
-
-        # Get contradictions
-        try:
-            limit = params.get("limit", 50)
-            status = params.get("status")
-            req_params = {"limit": limit}
-            if status:
-                req_params["status"] = status
-
-            resp = await client.get(f"{INTERNAL_API_BASE}/api/contradictions/", params=req_params)
-            if resp.status_code == 200:
-                contradictions_data["contradictions"] = resp.json().get("items", [])
-        except Exception as e:
-            logger.warning(f"Failed to fetch contradictions: {e}")
-
-        return contradictions_data
-
-    async def _fetch_ach_data(self, client: httpx.AsyncClient, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Fetch ACH matrix data."""
-        matrix_id = params.get("matrix_id")
-        if not matrix_id:
-            # Get all matrices
-            try:
-                resp = await client.get(f"{INTERNAL_API_BASE}/api/ach/matrices")
-                if resp.status_code == 200:
-                    return {"matrices": resp.json().get("matrices", [])}
-            except Exception as e:
-                logger.warning(f"Failed to fetch ACH matrices: {e}")
-                return {"error": str(e)}
-            return {"matrices": []}
-
-        # Get specific matrix with full details
-        ach_data = {"matrix": None, "hypotheses": [], "evidence": [], "ratings": []}
-
-        try:
-            resp = await client.get(f"{INTERNAL_API_BASE}/api/ach/matrix/{matrix_id}")
-            if resp.status_code == 200:
-                ach_data["matrix"] = resp.json()
-
-            # Get hypotheses
-            resp = await client.get(f"{INTERNAL_API_BASE}/api/ach/matrix/{matrix_id}/hypotheses")
-            if resp.status_code == 200:
-                ach_data["hypotheses"] = resp.json().get("hypotheses", [])
-
-            # Get evidence
-            resp = await client.get(f"{INTERNAL_API_BASE}/api/ach/matrix/{matrix_id}/evidence")
-            if resp.status_code == 200:
-                ach_data["evidence"] = resp.json().get("evidence", [])
-
-            # Get ratings
-            resp = await client.get(f"{INTERNAL_API_BASE}/api/ach/matrix/{matrix_id}/ratings")
-            if resp.status_code == 200:
-                ach_data["ratings"] = resp.json().get("ratings", [])
-
-        except Exception as e:
-            logger.warning(f"Failed to fetch ACH matrix {matrix_id}: {e}")
-            ach_data["error"] = str(e)
-
-        return ach_data
-
-    async def _fetch_custom_data(self, client: httpx.AsyncClient, params: Dict[str, Any]) -> Dict[str, Any]:
-        """Fetch custom data based on parameters."""
-        custom_data = {}
-
-        # Allow custom endpoints to be specified
-        endpoints = params.get("endpoints", [])
-        if endpoints:
-            for endpoint_config in endpoints:
-                endpoint = endpoint_config.get("url", "")
-                key = endpoint_config.get("key", endpoint)
-                try:
-                    resp = await client.get(f"{INTERNAL_API_BASE}{endpoint}")
-                    if resp.status_code == 200:
-                        custom_data[key] = resp.json()
-                except Exception as e:
-                    logger.warning(f"Failed to fetch custom endpoint {endpoint}: {e}")
-                    custom_data[key] = {"error": str(e)}
-        else:
-            # Default: fetch summary data if no endpoints specified
-            custom_data = await self._fetch_summary_data(client, params)
-
-        return custom_data
+    async def _generate_content(self, report: Report) -> bytes:
+        """Render into a private scratch directory, then persist the completed snapshot."""
+        content = await fetch_report_content(self._db, str(self.get_tenant_id()), report)
+        generator = {
+            ReportFormat.PDF: self._generate_pdf, ReportFormat.HTML: self._generate_html,
+            ReportFormat.MARKDOWN: self._generate_markdown, ReportFormat.JSON: self._generate_json,
+        }[report.output_format]
+        with tempfile.TemporaryDirectory(prefix="arkham-report-") as directory:
+            path = Path(directory) / "output"
+            await generator(str(path), report, {"content": content})
+            if path.stat().st_size > 8 * 1024 * 1024:
+                raise ReportInputError("Report exceeds the 8 MiB export limit. Narrow the selection.")
+            return path.read_bytes()
 
     # === Format Generators ===
 
@@ -1057,9 +671,7 @@ class ReportsShard(ArkhamShard):
                 PageBreak,
             )
         except ImportError:
-            logger.error("reportlab not installed - falling back to text")
-            await self._generate_markdown(file_path.replace(".pdf", ".md"), report, data)
-            return
+            raise ReportInputError("PDF support is unavailable. Choose another format.")
 
         doc = SimpleDocTemplate(file_path, pagesize=letter)
         styles = getSampleStyleSheet()
@@ -1080,7 +692,7 @@ class ReportsShard(ArkhamShard):
         info_style = styles["Normal"]
         story.append(Paragraph(f"<b>Report Type:</b> {report.report_type.value.replace('_', ' ').title()}", info_style))
         story.append(Paragraph(f"<b>Generated:</b> {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC')}", info_style))
-        story.append(Paragraph(f"<b>Report ID:</b> {report.id[:8]}...", info_style))
+        story.append(Paragraph(f"<b>Report ID:</b> {markup_text(report.id[:8])}...", info_style))
         story.append(Spacer(1, 20))
 
         # Content based on report type
@@ -1101,7 +713,8 @@ class ReportsShard(ArkhamShard):
             story.append(Paragraph(f"Generated from template: {template_name}", info_style))
             for line in shared_document_text(content["rendered_content"]).splitlines():
                 if line:
-                    story.append(Paragraph(escape(line), info_style))
+                    for start in range(0, len(line), 2000):
+                        story.append(Paragraph(escape(line[start:start + 2000]), info_style))
                 else:
                     story.append(Spacer(1, 10))
         else:
@@ -1122,39 +735,34 @@ class ReportsShard(ArkhamShard):
 
         # Documents
         docs = content.get("documents", {})
-        story.append(Paragraph(f"<b>Documents:</b> {docs.get('total', 0)} total", normal_style))
+        story.append(Paragraph(f"<b>Documents:</b> {markup_text(docs.get('total', 0))} total", normal_style))
 
         # Entities
         entities = content.get("entities", {})
-        story.append(Paragraph(f"<b>Entities:</b> {entities.get('total', 0)} total", normal_style))
+        story.append(Paragraph(f"<b>Entities:</b> {markup_text(entities.get('total', 0))} total", normal_style))
         by_type = entities.get("by_type", {})
         if by_type:
             for etype, count in list(by_type.items())[:5]:
-                story.append(Paragraph(f"  - {etype}: {count}", normal_style))
+                story.append(Paragraph(f"  - {markup_text(etype)}: {markup_text(count)}", normal_style))
 
         # Claims
         claims = content.get("claims", {})
-        story.append(Paragraph(
-            f"<b>Claims:</b> {claims.get('total', 0)} total "
-            f"({claims.get('verified', 0)} verified)",
-            normal_style
-        ))
+        story.append(Paragraph(f"<b>Claims:</b> {markup_text(claims.get('total', 0))} total", normal_style))
 
         # Contradictions
         contradictions = content.get("contradictions", {})
         story.append(Paragraph(
-            f"<b>Contradictions:</b> {contradictions.get('total', 0)} total "
-            f"({contradictions.get('confirmed', 0)} confirmed)",
+            f"<b>Contradictions:</b> {markup_text(contradictions.get('total', 0))} total",
             normal_style
         ))
 
         # Anomalies
         anomalies = content.get("anomalies", {})
-        story.append(Paragraph(f"<b>Anomalies:</b> {anomalies.get('total', 0)} total", normal_style))
+        story.append(Paragraph(f"<b>Anomalies:</b> {markup_text(anomalies.get('total', 0))} total", normal_style))
 
         # Timeline
         timeline = content.get("timeline_events", {})
-        story.append(Paragraph(f"<b>Timeline Events:</b> {timeline.get('total', 0)}", normal_style))
+        story.append(Paragraph(f"<b>Timeline Events:</b> {markup_text(timeline.get('total', 0))}", normal_style))
 
         story.append(Spacer(1, 20))
 
@@ -1170,11 +778,11 @@ class ReportsShard(ArkhamShard):
             story.append(Paragraph("Entity not found", normal_style))
             return
 
-        story.append(Paragraph(f"Entity Profile: {entity.get('name', 'Unknown')}", heading_style))
+        story.append(Paragraph(f"Entity Profile: {markup_text(entity.get('name', 'Unknown'))}", heading_style))
         story.append(Spacer(1, 10))
 
-        story.append(Paragraph(f"<b>Type:</b> {entity.get('entity_type', 'N/A')}", normal_style))
-        story.append(Paragraph(f"<b>ID:</b> {entity.get('id', 'N/A')}", normal_style))
+        story.append(Paragraph(f"<b>Type:</b> {markup_text(entity.get('entity_type', 'N/A'))}", normal_style))
+        story.append(Paragraph(f"<b>ID:</b> {markup_text(entity.get('id', 'N/A'))}", normal_style))
 
         # Relationships
         relationships = content.get("relationships", [])
@@ -1183,7 +791,7 @@ class ReportsShard(ArkhamShard):
             story.append(Paragraph(f"<b>Relationships ({len(relationships)}):</b>", normal_style))
             for rel in relationships[:10]:
                 story.append(Paragraph(
-                    f"  - {rel.get('relationship_type', 'related to')} {rel.get('target_name', 'Unknown')}",
+                    f"  - {markup_text(rel.get('relationship_type', 'related to'))} {markup_text(rel.get('target_name', 'Unknown'))}",
                     normal_style
                 ))
 
@@ -1194,7 +802,7 @@ class ReportsShard(ArkhamShard):
             story.append(Paragraph(f"<b>Related Claims ({len(claims)}):</b>", normal_style))
             for claim in claims[:5]:
                 text = claim.get("text", "")[:100]
-                story.append(Paragraph(f"  - {text}...", normal_style))
+                story.append(Paragraph(f"  - {markup_text(text)}...", normal_style))
 
         story.append(Spacer(1, 20))
 
@@ -1209,7 +817,7 @@ class ReportsShard(ArkhamShard):
         story.append(Spacer(1, 10))
 
         stats = content.get("stats", {})
-        story.append(Paragraph(f"<b>Total Events:</b> {stats.get('total_events', 0)}", normal_style))
+        story.append(Paragraph(f"<b>Total Events:</b> {markup_text(stats.get('total_events', 0))}", normal_style))
         story.append(Spacer(1, 10))
 
         events = content.get("events", [])
@@ -1218,7 +826,7 @@ class ReportsShard(ArkhamShard):
             for event in events[:50]:
                 date = event.get("date_start", "Unknown date")
                 text = event.get("text", "")[:150]
-                story.append(Paragraph(f"<b>{date}:</b> {text}", normal_style))
+                story.append(Paragraph(f"<b>{markup_text(date)}:</b> {markup_text(text)}", normal_style))
                 story.append(Spacer(1, 4))
 
         conflicts = content.get("conflicts", [])
@@ -1226,7 +834,7 @@ class ReportsShard(ArkhamShard):
             story.append(Spacer(1, 10))
             story.append(Paragraph(f"<b>Temporal Conflicts ({len(conflicts)}):</b>", normal_style))
             for conflict in conflicts[:10]:
-                story.append(Paragraph(f"  - {conflict.get('description', 'Conflict')}", normal_style))
+                story.append(Paragraph(f"  - {markup_text(conflict.get('description', 'Conflict'))}", normal_style))
 
         story.append(Spacer(1, 20))
 
@@ -1241,16 +849,16 @@ class ReportsShard(ArkhamShard):
         story.append(Spacer(1, 10))
 
         stats = content.get("stats", {})
-        story.append(Paragraph(f"<b>Total Contradictions:</b> {stats.get('total', 0)}", normal_style))
+        story.append(Paragraph(f"<b>Total Contradictions:</b> {markup_text(stats.get('total', 0))}", normal_style))
 
         contradictions = content.get("contradictions", [])
         if contradictions:
             story.append(Spacer(1, 10))
             for i, c in enumerate(contradictions[:20]):
                 story.append(Paragraph(f"<b>Contradiction {i+1}:</b>", normal_style))
-                story.append(Paragraph(f"  Status: {c.get('status', 'N/A')}", normal_style))
-                story.append(Paragraph(f"  Severity: {c.get('severity', 'N/A')}", normal_style))
-                story.append(Paragraph(f"  Type: {c.get('contradiction_type', 'N/A')}", normal_style))
+                story.append(Paragraph(f"  Status: {markup_text(c.get('status', 'N/A'))}", normal_style))
+                story.append(Paragraph(f"  Severity: {markup_text(c.get('severity', 'N/A'))}", normal_style))
+                story.append(Paragraph(f"  Type: {markup_text(c.get('contradiction_type', 'N/A'))}", normal_style))
                 story.append(Spacer(1, 6))
 
         story.append(Spacer(1, 20))
@@ -1266,25 +874,25 @@ class ReportsShard(ArkhamShard):
         # Check if single matrix or list
         if "matrix" in content:
             matrix = content.get("matrix", {})
-            story.append(Paragraph(f"ACH Matrix: {matrix.get('title', 'Untitled')}", heading_style))
+            story.append(Paragraph(f"ACH Matrix: {markup_text(matrix.get('title', 'Untitled'))}", heading_style))
             story.append(Spacer(1, 10))
 
-            story.append(Paragraph(f"<b>Description:</b> {matrix.get('description', 'N/A')}", normal_style))
-            story.append(Paragraph(f"<b>Status:</b> {matrix.get('status', 'N/A')}", normal_style))
+            story.append(Paragraph(f"<b>Description:</b> {markup_text(matrix.get('description', 'N/A'))}", normal_style))
+            story.append(Paragraph(f"<b>Status:</b> {markup_text(matrix.get('status', 'N/A'))}", normal_style))
 
             hypotheses = content.get("hypotheses", [])
             if hypotheses:
                 story.append(Spacer(1, 10))
                 story.append(Paragraph(f"<b>Hypotheses ({len(hypotheses)}):</b>", normal_style))
                 for h in hypotheses:
-                    story.append(Paragraph(f"  - {h.get('title', 'Untitled')}", normal_style))
+                    story.append(Paragraph(f"  - {markup_text(h.get('title', 'Untitled'))}", normal_style))
 
             evidence = content.get("evidence", [])
             if evidence:
                 story.append(Spacer(1, 10))
                 story.append(Paragraph(f"<b>Evidence Items ({len(evidence)}):</b>", normal_style))
                 for e in evidence[:10]:
-                    story.append(Paragraph(f"  - {e.get('description', 'No description')[:100]}", normal_style))
+                    story.append(Paragraph(f"  - {markup_text(e.get('description', 'No description')[:100])}", normal_style))
 
         else:
             matrices = content.get("matrices", [])
@@ -1292,8 +900,8 @@ class ReportsShard(ArkhamShard):
             story.append(Spacer(1, 10))
 
             for m in matrices:
-                story.append(Paragraph(f"<b>{m.get('title', 'Untitled')}</b>", normal_style))
-                story.append(Paragraph(f"  Status: {m.get('status', 'N/A')}", normal_style))
+                story.append(Paragraph(f"<b>{markup_text(m.get('title', 'Untitled'))}</b>", normal_style))
+                story.append(Paragraph(f"  Status: {markup_text(m.get('status', 'N/A'))}", normal_style))
                 story.append(Spacer(1, 6))
 
         story.append(Spacer(1, 20))
@@ -1312,17 +920,17 @@ class ReportsShard(ArkhamShard):
             for key, value in d.items():
                 prefix = "&nbsp;" * (indent * 4)
                 if isinstance(value, dict):
-                    story.append(Paragraph(f"{prefix}<b>{key}:</b>", normal_style))
+                    story.append(Paragraph(f"{prefix}<b>{markup_text(key)}:</b>", normal_style))
                     render_dict(value, indent + 1)
                 elif isinstance(value, list):
-                    story.append(Paragraph(f"{prefix}<b>{key}:</b> [{len(value)} items]", normal_style))
+                    story.append(Paragraph(f"{prefix}<b>{markup_text(key)}:</b> [{len(value)} items]", normal_style))
                 else:
-                    story.append(Paragraph(f"{prefix}<b>{key}:</b> {value}", normal_style))
+                    story.append(Paragraph(f"{prefix}<b>{markup_text(key)}:</b> {markup_text(value)}", normal_style))
 
         if isinstance(content, dict):
             render_dict(content)
         else:
-            story.append(Paragraph(str(content), normal_style))
+            story.append(Paragraph(markup_text(content), normal_style))
 
         story.append(Spacer(1, 20))
 
@@ -1355,7 +963,7 @@ class ReportsShard(ArkhamShard):
     <div class="meta">
         <p><strong>Report Type:</strong> {report.report_type.value.replace('_', ' ').title()}</p>
         <p><strong>Generated:</strong> {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC')}</p>
-        <p><strong>Report ID:</strong> {report.id}</p>
+        <p><strong>Report ID:</strong> {markup_text(report.id)}</p>
     </div>
 """
 
@@ -1369,7 +977,7 @@ class ReportsShard(ArkhamShard):
         elif report.report_type == ReportType.CUSTOM:
             html += self._generate_custom_html(content)
         else:
-            html += f"<div class='section'><pre>{json.dumps(content, indent=2, default=str)}</pre></div>"
+            html += f"<div class='section'><pre>{markup_text(json.dumps(content, indent=2, default=str))}</pre></div>"
 
         html += """
 </body>
@@ -1390,12 +998,12 @@ class ReportsShard(ArkhamShard):
         return f"""
     <h2>System Overview</h2>
     <div class="section">
-        <div class="stat"><div class="stat-value">{docs.get('total', 0)}</div><div class="stat-label">Documents</div></div>
-        <div class="stat"><div class="stat-value">{entities.get('total', 0)}</div><div class="stat-label">Entities</div></div>
-        <div class="stat"><div class="stat-value">{claims.get('total', 0)}</div><div class="stat-label">Claims</div></div>
-        <div class="stat"><div class="stat-value">{contradictions.get('total', 0)}</div><div class="stat-label">Contradictions</div></div>
-        <div class="stat"><div class="stat-value">{anomalies.get('total', 0)}</div><div class="stat-label">Anomalies</div></div>
-        <div class="stat"><div class="stat-value">{timeline.get('total', 0)}</div><div class="stat-label">Timeline Events</div></div>
+        <div class="stat"><div class="stat-value">{markup_text(docs.get('total', 0))}</div><div class="stat-label">Documents</div></div>
+        <div class="stat"><div class="stat-value">{markup_text(entities.get('total', 0))}</div><div class="stat-label">Entities</div></div>
+        <div class="stat"><div class="stat-value">{markup_text(claims.get('total', 0))}</div><div class="stat-label">Claims</div></div>
+        <div class="stat"><div class="stat-value">{markup_text(contradictions.get('total', 0))}</div><div class="stat-label">Contradictions</div></div>
+        <div class="stat"><div class="stat-value">{markup_text(anomalies.get('total', 0))}</div><div class="stat-label">Anomalies</div></div>
+        <div class="stat"><div class="stat-value">{markup_text(timeline.get('total', 0))}</div><div class="stat-label">Timeline Events</div></div>
     </div>
 """
 
@@ -1406,23 +1014,23 @@ class ReportsShard(ArkhamShard):
         claims = content.get("claims", [])
 
         html = f"""
-    <h2>Entity: {entity.get('name', 'Unknown')}</h2>
+    <h2>Entity: {markup_text(entity.get('name', 'Unknown'))}</h2>
     <div class="section">
-        <p><strong>Type:</strong> {entity.get('entity_type', 'N/A')}</p>
-        <p><strong>ID:</strong> {entity.get('id', 'N/A')}</p>
+        <p><strong>Type:</strong> {markup_text(entity.get('entity_type', 'N/A'))}</p>
+        <p><strong>ID:</strong> {markup_text(entity.get('id', 'N/A'))}</p>
     </div>
 """
 
         if relationships:
             html += "<h2>Relationships</h2><div class='section'><ul>"
             for rel in relationships[:20]:
-                html += f"<li>{rel.get('relationship_type', 'related to')} {rel.get('target_name', 'Unknown')}</li>"
+                html += f"<li>{markup_text(rel.get('relationship_type', 'related to'))} {markup_text(rel.get('target_name', 'Unknown'))}</li>"
             html += "</ul></div>"
 
         if claims:
             html += "<h2>Related Claims</h2><div class='section'><ul>"
             for claim in claims[:10]:
-                html += f"<li>{claim.get('text', '')[:150]}...</li>"
+                html += f"<li>{markup_text(claim.get('text', '')[:150])}...</li>"
             html += "</ul></div>"
 
         return html
@@ -1435,14 +1043,14 @@ class ReportsShard(ArkhamShard):
         html = f"""
     <h2>Timeline Summary</h2>
     <div class="section">
-        <p><strong>Total Events:</strong> {stats.get('total_events', 0)}</p>
+        <p><strong>Total Events:</strong> {markup_text(stats.get('total_events', 0))}</p>
     </div>
     <h2>Events</h2>
     <table>
         <tr><th>Date</th><th>Event</th><th>Type</th></tr>
 """
         for event in events[:100]:
-            html += f"<tr><td>{event.get('date_start', 'N/A')}</td><td>{event.get('text', '')[:200]}</td><td>{event.get('event_type', 'N/A')}</td></tr>"
+            html += f"<tr><td>{markup_text(event.get('date_start', 'N/A'))}</td><td>{markup_text(event.get('text', '')[:200])}</td><td>{markup_text(event.get('event_type', 'N/A'))}</td></tr>"
 
         html += "</table>"
         return html
@@ -1468,7 +1076,9 @@ class ReportsShard(ArkhamShard):
         """Generate Markdown report."""
         content = data.get("content", {})
 
-        md = f"""# {report.title}
+        # Treat the title as a single line of literal Markdown text.
+        title = re.sub(r"([^\w\s])", r"\\\1", " ".join(report.title.splitlines()))
+        md = f"""# {title}
 
 **Report Type:** {report.report_type.value.replace('_', ' ').title()}
 **Generated:** {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC')}
@@ -1496,7 +1106,9 @@ class ReportsShard(ArkhamShard):
 
 """
         else:
-            md += f"## Content\n\n```json\n{json.dumps(content, indent=2, default=str)}\n```\n"
+            # Indented code cannot be terminated by backticks within document data.
+            literal = json.dumps(content, indent=2, default=str)
+            md += "## Content\n\n" + "\n".join("    " + line for line in literal.splitlines()) + "\n"
 
         with open(file_path, "w", encoding="utf-8") as f:
             f.write(md)
@@ -1517,13 +1129,12 @@ class ReportsShard(ArkhamShard):
         with open(file_path, "w", encoding="utf-8") as f:
             json.dump(output, f, indent=2, default=str)
 
-    async def _save_report(self, report: Report, update: bool = False) -> None:
+    async def _save_report(self, report: Report, update: bool = False, artifact: bytes | None = None) -> None:
         """Save a report to the database."""
         if not self._db:
-            return
+            raise RuntimeError("Reports database unavailable")
 
-        import json
-        tenant_id = self.get_tenant_id_or_none()
+        tenant_id = self.get_tenant_id()
         params = {
             "id": report.id,
             "report_type": report.report_type.value,
@@ -1533,49 +1144,38 @@ class ReportsShard(ArkhamShard):
             "completed_at": report.completed_at.isoformat() if report.completed_at else None,
             "parameters": json.dumps(report.parameters),
             "output_format": report.output_format.value,
-            "file_path": report.file_path,
+            "artifact": artifact,
             "file_size": report.file_size,
             "error": report.error,
             "metadata": json.dumps(report.metadata),
-            "tenant_id": str(tenant_id) if tenant_id else None,
+            "tenant_id": str(tenant_id),
         }
 
         if update:
-            if tenant_id:
-                await self._db.execute("""
-                    UPDATE arkham_reports SET
-                        report_type=:report_type, title=:title, status=:status, created_at=:created_at,
-                        completed_at=:completed_at, parameters=:parameters, output_format=:output_format,
-                        file_path=:file_path, file_size=:file_size, error=:error, metadata=:metadata,
-                        tenant_id=:tenant_id
-                    WHERE id=:id AND tenant_id=:tenant_id
-                """, params)
-            else:
-                await self._db.execute("""
-                    UPDATE arkham_reports SET
-                        report_type=:report_type, title=:title, status=:status, created_at=:created_at,
-                        completed_at=:completed_at, parameters=:parameters, output_format=:output_format,
-                        file_path=:file_path, file_size=:file_size, error=:error, metadata=:metadata
-                    WHERE id=:id
-                """, params)
+            await self._db.execute("""
+                UPDATE arkham_reports SET
+                    report_type=:report_type, title=:title, status=:status, created_at=:created_at,
+                    completed_at=:completed_at, parameters=:parameters, output_format=:output_format,
+                    artifact=:artifact, file_size=:file_size, error=:error, metadata=:metadata
+                WHERE id=:id AND tenant_id=:tenant_id
+            """, params)
         else:
             await self._db.execute("""
                 INSERT INTO arkham_reports (
                     id, report_type, title, status, created_at,
                     completed_at, parameters, output_format,
-                    file_path, file_size, error, metadata, tenant_id
+                    artifact, file_size, error, metadata, tenant_id, tenant_scoped
                 ) VALUES (:id, :report_type, :title, :status, :created_at,
                     :completed_at, :parameters, :output_format,
-                    :file_path, :file_size, :error, :metadata, :tenant_id)
+                    :artifact, :file_size, :error, :metadata, :tenant_id, TRUE)
             """, params)
 
-    async def _save_template(self, template: ReportTemplate, update: bool = False) -> None:
+    async def _save_template(self, template: ReportTemplate) -> None:
         """Save a template to the database."""
         if not self._db:
-            return
+            raise RuntimeError("Reports database unavailable")
 
-        import json
-        tenant_id = self.get_tenant_id_or_none()
+        tenant_id = self.get_tenant_id()
         params = {
             "id": template.id,
             "name": template.name,
@@ -1587,44 +1187,25 @@ class ReportsShard(ArkhamShard):
             "created_at": template.created_at.isoformat(),
             "updated_at": template.updated_at.isoformat(),
             "metadata": json.dumps(template.metadata),
-            "tenant_id": str(tenant_id) if tenant_id else None,
+            "tenant_id": str(tenant_id),
         }
 
-        if update:
-            if tenant_id:
-                await self._db.execute("""
-                    UPDATE arkham_report_templates SET
-                        name=:name, report_type=:report_type, description=:description,
-                        parameters_schema=:parameters_schema, default_format=:default_format, template_content=:template_content,
-                        created_at=:created_at, updated_at=:updated_at, metadata=:metadata, tenant_id=:tenant_id
-                    WHERE id=:id AND tenant_id=:tenant_id
-                """, params)
-            else:
-                await self._db.execute("""
-                    UPDATE arkham_report_templates SET
-                        name=:name, report_type=:report_type, description=:description,
-                        parameters_schema=:parameters_schema, default_format=:default_format, template_content=:template_content,
-                        created_at=:created_at, updated_at=:updated_at, metadata=:metadata
-                    WHERE id=:id
-                """, params)
-        else:
-            await self._db.execute("""
-                INSERT INTO arkham_report_templates (
-                    id, name, report_type, description,
-                    parameters_schema, default_format, template_content,
-                    created_at, updated_at, metadata, tenant_id
-                ) VALUES (:id, :name, :report_type, :description,
-                    :parameters_schema, :default_format, :template_content,
-                    :created_at, :updated_at, :metadata, :tenant_id)
-            """, params)
+        await self._db.execute("""
+            INSERT INTO arkham_report_templates (
+                id, name, report_type, description,
+                parameters_schema, default_format, template_content,
+                created_at, updated_at, metadata, tenant_id
+            ) VALUES (:id, :name, :report_type, :description,
+                :parameters_schema, :default_format, :template_content,
+                :created_at, :updated_at, :metadata, :tenant_id)
+        """, params)
 
-    async def _save_schedule(self, schedule: ReportSchedule, update: bool = False) -> None:
+    async def _save_schedule(self, schedule: ReportSchedule) -> None:
         """Save a schedule to the database."""
         if not self._db:
-            return
+            raise RuntimeError("Reports database unavailable")
 
-        import json
-        tenant_id = self.get_tenant_id_or_none()
+        tenant_id = self.get_tenant_id()
         params = {
             "id": schedule.id,
             "template_id": schedule.template_id,
@@ -1637,40 +1218,24 @@ class ReportsShard(ArkhamShard):
             "retention_days": schedule.retention_days,
             "email_recipients": json.dumps(schedule.email_recipients),
             "metadata": json.dumps(schedule.metadata),
-            "tenant_id": str(tenant_id) if tenant_id else None,
+            "tenant_id": str(tenant_id),
         }
 
-        if update:
-            if tenant_id:
-                await self._db.execute("""
-                    UPDATE arkham_report_schedules SET
-                        template_id=:template_id, cron_expression=:cron_expression, enabled=:enabled,
-                        last_run=:last_run, next_run=:next_run, parameters=:parameters,
-                        output_format=:output_format, retention_days=:retention_days, email_recipients=:email_recipients,
-                        metadata=:metadata, tenant_id=:tenant_id
-                    WHERE id=:id AND tenant_id=:tenant_id
-                """, params)
-            else:
-                await self._db.execute("""
-                    UPDATE arkham_report_schedules SET
-                        template_id=:template_id, cron_expression=:cron_expression, enabled=:enabled,
-                        last_run=:last_run, next_run=:next_run, parameters=:parameters,
-                        output_format=:output_format, retention_days=:retention_days, email_recipients=:email_recipients, metadata=:metadata
-                    WHERE id=:id
-                """, params)
-        else:
-            await self._db.execute("""
-                INSERT INTO arkham_report_schedules (
-                    id, template_id, cron_expression, enabled,
-                    last_run, next_run, parameters,
-                    output_format, retention_days, email_recipients, metadata, tenant_id
-                ) VALUES (:id, :template_id, :cron_expression, :enabled,
-                    :last_run, :next_run, :parameters,
-                    :output_format, :retention_days, :email_recipients, :metadata, :tenant_id)
-            """, params)
+        await self._db.execute("""
+            INSERT INTO arkham_report_schedules (
+                id, template_id, cron_expression, enabled,
+                last_run, next_run, parameters,
+                output_format, retention_days, email_recipients, metadata, tenant_id
+            ) VALUES (:id, :template_id, :cron_expression, :enabled,
+                :last_run, :next_run, :parameters,
+                :output_format, :retention_days, :email_recipients, :metadata, :tenant_id)
+        """, params)
 
     def _row_to_report(self, row: Dict[str, Any]) -> Report:
         """Convert database row to Report object."""
+        # Older shared reports cached an unscoped template lookup in their parameters.
+        scoped = bool(row.get("tenant_scoped"))
+        parameters = self._parse_jsonb(row.get("parameters"), {}) if scoped else {}
         return Report(
             id=row["id"],
             report_type=ReportType(row["report_type"]),
@@ -1678,12 +1243,12 @@ class ReportsShard(ArkhamShard):
             status=ReportStatus(row["status"]),
             created_at=datetime.fromisoformat(row["created_at"]) if row["created_at"] else datetime.utcnow(),
             completed_at=datetime.fromisoformat(row["completed_at"]) if row["completed_at"] else None,
-            parameters=self._parse_jsonb(row.get("parameters"), {}),
+            parameters=parameters,
             output_format=ReportFormat(row["output_format"]) if row["output_format"] else ReportFormat.HTML,
-            file_path=row["file_path"],
+            file_path=f"/api/reports/{row['id']}/download" if row.get("has_artifact") else None,
             file_size=row["file_size"],
-            error=row["error"],
-            metadata=self._parse_jsonb(row.get("metadata"), {}),
+            error=("Report generation failed." if row["error"] and not scoped else row["error"]),
+            metadata=self._parse_jsonb(row.get("metadata"), {}) if scoped else {},
         )
 
     def _row_to_template(self, row: Dict[str, Any]) -> ReportTemplate:

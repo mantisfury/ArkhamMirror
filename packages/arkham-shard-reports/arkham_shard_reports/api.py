@@ -4,11 +4,11 @@ Reports Shard - FastAPI Routes
 REST API endpoints for report generation and management.
 """
 
+import re
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
-from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import Response
 from pydantic import BaseModel, Field
 
 from arkham_frame.auth.dependencies import require_analyst, require_tenant_user
@@ -27,8 +27,9 @@ from .models import (
     ReportStatus,
     ReportType,
 )
+from .sources import ReportInputError
 
-router = APIRouter(prefix="/api/reports", tags=["reports"])
+router = APIRouter(prefix="/api/reports", tags=["reports"], dependencies=[Depends(require_tenant_user)])
 
 # === Pydantic Request/Response Models ===
 
@@ -36,7 +37,7 @@ router = APIRouter(prefix="/api/reports", tags=["reports"])
 class ReportCreate(BaseModel):
     """Request model for creating a report."""
     report_type: ReportType = Field(..., description="Type of report")
-    title: str = Field(..., description="Report title")
+    title: str = Field(..., min_length=1, max_length=500, description="Report title")
     parameters: Optional[Dict[str, Any]] = Field(default=None, description="Generation parameters")
     output_format: ReportFormat = Field(default=ReportFormat.HTML)
 
@@ -67,12 +68,12 @@ class ReportListResponse(BaseModel):
 
 class TemplateCreate(BaseModel):
     """Request model for creating a template."""
-    name: str = Field(..., description="Template name")
+    name: str = Field(..., min_length=1, max_length=500, description="Template name")
     report_type: ReportType
-    description: str = Field(..., description="Template description")
+    description: str = Field(..., max_length=8_000, description="Template description")
     parameters_schema: Optional[Dict[str, Any]] = Field(default=None)
     default_format: ReportFormat = Field(default=ReportFormat.HTML)
-    template_content: str = Field(default="")
+    template_content: str = Field(default="", max_length=512_000)
 
 
 class TemplateResponse(BaseModel):
@@ -92,7 +93,7 @@ class TemplateResponse(BaseModel):
 class ScheduleCreate(BaseModel):
     """Request model for creating a schedule."""
     template_id: str = Field(..., description="Template to use")
-    cron_expression: str = Field(..., description="Cron schedule")
+    cron_expression: str = Field(..., min_length=1, max_length=200, description="Cron schedule")
     parameters: Optional[Dict[str, Any]] = Field(default=None)
     output_format: ReportFormat = Field(default=ReportFormat.HTML)
     retention_days: int = Field(default=30, ge=1, le=365)
@@ -116,7 +117,7 @@ class ScheduleResponse(BaseModel):
 class PreviewRequest(BaseModel):
     """Request model for report preview."""
     report_type: ReportType
-    title: str
+    title: str = Field(min_length=1, max_length=500)
     parameters: Optional[Dict[str, Any]] = None
     output_format: ReportFormat = ReportFormat.HTML
 
@@ -165,6 +166,13 @@ def get_shard(request: Request) -> "ReportsShard":
     if not shard:
         raise HTTPException(status_code=503, detail="Reports shard not available")
     return shard
+
+
+async def _generate_report(shard, **options):
+    try:
+        return await shard.generate_report(**options)
+    except ReportInputError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
 
 def _report_to_response(report) -> ReportResponse:
@@ -293,12 +301,16 @@ async def list_reports(
     )
 
 
-@router.post("/", response_model=ReportResponse, status_code=201)
+@router.post("/", response_model=ReportResponse, status_code=201, dependencies=[Depends(require_analyst)])
 async def create_report(request: Request, body: ReportCreate):
     """Generate a new report."""
     shard = get_shard(request)
 
-    report = await shard.generate_report(
+    reserved = {"from_shared_template", "shared_template_id", "shared_template_name", "rendered_content"}
+    if reserved.intersection(body.parameters or {}):
+        raise HTTPException(status_code=422, detail="Use the shared-template route to generate this report.")
+    report = await _generate_report(
+        shard,
         report_type=body.report_type,
         title=body.title,
         parameters=body.parameters,
@@ -308,19 +320,7 @@ async def create_report(request: Request, body: ReportCreate):
     return _report_to_response(report)
 
 
-@router.get("/{report_id}", response_model=ReportResponse)
-async def get_report(request: Request, report_id: str):
-    """Get a specific report by ID."""
-    shard = get_shard(request)
-    report = await shard.get_report(report_id)
-
-    if not report:
-        raise HTTPException(status_code=404, detail=f"Report {report_id} not found")
-
-    return _report_to_response(report)
-
-
-@router.delete("/{report_id}", status_code=204)
+@router.delete("/{report_id}", status_code=204, dependencies=[Depends(require_analyst)])
 async def delete_report(request: Request, report_id: str):
     """Delete a report."""
     shard = get_shard(request)
@@ -339,14 +339,10 @@ async def get_report_content(request: Request, report_id: str):
     if not report:
         raise HTTPException(status_code=404, detail=f"Report {report_id} not found")
 
-    if not report.file_path:
-        raise HTTPException(status_code=404, detail=f"Report file not found")
-
-    file_path = Path(report.file_path)
-    if not file_path.exists():
-        raise HTTPException(status_code=404, detail=f"Report file not found on disk")
-
-    content = file_path.read_text(encoding='utf-8')
+    artifact = await _report_artifact(shard, report)
+    if report.output_format == ReportFormat.PDF:
+        raise HTTPException(status_code=415, detail="Download this PDF to view it.")
+    content = artifact.decode("utf-8")
     return {
         "id": report.id,
         "title": report.title,
@@ -366,27 +362,29 @@ async def download_report(request: Request, report_id: str):
     if not report:
         raise HTTPException(status_code=404, detail=f"Report {report_id} not found")
 
-    if not report.file_path:
-        raise HTTPException(status_code=404, detail=f"Report file not generated yet")
-
-    file_path = Path(report.file_path)
-    if not file_path.exists():
-        raise HTTPException(status_code=404, detail=f"Report file not found on disk")
-
-    # Determine media type based on format
-    media_types = {
-        'html': 'text/html',
-        'pdf': 'application/pdf',
-        'markdown': 'text/markdown',
-        'json': 'application/json',
-    }
-    media_type = media_types.get(report.output_format, 'application/octet-stream')
-
-    return FileResponse(
-        path=str(file_path),
-        filename=f"{report.title.replace(' ', '_')}.{report.output_format}",
-        media_type=media_type,
+    artifact = await _report_artifact(shard, report)
+    media_type, extension = {
+        ReportFormat.HTML: ("text/html", "html"), ReportFormat.PDF: ("application/pdf", "pdf"),
+        ReportFormat.MARKDOWN: ("text/markdown", "md"), ReportFormat.JSON: ("application/json", "json"),
+    }[report.output_format]
+    safe_id = re.sub(r"[^a-zA-Z0-9-]", "_", report.id)[:64]
+    return Response(
+        artifact, media_type=media_type, headers={
+            "Content-Disposition": f'attachment; filename="report-{safe_id}.{extension}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+            "Content-Security-Policy": "sandbox; default-src 'none'; style-src 'unsafe-inline'",
+        },
     )
+
+
+async def _report_artifact(shard, report) -> bytes:
+    if report.status != ReportStatus.COMPLETED:
+        raise HTTPException(status_code=404, detail="Report file is unavailable.")
+    artifact = await shard.get_artifact(report.id)
+    if artifact is None:
+        raise HTTPException(status_code=409, detail="This report predates tenant-scoped exports. Generate a new report to view or download it.")
+    return artifact
 
 
 # === Templates ===
@@ -415,7 +413,7 @@ async def list_templates(
 class ApplySharedTemplateRequest(BaseModel):
     """Request to apply a shared template for report generation."""
     template_id: str = Field(..., description="Template ID from Templates shard")
-    title: str = Field(..., description="Report title")
+    title: str = Field(..., min_length=1, max_length=500, description="Report title")
     placeholder_values: Dict[str, Any] = Field(default_factory=dict, description="Values for placeholders")
     output_format: ReportFormat = Field(default=ReportFormat.HTML)
     parameters: Optional[Dict[str, Any]] = Field(default=None, description="Additional report parameters")
@@ -424,14 +422,13 @@ class ApplySharedTemplateRequest(BaseModel):
 @router.get(
     "/templates/shared",
     response_model=SharedTemplatesResponse,
-    dependencies=[Depends(require_tenant_user)],
 )
 async def get_shared_templates(request: Request, limit: int = Query(50, ge=1, le=200)):
     """List active shared templates in the current tenant."""
     return await list_shared_templates(request, "REPORT", limit)
 
 
-@router.get("/templates/shared/{template_id}", dependencies=[Depends(require_tenant_user)])
+@router.get("/templates/shared/{template_id}")
 async def get_shared_template_detail(template_id: str, request: Request):
     """Get a shared template in the current tenant."""
     return await get_shared_template(request, template_id)
@@ -440,7 +437,7 @@ async def get_shared_template_detail(template_id: str, request: Request):
 @router.post(
     "/from-shared-template",
     response_model=ReportResponse,
-    dependencies=[Depends(require_tenant_user), Depends(require_analyst)],
+    dependencies=[Depends(require_analyst)],
 )
 async def create_report_from_shared_template(body: ApplySharedTemplateRequest, request: Request):
     """Render a shared template and save the report for the same tenant."""
@@ -453,7 +450,8 @@ async def create_report_from_shared_template(body: ApplySharedTemplateRequest, r
         "shared_template_name": name,
         "rendered_content": content,
     }
-    report = await shard.generate_report(
+    report = await _generate_report(
+        shard,
         report_type=ReportType.CUSTOM,
         title=body.title,
         parameters=parameters,
@@ -474,7 +472,7 @@ async def get_template(request: Request, template_id: str):
     return _template_to_response(template)
 
 
-@router.post("/templates", response_model=TemplateResponse, status_code=201)
+@router.post("/templates", response_model=TemplateResponse, status_code=201, dependencies=[Depends(require_analyst)])
 async def create_template(request: Request, body: TemplateCreate):
     """Create a new report template."""
     shard = get_shard(request)
@@ -511,28 +509,25 @@ async def list_schedules(
     return [_schedule_to_response(s) for s in schedules]
 
 
-@router.post("/schedules", response_model=ScheduleResponse, status_code=201)
+@router.post("/schedules", response_model=ScheduleResponse, status_code=201, dependencies=[Depends(require_analyst)])
 async def create_schedule(request: Request, body: ScheduleCreate):
     """Create a new report schedule."""
     shard = get_shard(request)
 
-    # Verify template exists
-    template = await shard.get_template(body.template_id)
-    if not template:
-        raise HTTPException(status_code=404, detail=f"Template {body.template_id} not found")
-
-    schedule = await shard.create_schedule(
-        template_id=body.template_id,
-        cron_expression=body.cron_expression,
-        parameters=body.parameters,
-        output_format=body.output_format,
-        retention_days=body.retention_days,
-    )
+    try:
+        schedule = await shard.create_schedule(
+            template_id=body.template_id, cron_expression=body.cron_expression,
+            parameters=body.parameters, output_format=body.output_format, retention_days=body.retention_days,
+        )
+    except LookupError as error:
+        raise HTTPException(status_code=404, detail="Report template not found") from error
+    except ReportInputError as error:
+        raise HTTPException(status_code=422, detail=str(error)) from error
 
     return _schedule_to_response(schedule)
 
 
-@router.delete("/schedules/{schedule_id}", status_code=204)
+@router.delete("/schedules/{schedule_id}", status_code=204, dependencies=[Depends(require_analyst)])
 async def delete_schedule(request: Request, schedule_id: str):
     """Delete a report schedule."""
     shard = get_shard(request)
@@ -545,7 +540,7 @@ async def delete_schedule(request: Request, schedule_id: str):
 # === Preview ===
 
 
-@router.post("/preview", response_model=PreviewResponse)
+@router.post("/preview", response_model=PreviewResponse, dependencies=[Depends(require_analyst)])
 async def preview_report(body: PreviewRequest):
     """Preview a report without saving it."""
     # Stub implementation
@@ -650,3 +645,14 @@ async def list_failed_reports(
         limit=limit,
         offset=offset,
     )
+
+@router.get("/{report_id}", response_model=ReportResponse)
+async def get_report(request: Request, report_id: str):
+    """Get a specific report by ID."""
+    shard = get_shard(request)
+    report = await shard.get_report(report_id)
+
+    if not report:
+        raise HTTPException(status_code=404, detail=f"Report {report_id} not found")
+
+    return _report_to_response(report)

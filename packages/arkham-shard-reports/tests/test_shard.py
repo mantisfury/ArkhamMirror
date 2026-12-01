@@ -7,6 +7,8 @@ Tests for ReportsShard class and methods.
 import pytest
 from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock
+from uuid import uuid4
+from arkham_frame.middleware.tenant import set_current_tenant_id
 
 from arkham_shard_reports.shard import ReportsShard
 from arkham_shard_reports.models import (
@@ -37,7 +39,16 @@ def mock_frame():
 
 
 @pytest.fixture
-async def shard(mock_frame):
+def tenant_context():
+    set_current_tenant_id(uuid4())
+    try:
+        yield
+    finally:
+        set_current_tenant_id(None)
+
+
+@pytest.fixture
+async def shard(mock_frame, tenant_context):
     """Create and initialize a ReportsShard."""
     shard = ReportsShard()
     await shard.initialize(mock_frame)
@@ -55,7 +66,7 @@ class TestShardMetadata:
     def test_shard_version(self):
         """Verify shard version is semver."""
         shard = ReportsShard()
-        assert shard.version == "0.1.1"
+        assert shard.version == "0.1.2"
 
     def test_shard_description(self):
         """Verify shard has description."""
@@ -107,7 +118,7 @@ class TestReportGeneration:
         assert report is not None
         assert report.report_type == ReportType.SUMMARY
         assert report.title == "Test Summary Report"
-        assert report.status == ReportStatus.PENDING
+        assert report.status == ReportStatus.COMPLETED
         assert report.parameters["date_range"] == "last_7_days"
 
     @pytest.mark.asyncio
@@ -298,6 +309,7 @@ class TestSchedules:
     @pytest.mark.asyncio
     async def test_create_schedule(self, shard):
         """Test creating a schedule."""
+        shard.get_template = AsyncMock(return_value=ReportTemplate(id="tmpl-1", name="Schedule", report_type=ReportType.SUMMARY, description=""))
         schedule = await shard.create_schedule(
             template_id="tmpl-1",
             cron_expression="0 9 * * 1",
@@ -337,6 +349,7 @@ class TestSchedules:
     @pytest.mark.asyncio
     async def test_delete_schedule(self, shard):
         """Test deleting a schedule."""
+        shard._db.fetch_one.return_value = {"id": "sched-1"}
         success = await shard.delete_schedule("sched-1")
         assert success is True
 

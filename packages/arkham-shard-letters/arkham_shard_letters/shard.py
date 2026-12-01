@@ -6,12 +6,15 @@ including FOIA requests, complaints, legal correspondence, and custom documents.
 """
 
 import logging
-import os
+import html
 import re
-import tempfile
+import textwrap
 from datetime import datetime
 from typing import Any, Dict, List, Optional
+from urllib.parse import quote
 from uuid import uuid4
+
+from anyio import CapacityLimiter, to_thread
 
 from arkham_frame import ArkhamShard
 
@@ -20,6 +23,7 @@ from .models import (
     Letter,
     LetterExportResult,
     LetterFilter,
+    LetterSizeError,
     LetterStatistics,
     LetterStatus,
     LetterTemplate,
@@ -28,6 +32,39 @@ from .models import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+_MAX_TEXT_CHARS = 100_000
+_MAX_DOCUMENT_LINES = 2_000
+_TEXT_FIELDS = (
+    "title", "content", "subject", "re_line", "reference_number",
+    "sender_name", "sender_address", "sender_email",
+    "recipient_name", "recipient_address", "recipient_email",
+)
+
+
+def _text_size(letter: Letter) -> int:
+    return sum(len(getattr(letter, field) or "") for field in _TEXT_FIELDS)
+
+
+def _check_size(size: int, previous: int = 0) -> None:
+    # Owners of oversized older letters can shorten their text in stages.
+    if size > max(_MAX_TEXT_CHARS, previous):
+        raise LetterSizeError(f"Letter text and template text are limited to {_MAX_TEXT_CHARS:,} characters.")
+
+
+# List/detail queries must not load binary exports or expose legacy host paths.
+_LETTER_COLUMNS = """
+    id, title, letter_type, status, content, template_id,
+    recipient_name, recipient_address, recipient_email,
+    sender_name, sender_address, sender_email, subject, reference_number, re_line,
+    created_at, updated_at, finalized_at, sent_at, metadata,
+    last_export_format, last_exported_at, (last_export_content IS NOT NULL) AS has_export
+"""
+
+
+def _download_url(letter_id: str) -> str:
+    return f"/api/letters/{quote(letter_id, safe='')}/download"
 
 
 class LettersShard(ArkhamShard):
@@ -44,7 +81,7 @@ class LettersShard(ArkhamShard):
     """
 
     name = "letters"
-    version = "0.1.1"
+    version = "0.1.2"
     description = "Letter generation - create formal letters from templates"
 
     def __init__(self):
@@ -54,8 +91,8 @@ class LettersShard(ArkhamShard):
         self._events = None
         self._llm = None
         self._storage = None
+        self._export_limiter = CapacityLimiter(2)
         self._initialized = False
-        self._letters_dir = None
 
     async def initialize(self, frame) -> None:
         """Initialize shard with frame services."""
@@ -64,10 +101,6 @@ class LettersShard(ArkhamShard):
         self._events = frame.events
         self._llm = getattr(frame, "llm", None)
         self._storage = getattr(frame, "storage", None)
-
-        # Setup letters output directory
-        self._letters_dir = os.path.join(tempfile.gettempdir(), "arkham_letters")
-        os.makedirs(self._letters_dir, exist_ok=True)
 
         # Create database schema
         await self._create_schema()
@@ -94,8 +127,7 @@ class LettersShard(ArkhamShard):
     async def _create_schema(self) -> None:
         """Create database tables for letters shard."""
         if not self._db:
-            logger.warning("Database not available, skipping schema creation")
-            return
+            raise RuntimeError("Letters requires a database")
 
         # Letters table
         await self._db.execute("""
@@ -173,26 +205,20 @@ class LettersShard(ArkhamShard):
             CREATE INDEX IF NOT EXISTS idx_templates_type ON arkham_letter_templates(letter_type)
         """)
 
-        # ===========================================
-        # Multi-tenancy Migration
-        # ===========================================
+        # Existing rows with unknown ownership stay inaccessible.
+        await self._db.execute("ALTER TABLE arkham_letters ADD COLUMN IF NOT EXISTS tenant_id UUID")
+        await self._db.execute("ALTER TABLE arkham_letter_templates ADD COLUMN IF NOT EXISTS tenant_id UUID")
+        await self._db.execute("ALTER TABLE arkham_letters ADD COLUMN IF NOT EXISTS last_export_content BYTEA")
+
+        # Previous versions could copy text from another tenant through either
+        # template interface. The link metadata is editable, so it cannot prove
+        # where that stored text came from. Preserve uncertain rows for review.
+        await self._db.execute("ALTER TABLE arkham_letters ADD COLUMN IF NOT EXISTS content_reviewed BOOLEAN")
         await self._db.execute("""
-            DO $$
-            DECLARE
-                tables_to_update TEXT[] := ARRAY['arkham_letters', 'arkham_letter_templates'];
-                tbl TEXT;
-            BEGIN
-                FOREACH tbl IN ARRAY tables_to_update LOOP
-                    IF NOT EXISTS (
-                        SELECT 1 FROM information_schema.columns
-                        WHERE table_schema = 'public'
-                        AND table_name = tbl
-                        AND column_name = 'tenant_id'
-                    ) THEN
-                        EXECUTE format('ALTER TABLE %I ADD COLUMN tenant_id UUID', tbl);
-                    END IF;
-                END LOOP;
-            END $$;
+            UPDATE arkham_letters SET content_reviewed = (
+                template_id IS NULL AND COALESCE(metadata, '') !~
+                    '"(from_template|from_shared_template|shared_template_id)"[[:space:]]*:'
+            ) WHERE content_reviewed IS NULL
         """)
 
         await self._db.execute("""
@@ -221,6 +247,8 @@ class LettersShard(ArkhamShard):
         metadata: Optional[Dict[str, Any]] = None,
     ) -> Letter:
         """Create a new letter."""
+        if template_id is not None and not await self.get_template(template_id):
+            raise LookupError("Letter template not found")
         letter_id = str(uuid4())
         now = datetime.utcnow()
 
@@ -239,6 +267,7 @@ class LettersShard(ArkhamShard):
             metadata=metadata or {},
         )
 
+        _check_size(_text_size(letter))
         await self._save_letter(letter)
 
         # Emit event
@@ -261,18 +290,10 @@ class LettersShard(ArkhamShard):
         if not self._db:
             return None
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            row = await self._db.fetch_one(
-                "SELECT * FROM arkham_letters WHERE id = ? AND tenant_id = ?",
-                [letter_id, str(tenant_id)],
-            )
-        else:
-            row = await self._db.fetch_one(
-                "SELECT * FROM arkham_letters WHERE id = ?",
-                [letter_id],
-            )
+        row = await self._db.fetch_one(
+            f"SELECT {_LETTER_COLUMNS} FROM arkham_letters WHERE id = ? AND tenant_id = ? AND content_reviewed IS TRUE",
+            [letter_id, str(self.get_tenant_id())],
+        )
         return self._row_to_letter(row) if row else None
 
     async def list_letters(
@@ -285,14 +306,8 @@ class LettersShard(ArkhamShard):
         if not self._db:
             return []
 
-        query = "SELECT * FROM arkham_letters WHERE 1=1"
-        params = []
-
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            query += " AND tenant_id = ?"
-            params.append(str(tenant_id))
+        query = f"SELECT {_LETTER_COLUMNS} FROM arkham_letters WHERE tenant_id = ? AND content_reviewed IS TRUE"
+        params = [str(self.get_tenant_id())]
 
         if filter:
             if filter.status:
@@ -331,6 +346,8 @@ class LettersShard(ArkhamShard):
         if not letter:
             return None
 
+        previous_size = _text_size(letter)
+
         # Update fields
         if title is not None:
             letter.title = title
@@ -353,6 +370,7 @@ class LettersShard(ArkhamShard):
         if metadata is not None:
             letter.metadata.update(metadata)
 
+        _check_size(_text_size(letter), previous_size)
         letter.updated_at = datetime.utcnow()
 
         await self._save_letter(letter, update=True)
@@ -382,63 +400,24 @@ class LettersShard(ArkhamShard):
         if not self._db:
             return False
 
-        # Get letter to delete exported files (get_letter already filters by tenant)
-        letter = await self.get_letter(letter_id)
-        if not letter:
-            return False
-
-        # Delete exported file if exists
-        if letter.last_export_path and self._storage:
-            try:
-                await self._storage.delete(letter.last_export_path)
-            except Exception as e:
-                logger.warning(f"Failed to delete letter file: {e}")
-
-        # Delete from database with tenant filter
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            await self._db.execute(
-                "DELETE FROM arkham_letters WHERE id = ? AND tenant_id = ?",
-                [letter_id, str(tenant_id)],
-            )
-        else:
-            await self._db.execute(
-                "DELETE FROM arkham_letters WHERE id = ?",
-                [letter_id],
-            )
-
-        return True
+        # The snapshot is part of this row. Never follow a persisted filesystem path.
+        removed = await self._db.execute_affected(
+            "DELETE FROM arkham_letters WHERE id = ? AND tenant_id = ? AND content_reviewed IS TRUE",
+            [letter_id, str(self.get_tenant_id())],
+        )
+        return removed == 1
 
     async def get_count(self, status: Optional[str] = None) -> int:
         """Get count of letters, optionally filtered by status."""
         if not self._db:
             return 0
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-
+        query = "SELECT COUNT(*) as count FROM arkham_letters WHERE tenant_id = ? AND content_reviewed IS TRUE"
+        params = [str(self.get_tenant_id())]
         if status:
-            if tenant_id:
-                result = await self._db.fetch_one(
-                    "SELECT COUNT(*) as count FROM arkham_letters WHERE status = ? AND tenant_id = ?",
-                    [status, str(tenant_id)],
-                )
-            else:
-                result = await self._db.fetch_one(
-                    "SELECT COUNT(*) as count FROM arkham_letters WHERE status = ?",
-                    [status],
-                )
-        else:
-            if tenant_id:
-                result = await self._db.fetch_one(
-                    "SELECT COUNT(*) as count FROM arkham_letters WHERE tenant_id = ?",
-                    [str(tenant_id)],
-                )
-            else:
-                result = await self._db.fetch_one(
-                    "SELECT COUNT(*) as count FROM arkham_letters"
-                )
-
+            query += " AND status = ?"
+            params.append(status)
+        result = await self._db.fetch_one(query, params)
         return result["count"] if result else 0
 
     # === Public API Methods - Templates ===
@@ -458,6 +437,7 @@ class LettersShard(ArkhamShard):
         template_id = str(uuid4())
         now = datetime.utcnow()
 
+        _check_size(len(content_template) + len(subject_template or ""))
         # Extract placeholders from template
         placeholders = self._extract_placeholders(content_template)
         if subject_template:
@@ -501,18 +481,10 @@ class LettersShard(ArkhamShard):
         if not self._db:
             return None
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            row = await self._db.fetch_one(
-                "SELECT * FROM arkham_letter_templates WHERE id = ? AND tenant_id = ?",
-                [template_id, str(tenant_id)],
-            )
-        else:
-            row = await self._db.fetch_one(
-                "SELECT * FROM arkham_letter_templates WHERE id = ?",
-                [template_id],
-            )
+        row = await self._db.fetch_one(
+            "SELECT * FROM arkham_letter_templates WHERE id = ? AND tenant_id = ?",
+            [template_id, str(self.get_tenant_id())],
+        )
         return self._row_to_template(row) if row else None
 
     async def list_templates(
@@ -525,14 +497,8 @@ class LettersShard(ArkhamShard):
         if not self._db:
             return []
 
-        query = "SELECT * FROM arkham_letter_templates WHERE 1=1"
-        params = []
-
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            query += " AND tenant_id = ?"
-            params.append(str(tenant_id))
+        query = "SELECT * FROM arkham_letter_templates WHERE tenant_id = ?"
+        params = [str(self.get_tenant_id())]
 
         if letter_type:
             query += " AND letter_type = ?"
@@ -557,6 +523,10 @@ class LettersShard(ArkhamShard):
         if not template:
             return None
 
+        previous_size = len(template.content_template) + len(template.subject_template or "")
+        updated_content = template.content_template if content_template is None else content_template
+        updated_subject = template.subject_template if subject_template is None else subject_template
+        _check_size(len(updated_content) + len(updated_subject or ""), previous_size)
         if name is not None:
             template.name = name
         if description is not None:
@@ -590,19 +560,11 @@ class LettersShard(ArkhamShard):
         if not self._db:
             return False
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            await self._db.execute(
-                "DELETE FROM arkham_letter_templates WHERE id = ? AND tenant_id = ?",
-                [template_id, str(tenant_id)],
-            )
-        else:
-            await self._db.execute(
-                "DELETE FROM arkham_letter_templates WHERE id = ?",
-                [template_id],
-            )
-        return True
+        removed = await self._db.execute_affected(
+            "DELETE FROM arkham_letter_templates WHERE id = ? AND tenant_id = ?",
+            [template_id, str(self.get_tenant_id())],
+        )
+        return removed == 1
 
     # === Template Application ===
 
@@ -617,7 +579,7 @@ class LettersShard(ArkhamShard):
         """Create a new letter from a template with placeholder substitution."""
         template = await self.get_template(template_id)
         if not template:
-            raise ValueError(f"Template {template_id} not found")
+            raise LookupError("Letter template not found")
 
         # Build placeholder map
         placeholder_map = {pv.key: pv.value for pv in placeholder_values}
@@ -673,35 +635,42 @@ class LettersShard(ArkhamShard):
 
         letter = await self.get_letter(letter_id)
         if not letter:
-            return LetterExportResult(
-                letter_id=letter_id,
-                success=False,
-                export_format=export_format,
-                errors=["Letter not found"],
-            )
+            raise LookupError("Letter not found")
 
         try:
             # Generate export content
             file_content = await self._generate_export(letter, export_format)
 
-            # Save to letters directory
-            file_name = f"letter_{letter_id}.{export_format.value}"
-            file_path = os.path.join(self._letters_dir, file_name)
+            # Persist one tenant-owned snapshot. Saving a new version is atomic, and
+            # never rewrites letter content if an edit happens during generation.
+            file_path = _download_url(letter.id)
+            saved = await self._db.execute_affected(
+                """UPDATE arkham_letters
+                   SET last_export_content=?, last_export_format=?, last_export_path=NULL,
+                       last_exported_at=?
+                   WHERE id=? AND tenant_id=? AND content_reviewed IS TRUE""",
+                [file_content, export_format.value, datetime.utcnow().isoformat(),
+                 letter.id, str(self.get_tenant_id())],
+            )
 
-            # Write file
-            with open(file_path, 'wb') as f:
-                f.write(file_content)
+        except LetterSizeError:
+            raise
+        except Exception:
+            logger.exception("Letter export failed")
+            return LetterExportResult(
+                letter_id=letter_id,
+                success=False,
+                export_format=export_format,
+                errors=["Letter export failed"],
+            )
 
-            # Update letter with export info
-            letter.last_export_format = export_format
-            letter.last_export_path = file_path
-            letter.last_exported_at = datetime.utcnow()
-            await self._save_letter(letter, update=True)
+        if saved != 1:
+            raise LookupError("Letter not found")
+        processing_time = (time.time() - start_time) * 1000
 
-            processing_time = (time.time() - start_time) * 1000
-
-            # Emit event
-            if self._events:
+        # Emit event
+        if self._events:
+            try:
                 await self._events.emit(
                     "letters.letter.exported",
                     {
@@ -711,24 +680,28 @@ class LettersShard(ArkhamShard):
                     },
                     source=self.name,
                 )
+            except Exception:
+                logger.exception("Failed to deliver letter export event")
 
-            return LetterExportResult(
-                letter_id=letter_id,
-                success=True,
-                export_format=export_format,
-                file_path=file_path,
-                file_size=len(file_content),
-                processing_time_ms=processing_time,
-            )
+        return LetterExportResult(
+            letter_id=letter_id,
+            success=True,
+            export_format=export_format,
+            file_path=file_path,
+            file_size=len(file_content),
+            processing_time_ms=processing_time,
+        )
 
-        except Exception as e:
-            logger.error(f"Letter export failed: {e}")
-            return LetterExportResult(
-                letter_id=letter_id,
-                success=False,
-                export_format=export_format,
-                errors=[str(e)],
-            )
+    async def get_export(self, letter_id: str) -> Optional[tuple[ExportFormat, bytes]]:
+        """Read the latest safe snapshot, including its format, in a single query."""
+        row = await self._db.fetch_one(
+            """SELECT last_export_format, last_export_content FROM arkham_letters
+               WHERE id=? AND tenant_id=? AND content_reviewed IS TRUE AND last_export_content IS NOT NULL""",
+            [letter_id, str(self.get_tenant_id())],
+        )
+        if row is None:
+            return None
+        return ExportFormat(row["last_export_format"]), bytes(row["last_export_content"])
 
     # === Statistics ===
 
@@ -737,42 +710,39 @@ class LettersShard(ArkhamShard):
         if not self._db:
             return LetterStatistics()
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        tenant_filter = " WHERE tenant_id = ?" if tenant_id else ""
-        params = [str(tenant_id)] if tenant_id else []
+        params = [str(self.get_tenant_id())]
 
         # Total letters
         total = await self._db.fetch_one(
-            f"SELECT COUNT(*) as count FROM arkham_letters{tenant_filter}",
+            "SELECT COUNT(*) as count FROM arkham_letters WHERE tenant_id = ? AND content_reviewed IS TRUE",
             params,
         )
         total_letters = total["count"] if total else 0
 
         # By status
         status_rows = await self._db.fetch_all(
-            f"SELECT status, COUNT(*) as count FROM arkham_letters{tenant_filter} GROUP BY status",
+            "SELECT status, COUNT(*) as count FROM arkham_letters WHERE tenant_id = ? AND content_reviewed IS TRUE GROUP BY status",
             params,
         )
         by_status = {row["status"]: row["count"] for row in status_rows}
 
         # By type
         type_rows = await self._db.fetch_all(
-            f"SELECT letter_type, COUNT(*) as count FROM arkham_letters{tenant_filter} GROUP BY letter_type",
+            "SELECT letter_type, COUNT(*) as count FROM arkham_letters WHERE tenant_id = ? AND content_reviewed IS TRUE GROUP BY letter_type",
             params,
         )
         by_type = {row["letter_type"]: row["count"] for row in type_rows}
 
         # Templates
         templates = await self._db.fetch_one(
-            f"SELECT COUNT(*) as count FROM arkham_letter_templates{tenant_filter}",
+            "SELECT COUNT(*) as count FROM arkham_letter_templates WHERE tenant_id = ?",
             params,
         )
         total_templates = templates["count"] if templates else 0
 
         # Template types
         template_type_rows = await self._db.fetch_all(
-            f"SELECT letter_type, COUNT(*) as count FROM arkham_letter_templates{tenant_filter} GROUP BY letter_type",
+            "SELECT letter_type, COUNT(*) as count FROM arkham_letter_templates WHERE tenant_id = ? GROUP BY letter_type",
             params,
         )
         by_template_type = {row["letter_type"]: row["count"] for row in template_type_rows}
@@ -810,49 +780,46 @@ class LettersShard(ArkhamShard):
 
     def _render_template(self, template: str, placeholder_map: Dict[str, str]) -> str:
         """Render a template by substituting placeholders."""
-        result = template
-        for key, value in placeholder_map.items():
-            placeholder = f"{{{{{key}}}}}"  # {{key}}
-            result = result.replace(placeholder, value)
-        return result
+        # Values are literal text; do not expand placeholders inside replacements.
+        size = len(template)
+
+        def substitute(match):
+            nonlocal size
+            value = placeholder_map.get(match[1], match[0])
+            size += len(value) - len(match[0])
+            _check_size(size)
+            return value
+
+        _check_size(size)
+        return re.sub(r"\{\{(\w+)\}\}", substitute, template)
 
     async def _generate_export(self, letter: Letter, export_format: ExportFormat) -> bytes:
         """Generate export file content."""
-        # Build letter components
+        _check_size(_text_size(letter))
         letter_data = self._build_letter_data(letter)
-        full_text = self._format_letter_text(letter_data)
 
         # Export based on format
         if export_format == ExportFormat.TXT:
-            return full_text.encode('utf-8')
+            return self._format_letter_text(letter_data).encode('utf-8')
         elif export_format == ExportFormat.MARKDOWN:
             return self._generate_markdown(letter, letter_data)
         elif export_format == ExportFormat.HTML:
             return self._generate_html(letter, letter_data)
-        elif export_format == ExportFormat.PDF:
-            return self._generate_pdf(letter, letter_data)
-        elif export_format == ExportFormat.DOCX:
-            return self._generate_docx(letter, letter_data)
+        elif export_format in (ExportFormat.PDF, ExportFormat.DOCX):
+            lines = sum(len(letter_data[field].splitlines()) for field in _TEXT_FIELDS)
+            if lines > _MAX_DOCUMENT_LINES:
+                raise LetterSizeError(f"PDF and DOCX exports are limited to {_MAX_DOCUMENT_LINES:,} lines.")
+            render = self._generate_pdf if export_format == ExportFormat.PDF else self._generate_docx
+            return await to_thread.run_sync(render, letter, letter_data, limiter=self._export_limiter)
         else:
-            return full_text.encode('utf-8')
+            return self._format_letter_text(letter_data).encode('utf-8')
 
     def _build_letter_data(self, letter: Letter) -> Dict[str, Any]:
         """Build structured letter data for rendering."""
-        return {
-            "sender_name": letter.sender_name or "",
-            "sender_address": letter.sender_address or "",
-            "sender_email": letter.sender_email or "",
-            "recipient_name": letter.recipient_name or "",
-            "recipient_address": letter.recipient_address or "",
-            "recipient_email": letter.recipient_email or "",
-            "date": datetime.utcnow().strftime("%B %d, %Y"),
-            "subject": letter.subject or "",
-            "re_line": letter.re_line or "",
-            "reference_number": letter.reference_number or "",
-            "content": letter.content or "",
-            "title": letter.title,
-            "letter_type": letter.letter_type.value,
-        }
+        data = {field: getattr(letter, field) or "" for field in _TEXT_FIELDS}
+        data["date"] = datetime.utcnow().strftime("%B %d, %Y")
+        data["letter_type"] = letter.letter_type.value
+        return data
 
     def _format_letter_text(self, data: Dict[str, Any]) -> str:
         """Format letter as plain text."""
@@ -912,6 +879,12 @@ class LettersShard(ArkhamShard):
 
     def _generate_markdown(self, letter: Letter, data: Dict[str, Any]) -> bytes:
         """Generate Markdown formatted letter."""
+        # Entity-encode punctuation so user text cannot introduce Markdown links,
+        # embedded resources or raw HTML when a recipient previews the file.
+        data = {
+            key: re.sub(r"[^\w\s]", lambda match: f"&#{ord(match[0])};", value)
+            for key, value in data.items()
+        }
         md = f"""# {data['title']}
 
 **Date:** {data['date']}
@@ -955,10 +928,12 @@ class LettersShard(ArkhamShard):
 
     def _generate_html(self, letter: Letter, data: Dict[str, Any]) -> bytes:
         """Generate HTML formatted letter."""
-        html = f"""<!DOCTYPE html>
+        data = {key: html.escape(value) for key, value in data.items()}
+        markup = f"""<!DOCTYPE html>
 <html>
 <head>
     <meta charset="UTF-8">
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'">
     <title>{data['title']}</title>
     <style>
         body {{ font-family: 'Times New Roman', serif; max-width: 800px; margin: 40px auto; padding: 20px; }}
@@ -976,54 +951,52 @@ class LettersShard(ArkhamShard):
     <div class="header">
 """
         if data["sender_name"]:
-            html += f"        <div>{data['sender_name']}</div>\n"
+            markup += f"        <div>{data['sender_name']}</div>\n"
         if data["sender_address"]:
-            html += f"        <div>{data['sender_address']}</div>\n"
+            markup += f"        <div>{data['sender_address']}</div>\n"
         if data["sender_email"]:
-            html += f"        <div>{data['sender_email']}</div>\n"
+            markup += f"        <div>{data['sender_email']}</div>\n"
 
-        html += f"""    </div>
+        markup += f"""    </div>
     <div class="date">{data['date']}</div>
     <div class="recipient">
 """
         if data["recipient_name"]:
-            html += f"        <div>{data['recipient_name']}</div>\n"
+            markup += f"        <div>{data['recipient_name']}</div>\n"
         if data["recipient_address"]:
-            html += f"        <div>{data['recipient_address']}</div>\n"
+            markup += f"        <div>{data['recipient_address']}</div>\n"
 
-        html += "    </div>\n"
+        markup += "    </div>\n"
 
         if data["subject"]:
-            html += f"    <div class='subject'>Subject: {data['subject']}</div>\n"
+            markup += f"    <div class='subject'>Subject: {data['subject']}</div>\n"
         if data["re_line"]:
-            html += f"    <div class='subject'>RE: {data['re_line']}</div>\n"
+            markup += f"    <div class='subject'>RE: {data['re_line']}</div>\n"
         if data["reference_number"]:
-            html += f"    <div>Reference: {data['reference_number']}</div>\n"
+            markup += f"    <div>Reference: {data['reference_number']}</div>\n"
 
         salutation = f"Dear {data['recipient_name']}:" if data["recipient_name"] else "Dear Sir/Madam:"
-        html += f"""    <div class="salutation">{salutation}</div>
+        markup += f"""    <div class="salutation">{salutation}</div>
     <div class="body">{data['content']}</div>
     <div class="closing">Sincerely,</div>
 """
         if data["sender_name"]:
-            html += f"    <div class='signature'>{data['sender_name']}</div>\n"
+            markup += f"    <div class='signature'>{data['sender_name']}</div>\n"
 
-        html += "</body>\n</html>"
+        markup += "</body>\n</html>"
 
-        return html.encode('utf-8')
+        return markup.encode('utf-8')
 
     def _generate_pdf(self, letter: Letter, data: Dict[str, Any]) -> bytes:
         """Generate PDF formatted letter using reportlab."""
         try:
-            from reportlab.lib import colors
             from reportlab.lib.pagesizes import letter as LETTER_SIZE
             from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
             from reportlab.lib.units import inch
             from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer
             from io import BytesIO
         except ImportError:
-            logger.error("reportlab not installed - returning text fallback")
-            return self._format_letter_text(data).encode('utf-8')
+            raise RuntimeError("PDF exporter unavailable")
 
         buffer = BytesIO()
         doc = SimpleDocTemplate(buffer, pagesize=LETTER_SIZE,
@@ -1046,58 +1019,44 @@ class LettersShard(ArkhamShard):
             fontName='Times-Bold',
         )
 
-        # Sender header
-        if data["sender_name"]:
-            story.append(Paragraph(data["sender_name"], bold_style))
-        if data["sender_address"]:
-            for line in data["sender_address"].split('\n'):
-                story.append(Paragraph(line, normal_style))
-        if data["sender_email"]:
-            story.append(Paragraph(data["sender_email"], normal_style))
+        # Bound each ReportLab layout operation, including a field containing
+        # one long word. Escape after wrapping to preserve complete entities.
+        wrapper = textwrap.TextWrapper(
+            width=1024, expand_tabs=False, replace_whitespace=False, break_on_hyphens=False,
+        )
 
+        def add_paragraph(value, style=normal_style, label=""):
+            for line in value.splitlines():
+                for chunk in wrapper.wrap(line) or [""]:
+                    markup = html.escape(chunk)
+                    if label:
+                        markup = f"<b>{label}:</b> {markup}"
+                        label = ""
+                    story.append(Paragraph(markup, style))
+
+        add_paragraph(data["sender_name"], bold_style)
+        add_paragraph(data["sender_address"])
+        add_paragraph(data["sender_email"])
         story.append(Spacer(1, 24))
-
-        # Date
-        story.append(Paragraph(data["date"], normal_style))
+        add_paragraph(data["date"])
         story.append(Spacer(1, 24))
-
-        # Recipient
-        if data["recipient_name"]:
-            story.append(Paragraph(data["recipient_name"], normal_style))
-        if data["recipient_address"]:
-            for line in data["recipient_address"].split('\n'):
-                story.append(Paragraph(line, normal_style))
-
+        add_paragraph(data["recipient_name"])
+        add_paragraph(data["recipient_address"])
         story.append(Spacer(1, 24))
-
-        # Subject/RE
-        if data["subject"]:
-            story.append(Paragraph(f"<b>Subject:</b> {data['subject']}", normal_style))
-        if data["re_line"]:
-            story.append(Paragraph(f"<b>RE:</b> {data['re_line']}", normal_style))
-        if data["reference_number"]:
-            story.append(Paragraph(f"<b>Reference:</b> {data['reference_number']}", normal_style))
-
+        for field, label in (("subject", "Subject"), ("re_line", "RE"), ("reference_number", "Reference")):
+            add_paragraph(data[field], label=label)
         if data["subject"] or data["re_line"] or data["reference_number"]:
             story.append(Spacer(1, 18))
-
-        # Salutation
-        salutation = f"Dear {data['recipient_name']}:" if data["recipient_name"] else "Dear Sir/Madam:"
-        story.append(Paragraph(salutation, normal_style))
+        add_paragraph(f"Dear {data['recipient_name']}:" if data["recipient_name"] else "Dear Sir/Madam:")
         story.append(Spacer(1, 12))
-
-        # Body - handle paragraphs
         for para in data["content"].split('\n\n'):
             if para.strip():
-                story.append(Paragraph(para.replace('\n', '<br/>'), normal_style))
+                add_paragraph(para)
                 story.append(Spacer(1, 12))
-
-        # Closing
         story.append(Spacer(1, 24))
-        story.append(Paragraph("Sincerely,", normal_style))
+        add_paragraph("Sincerely,")
         story.append(Spacer(1, 36))
-        if data["sender_name"]:
-            story.append(Paragraph(data["sender_name"], normal_style))
+        add_paragraph(data["sender_name"])
 
         doc.build(story)
         return buffer.getvalue()
@@ -1107,11 +1066,9 @@ class LettersShard(ArkhamShard):
         try:
             from docx import Document
             from docx.shared import Pt, Inches
-            from docx.enum.text import WD_ALIGN_PARAGRAPH
             from io import BytesIO
         except ImportError:
-            logger.error("python-docx not installed - returning text fallback")
-            return self._format_letter_text(data).encode('utf-8')
+            raise RuntimeError("DOCX exporter unavailable")
 
         document = Document()
 
@@ -1207,10 +1164,10 @@ class LettersShard(ArkhamShard):
     async def _save_letter(self, letter: Letter, update: bool = False) -> None:
         """Save a letter to the database."""
         if not self._db:
-            return
+            raise RuntimeError("Letters database unavailable")
 
         import json
-        tenant_id = self.get_tenant_id_or_none()
+        tenant_id = str(self.get_tenant_id())
         data = (
             letter.id,
             letter.title,
@@ -1231,38 +1188,21 @@ class LettersShard(ArkhamShard):
             letter.updated_at.isoformat(),
             letter.finalized_at.isoformat() if letter.finalized_at else None,
             letter.sent_at.isoformat() if letter.sent_at else None,
-            letter.last_export_format.value if letter.last_export_format else None,
-            letter.last_export_path,
-            letter.last_exported_at.isoformat() if letter.last_exported_at else None,
             json.dumps(letter.metadata),
-            str(tenant_id) if tenant_id else None,
+            tenant_id,
         )
 
         if update:
-            if tenant_id:
-                await self._db.execute("""
-                    UPDATE arkham_letters SET
-                        title=?, letter_type=?, status=?, content=?, template_id=?,
-                        recipient_name=?, recipient_address=?, recipient_email=?,
-                        sender_name=?, sender_address=?, sender_email=?,
-                        subject=?, reference_number=?, re_line=?,
-                        created_at=?, updated_at=?, finalized_at=?, sent_at=?,
-                        last_export_format=?, last_export_path=?, last_exported_at=?,
-                        metadata=?, tenant_id=?
-                    WHERE id=? AND tenant_id=?
-                """, data[1:] + (letter.id, str(tenant_id)))
-            else:
-                await self._db.execute("""
-                    UPDATE arkham_letters SET
-                        title=?, letter_type=?, status=?, content=?, template_id=?,
-                        recipient_name=?, recipient_address=?, recipient_email=?,
-                        sender_name=?, sender_address=?, sender_email=?,
-                        subject=?, reference_number=?, re_line=?,
-                        created_at=?, updated_at=?, finalized_at=?, sent_at=?,
-                        last_export_format=?, last_export_path=?, last_exported_at=?,
-                        metadata=?
-                    WHERE id=?
-                """, data[1:-1] + (letter.id,))
+            await self._db.execute("""
+                UPDATE arkham_letters SET
+                    title=?, letter_type=?, status=?, content=?, template_id=?,
+                    recipient_name=?, recipient_address=?, recipient_email=?,
+                    sender_name=?, sender_address=?, sender_email=?,
+                    subject=?, reference_number=?, re_line=?,
+                    created_at=?, updated_at=?, finalized_at=?, sent_at=?,
+                    metadata=?
+                WHERE id=? AND tenant_id=? AND content_reviewed IS TRUE
+            """, data[1:-1] + (letter.id, tenant_id))
         else:
             await self._db.execute("""
                 INSERT INTO arkham_letters (
@@ -1271,18 +1211,17 @@ class LettersShard(ArkhamShard):
                     sender_name, sender_address, sender_email,
                     subject, reference_number, re_line,
                     created_at, updated_at, finalized_at, sent_at,
-                    last_export_format, last_export_path, last_exported_at,
-                    metadata, tenant_id
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    metadata, tenant_id, content_reviewed
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, TRUE)
             """, data)
 
     async def _save_template(self, template: LetterTemplate, update: bool = False) -> None:
         """Save a template to the database."""
         if not self._db:
-            return
+            raise RuntimeError("Letters database unavailable")
 
         import json
-        tenant_id = self.get_tenant_id_or_none()
+        tenant_id = str(self.get_tenant_id())
         data = (
             template.id,
             template.name,
@@ -1298,30 +1237,19 @@ class LettersShard(ArkhamShard):
             template.created_at.isoformat(),
             template.updated_at.isoformat(),
             json.dumps(template.metadata),
-            str(tenant_id) if tenant_id else None,
+            tenant_id,
         )
 
         if update:
-            if tenant_id:
-                await self._db.execute("""
-                    UPDATE arkham_letter_templates SET
-                        name=?, letter_type=?, description=?,
-                        content_template=?, subject_template=?,
-                        placeholders=?, required_placeholders=?,
-                        default_sender_name=?, default_sender_address=?, default_sender_email=?,
-                        created_at=?, updated_at=?, metadata=?, tenant_id=?
-                    WHERE id=? AND tenant_id=?
-                """, data[1:] + (template.id, str(tenant_id)))
-            else:
-                await self._db.execute("""
-                    UPDATE arkham_letter_templates SET
-                        name=?, letter_type=?, description=?,
-                        content_template=?, subject_template=?,
-                        placeholders=?, required_placeholders=?,
-                        default_sender_name=?, default_sender_address=?, default_sender_email=?,
-                        created_at=?, updated_at=?, metadata=?
-                    WHERE id=?
-                """, data[1:-1] + (template.id,))
+            await self._db.execute("""
+                UPDATE arkham_letter_templates SET
+                    name=?, letter_type=?, description=?,
+                    content_template=?, subject_template=?,
+                    placeholders=?, required_placeholders=?,
+                    default_sender_name=?, default_sender_address=?, default_sender_email=?,
+                    created_at=?, updated_at=?, metadata=?
+                WHERE id=? AND tenant_id=?
+            """, data[1:-1] + (template.id, tenant_id))
         else:
             await self._db.execute("""
                 INSERT INTO arkham_letter_templates (
@@ -1357,7 +1285,7 @@ class LettersShard(ArkhamShard):
             finalized_at=datetime.fromisoformat(row["finalized_at"]) if row["finalized_at"] else None,
             sent_at=datetime.fromisoformat(row["sent_at"]) if row["sent_at"] else None,
             last_export_format=ExportFormat(row["last_export_format"]) if row["last_export_format"] else None,
-            last_export_path=row["last_export_path"],
+            last_export_path=_download_url(row["id"]) if row["has_export"] else None,
             last_exported_at=datetime.fromisoformat(row["last_exported_at"]) if row["last_exported_at"] else None,
             metadata=json.loads(row["metadata"] or "{}"),
         )

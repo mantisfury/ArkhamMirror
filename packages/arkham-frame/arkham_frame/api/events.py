@@ -6,6 +6,8 @@ from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
 from typing import Dict, Any, List, Optional
 
+from ..services.events import is_document_event
+
 router = APIRouter()
 
 
@@ -49,6 +51,9 @@ async def list_events(
 @router.post("/emit")
 async def emit_event(request: EmitEventRequest) -> Dict[str, Any]:
     """Emit an event."""
+    if is_document_event(request.event_type, request.source):
+        raise HTTPException(status_code=403, detail="Document events can only be published by their shard")
+
     from ..main import get_frame
 
     frame = get_frame()

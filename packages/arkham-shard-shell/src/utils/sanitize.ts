@@ -8,8 +8,8 @@
 import DOMPurify from 'dompurify';
 
 /**
- * Sanitize HTML content with a safe set of allowed tags.
- * Use this for rich text content like reports, notes, etc.
+ * Preserve document formatting without allowing navigation, external resources,
+ * or user-supplied attributes in the Shell.
  */
 export function sanitizeHtml(html: string): string {
   return DOMPurify.sanitize(html, {
@@ -17,11 +17,11 @@ export function sanitizeHtml(html: string): string {
       'p', 'br', 'strong', 'em', 'b', 'i', 'u',
       'ul', 'ol', 'li', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
       'blockquote', 'pre', 'code', 'table', 'thead', 'tbody',
-      'tr', 'th', 'td', 'a', 'span', 'div', 'mark', 'sub', 'sup',
+      'tr', 'th', 'td', 'span', 'div', 'mark', 'sub', 'sup',
     ],
-    ALLOWED_ATTR: ['class', 'href', 'target', 'rel'],
-    // Force safe link behavior
-    ADD_ATTR: ['target'],
+    ALLOWED_ATTR: [],
+    ALLOW_ARIA_ATTR: false,
+    ALLOW_DATA_ATTR: false,
     FORCE_BODY: true,
   });
 }

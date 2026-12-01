@@ -28,7 +28,7 @@ export async function apiFetch(
     headers.set('Content-Type', 'application/json');
   }
 
-  const response = await fetch(url, { ...options, headers });
+  const response = await fetch(url, { ...options, headers, mode: 'same-origin' });
 
   // Handle 401 Unauthorized - token expired or invalid
   if (response.status === 401) {
@@ -41,6 +41,35 @@ export async function apiFetch(
   }
 
   return response;
+}
+
+/** Save a first-party document attachment without navigating to a bearer-protected URL. */
+export async function apiDownload(url: string, expectedExtension?: string): Promise<void> {
+  const response = await apiFetch(url, { cache: 'no-store' });
+  if (!response.ok) {
+    const error = await response.json().catch(() => ({}));
+    throw new Error(error.detail || `Download failed (HTTP ${response.status})`);
+  }
+
+  const disposition = response.headers.get('Content-Disposition') || '';
+  const filename = /^attachment;\s*filename="?([\w-]+\.(?:html|pdf|md|json|txt|docx))"?$/i.exec(disposition)?.[1];
+  if (!filename) throw new Error('The server did not return a document attachment.');
+  if (expectedExtension && !filename.endsWith(`.${expectedExtension}`)) {
+    throw new Error('The export format changed. Export the document again.');
+  }
+
+  const blobUrl = URL.createObjectURL(new Blob([await response.blob()], { type: 'application/octet-stream' }));
+  const link = document.createElement('a');
+  link.href = blobUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  try {
+    link.click();
+  } finally {
+    link.remove();
+    // Allow the browser download handler time to acquire the blob.
+    window.setTimeout(() => URL.revokeObjectURL(blobUrl), 1000);
+  }
 }
 
 /**

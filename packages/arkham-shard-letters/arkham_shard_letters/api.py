@@ -6,7 +6,7 @@ REST API endpoints for letter generation and management.
 
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 from arkham_frame.auth.dependencies import require_analyst, require_tenant_user
@@ -19,6 +19,7 @@ from arkham_frame.shared_templates import (
 
 from .models import (
     ExportFormat,
+    LetterSizeError,
     LetterStatus,
     LetterType,
 )
@@ -26,7 +27,9 @@ from .models import (
 if TYPE_CHECKING:
     from .shard import LettersShard
 
-router = APIRouter(prefix="/api/letters", tags=["letters"])
+router = APIRouter(
+    prefix="/api/letters", tags=["letters"], dependencies=[Depends(require_tenant_user)]
+)
 
 # === Pydantic Request/Response Models ===
 
@@ -312,52 +315,48 @@ async def list_letters(
     )
 
 
-@router.post("/", response_model=LetterResponse, status_code=201)
+@router.post("/", response_model=LetterResponse, status_code=201, dependencies=[Depends(require_analyst)])
 async def create_letter(body: LetterCreate, request: Request):
     """Create a new letter."""
     shard = get_shard(request)
 
-    letter = await shard.create_letter(
-        title=body.title,
-        letter_type=body.letter_type,
-        content=body.content,
-        template_id=body.template_id,
-        recipient_name=body.recipient_name,
-        recipient_address=body.recipient_address,
-        subject=body.subject,
-        metadata=body.metadata,
-    )
+    try:
+        letter = await shard.create_letter(
+            title=body.title,
+            letter_type=body.letter_type,
+            content=body.content,
+            template_id=body.template_id,
+            recipient_name=body.recipient_name,
+            recipient_address=body.recipient_address,
+            subject=body.subject,
+            metadata=body.metadata,
+        )
+    except LetterSizeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
     return _letter_to_response(letter)
 
 
-@router.get("/{letter_id}", response_model=LetterResponse)
-async def get_letter(letter_id: str, request: Request):
-    """Get a specific letter by ID."""
-    shard = get_shard(request)
-    letter = await shard.get_letter(letter_id)
-
-    if not letter:
-        raise HTTPException(status_code=404, detail=f"Letter {letter_id} not found")
-
-    return _letter_to_response(letter)
-
-
-@router.put("/{letter_id}", response_model=LetterResponse)
+@router.put("/{letter_id}", response_model=LetterResponse, dependencies=[Depends(require_analyst)])
 async def update_letter(letter_id: str, body: LetterUpdate, request: Request):
     """Update a letter."""
     shard = get_shard(request)
 
-    letter = await shard.update_letter(
-        letter_id=letter_id,
-        title=body.title,
-        content=body.content,
-        status=body.status,
-        recipient_name=body.recipient_name,
-        recipient_address=body.recipient_address,
-        subject=body.subject,
-        metadata=body.metadata,
-    )
+    try:
+        letter = await shard.update_letter(
+            letter_id=letter_id,
+            title=body.title,
+            content=body.content,
+            status=body.status,
+            recipient_name=body.recipient_name,
+            recipient_address=body.recipient_address,
+            subject=body.subject,
+            metadata=body.metadata,
+        )
+    except LetterSizeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     if not letter:
         raise HTTPException(status_code=404, detail=f"Letter {letter_id} not found")
@@ -365,7 +364,7 @@ async def update_letter(letter_id: str, body: LetterUpdate, request: Request):
     return _letter_to_response(letter)
 
 
-@router.delete("/{letter_id}", status_code=204)
+@router.delete("/{letter_id}", status_code=204, dependencies=[Depends(require_analyst)])
 async def delete_letter(letter_id: str, request: Request):
     """Delete a letter."""
     shard = get_shard(request)
@@ -378,15 +377,22 @@ async def delete_letter(letter_id: str, request: Request):
 # === Letter Export ===
 
 
-@router.post("/{letter_id}/export", response_model=ExportResponse)
+@router.post("/{letter_id}/export", response_model=ExportResponse, dependencies=[Depends(require_analyst)])
 async def export_letter(letter_id: str, body: ExportRequest, request: Request):
     """Export a letter to a file format."""
     shard = get_shard(request)
 
-    result = await shard.export_letter(
-        letter_id=letter_id,
-        export_format=body.export_format,
-    )
+    try:
+        result = await shard.export_letter(
+            letter_id=letter_id,
+            export_format=body.export_format,
+        )
+    except LetterSizeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    if not result.success:
+        raise HTTPException(status_code=500, detail="Could not export this letter")
 
     return ExportResponse(
         letter_id=result.letter_id,
@@ -404,20 +410,28 @@ async def export_letter(letter_id: str, body: ExportRequest, request: Request):
 async def download_letter(letter_id: str, request: Request):
     """Download the last exported letter file."""
     shard = get_shard(request)
-    letter = await shard.get_letter(letter_id)
-
-    if not letter:
-        raise HTTPException(status_code=404, detail=f"Letter {letter_id} not found")
-
-    if not letter.last_export_path:
-        raise HTTPException(status_code=404, detail="No exported file found for this letter")
-
-    # Stub: would return file response here
-    return {
-        "message": "Download endpoint (stub)",
-        "file_path": letter.last_export_path,
-        "export_format": letter.last_export_format.value if letter.last_export_format else None,
-    }
+    exported = await shard.get_export(letter_id)
+    if exported is None:
+        raise HTTPException(status_code=404, detail="No export available. Export the letter first.")
+    export_format, content = exported
+    media_type = {
+        ExportFormat.TXT: "text/plain",
+        ExportFormat.MARKDOWN: "text/markdown",
+        ExportFormat.HTML: "text/html",
+        ExportFormat.PDF: "application/pdf",
+        ExportFormat.DOCX: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    }[export_format]
+    extension = "md" if export_format == ExportFormat.MARKDOWN else export_format.value
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={
+            "Content-Disposition": f'attachment; filename="letter.{extension}"',
+            "Content-Security-Policy": "sandbox; default-src 'none'",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        },
+    )
 
 
 # === Templates ===
@@ -455,14 +469,13 @@ class ApplySharedTemplateRequest(BaseModel):
 @router.get(
     "/templates/shared",
     response_model=SharedTemplatesResponse,
-    dependencies=[Depends(require_tenant_user)],
 )
 async def get_shared_templates(request: Request, limit: int = Query(50, ge=1, le=200)):
     """List active shared templates in the current tenant."""
     return await list_shared_templates(request, "LETTER", limit)
 
 
-@router.get("/templates/shared/{template_id}", dependencies=[Depends(require_tenant_user)])
+@router.get("/templates/shared/{template_id}")
 async def get_shared_template_detail(template_id: str, request: Request):
     """Get a shared template in the current tenant."""
     return await get_shared_template(request, template_id)
@@ -471,26 +484,29 @@ async def get_shared_template_detail(template_id: str, request: Request):
 @router.post(
     "/from-shared-template",
     response_model=LetterResponse,
-    dependencies=[Depends(require_tenant_user), Depends(require_analyst)],
+    dependencies=[Depends(require_analyst)],
 )
 async def create_letter_from_shared_template(body: ApplySharedTemplateRequest, request: Request):
     """Render a shared template and save the letter for the same tenant."""
     shard = get_shard(request)
     name, content = await render_shared_template(request, body.template_id, body.placeholder_values)
-    letter = await shard.create_letter(
-        title=body.title,
-        letter_type=LetterType.CUSTOM,
-        content=content,
-        recipient_name=body.recipient_name,
-        recipient_address=body.recipient_address,
-        subject=body.subject,
-        metadata={
-            "from_shared_template": True,
-            "shared_template_id": body.template_id,
-            "shared_template_name": name,
-            "placeholder_values": body.placeholder_values,
-        },
-    )
+    try:
+        letter = await shard.create_letter(
+            title=body.title,
+            letter_type=LetterType.CUSTOM,
+            content=content,
+            recipient_name=body.recipient_name,
+            recipient_address=body.recipient_address,
+            subject=body.subject,
+            metadata={
+                "from_shared_template": True,
+                "shared_template_id": body.template_id,
+                "shared_template_name": name,
+                "placeholder_values": body.placeholder_values,
+            },
+        )
+    except LetterSizeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     return _letter_to_response(letter)
 
 
@@ -506,37 +522,43 @@ async def get_template(template_id: str, request: Request):
     return _template_to_response(template)
 
 
-@router.post("/templates", response_model=TemplateResponse, status_code=201)
+@router.post("/templates", response_model=TemplateResponse, status_code=201, dependencies=[Depends(require_analyst)])
 async def create_template(body: TemplateCreate, request: Request):
     """Create a new letter template."""
     shard = get_shard(request)
 
-    template = await shard.create_template(
-        name=body.name,
-        letter_type=body.letter_type,
-        description=body.description,
-        content_template=body.content_template,
-        subject_template=body.subject_template,
-        default_sender_name=body.default_sender_name,
-        default_sender_address=body.default_sender_address,
-        metadata=body.metadata,
-    )
+    try:
+        template = await shard.create_template(
+            name=body.name,
+            letter_type=body.letter_type,
+            description=body.description,
+            content_template=body.content_template,
+            subject_template=body.subject_template,
+            default_sender_name=body.default_sender_name,
+            default_sender_address=body.default_sender_address,
+            metadata=body.metadata,
+        )
+    except LetterSizeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     return _template_to_response(template)
 
 
-@router.put("/templates/{template_id}", response_model=TemplateResponse)
+@router.put("/templates/{template_id}", response_model=TemplateResponse, dependencies=[Depends(require_analyst)])
 async def update_template(template_id: str, body: TemplateUpdate, request: Request):
     """Update a template."""
     shard = get_shard(request)
 
-    template = await shard.update_template(
-        template_id=template_id,
-        name=body.name,
-        description=body.description,
-        content_template=body.content_template,
-        subject_template=body.subject_template,
-    )
+    try:
+        template = await shard.update_template(
+            template_id=template_id,
+            name=body.name,
+            description=body.description,
+            content_template=body.content_template,
+            subject_template=body.subject_template,
+        )
+    except LetterSizeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     if not template:
         raise HTTPException(status_code=404, detail=f"Template {template_id} not found")
@@ -544,7 +566,7 @@ async def update_template(template_id: str, body: TemplateUpdate, request: Reque
     return _template_to_response(template)
 
 
-@router.delete("/templates/{template_id}", status_code=204)
+@router.delete("/templates/{template_id}", status_code=204, dependencies=[Depends(require_analyst)])
 async def delete_template(template_id: str, request: Request):
     """Delete a template."""
     shard = get_shard(request)
@@ -557,7 +579,7 @@ async def delete_template(template_id: str, request: Request):
 # === Template Application ===
 
 
-@router.post("/apply-template", response_model=LetterResponse, status_code=201)
+@router.post("/apply-template", response_model=LetterResponse, status_code=201, dependencies=[Depends(require_analyst)])
 async def apply_template(body: ApplyTemplateRequest, request: Request):
     """Create a new letter from a template."""
     from .models import PlaceholderValue
@@ -578,8 +600,12 @@ async def apply_template(body: ApplyTemplateRequest, request: Request):
             recipient_name=body.recipient_name,
             recipient_address=body.recipient_address,
         )
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+    except LetterSizeError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return _letter_to_response(letter)
 
@@ -674,3 +700,15 @@ async def list_sent_letters(
         limit=limit,
         offset=offset,
     )
+
+
+@router.get("/{letter_id}", response_model=LetterResponse)
+async def get_letter(letter_id: str, request: Request):
+    """Get a specific letter by ID."""
+    shard = get_shard(request)
+    letter = await shard.get_letter(letter_id)
+
+    if not letter:
+        raise HTTPException(status_code=404, detail=f"Letter {letter_id} not found")
+
+    return _letter_to_response(letter)

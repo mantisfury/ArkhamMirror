@@ -3,7 +3,11 @@ Tests for Letters Shard - API Endpoints
 """
 
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
+from types import SimpleNamespace
+from uuid import uuid4
+from unittest.mock import AsyncMock, MagicMock
+
+from arkham_frame.auth.dependencies import current_active_user, get_async_session
 from fastapi.testclient import TestClient
 
 from arkham_shard_letters.api import router
@@ -22,7 +26,7 @@ from arkham_shard_letters.models import (
 def mock_shard():
     """Create a mock shard for API testing."""
     shard = MagicMock()
-    shard.version = "0.1.1"
+    shard.version = "0.1.2"
     shard._db = MagicMock()
     shard._events = MagicMock()
     shard._llm = None
@@ -31,10 +35,16 @@ def mock_shard():
 
 
 @pytest.fixture
-def client():
+def client(mock_shard):
     """Create a test client."""
     from fastapi import FastAPI
     app = FastAPI()
+    user = SimpleNamespace(tenant_id=uuid4(), role="analyst")
+    session = AsyncMock()
+    session.get.return_value = SimpleNamespace(id=user.tenant_id, is_active=True)
+    app.dependency_overrides[current_active_user] = lambda: user
+    app.dependency_overrides[get_async_session] = lambda: session
+    app.state.letters_shard = mock_shard
     app.include_router(router)
     return TestClient(app)
 
@@ -44,14 +54,13 @@ class TestHealthEndpoint:
 
     def test_health_check(self, client, mock_shard):
         """Test GET /api/letters/health."""
-        with patch("arkham_shard_letters.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/letters/health")
+        response = client.get("/api/letters/health")
 
-            assert response.status_code == 200
-            data = response.json()
-            assert data["status"] == "healthy"
-            assert data["version"] == "0.1.1"
-            assert "services" in data
+        assert response.status_code == 200
+        data = response.json()
+        assert data["status"] == "healthy"
+        assert data["version"] == "0.1.2"
+        assert "services" in data
 
 
 class TestCountEndpoint:
@@ -61,23 +70,21 @@ class TestCountEndpoint:
         """Test GET /api/letters/count."""
         mock_shard.get_count = AsyncMock(return_value=42)
 
-        with patch("arkham_shard_letters.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/letters/count")
+        response = client.get("/api/letters/count")
 
-            assert response.status_code == 200
-            data = response.json()
-            assert data["count"] == 42
+        assert response.status_code == 200
+        data = response.json()
+        assert data["count"] == 42
 
     def test_get_count_filtered(self, client, mock_shard):
         """Test GET /api/letters/count with status filter."""
         mock_shard.get_count = AsyncMock(return_value=10)
 
-        with patch("arkham_shard_letters.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/letters/count?status=draft")
+        response = client.get("/api/letters/count?status=draft")
 
-            assert response.status_code == 200
-            data = response.json()
-            assert data["count"] == 10
+        assert response.status_code == 200
+        data = response.json()
+        assert data["count"] == 10
 
 
 class TestLettersCRUD:
@@ -96,15 +103,14 @@ class TestLettersCRUD:
         mock_shard.list_letters = AsyncMock(return_value=[mock_letter])
         mock_shard.get_count = AsyncMock(return_value=1)
 
-        with patch("arkham_shard_letters.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/letters/")
+        response = client.get("/api/letters/")
 
-            assert response.status_code == 200
-            data = response.json()
-            assert data["total"] == 1
-            assert len(data["letters"]) == 1
-            assert data["letters"][0]["id"] == "letter-1"
-            assert data["letters"][0]["title"] == "Test Letter"
+        assert response.status_code == 200
+        data = response.json()
+        assert data["total"] == 1
+        assert len(data["items"]) == 1
+        assert data["items"][0]["id"] == "letter-1"
+        assert data["items"][0]["title"] == "Test Letter"
 
     def test_create_letter(self, client, mock_shard):
         """Test POST /api/letters/."""
@@ -118,21 +124,20 @@ class TestLettersCRUD:
 
         mock_shard.create_letter = AsyncMock(return_value=created_letter)
 
-        with patch("arkham_shard_letters.api._get_shard", return_value=mock_shard):
-            response = client.post(
-                "/api/letters/",
-                json={
-                    "title": "New Letter",
-                    "letter_type": "complaint",
-                    "content": "New content",
-                },
-            )
+        response = client.post(
+            "/api/letters/",
+            json={
+                "title": "New Letter",
+                "letter_type": "complaint",
+                "content": "New content",
+            },
+        )
 
-            assert response.status_code == 201
-            data = response.json()
-            assert data["id"] == "new-letter"
-            assert data["title"] == "New Letter"
-            assert data["letter_type"] == "complaint"
+        assert response.status_code == 201
+        data = response.json()
+        assert data["id"] == "new-letter"
+        assert data["title"] == "New Letter"
+        assert data["letter_type"] == "complaint"
 
     def test_get_letter(self, client, mock_shard):
         """Test GET /api/letters/{id}."""
@@ -146,22 +151,20 @@ class TestLettersCRUD:
 
         mock_shard.get_letter = AsyncMock(return_value=mock_letter)
 
-        with patch("arkham_shard_letters.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/letters/letter-1")
+        response = client.get("/api/letters/letter-1")
 
-            assert response.status_code == 200
-            data = response.json()
-            assert data["id"] == "letter-1"
-            assert data["title"] == "Test Letter"
+        assert response.status_code == 200
+        data = response.json()
+        assert data["id"] == "letter-1"
+        assert data["title"] == "Test Letter"
 
     def test_get_letter_not_found(self, client, mock_shard):
         """Test GET /api/letters/{id} with non-existent letter."""
         mock_shard.get_letter = AsyncMock(return_value=None)
 
-        with patch("arkham_shard_letters.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/letters/nonexistent")
+        response = client.get("/api/letters/nonexistent")
 
-            assert response.status_code == 404
+        assert response.status_code == 404
 
     def test_update_letter(self, client, mock_shard):
         """Test PUT /api/letters/{id}."""
@@ -175,28 +178,26 @@ class TestLettersCRUD:
 
         mock_shard.update_letter = AsyncMock(return_value=updated_letter)
 
-        with patch("arkham_shard_letters.api._get_shard", return_value=mock_shard):
-            response = client.put(
-                "/api/letters/letter-1",
-                json={
-                    "title": "Updated Title",
-                    "status": "review",
-                },
-            )
+        response = client.put(
+            "/api/letters/letter-1",
+            json={
+                "title": "Updated Title",
+                "status": "review",
+            },
+        )
 
-            assert response.status_code == 200
-            data = response.json()
-            assert data["title"] == "Updated Title"
-            assert data["status"] == "review"
+        assert response.status_code == 200
+        data = response.json()
+        assert data["title"] == "Updated Title"
+        assert data["status"] == "review"
 
     def test_delete_letter(self, client, mock_shard):
         """Test DELETE /api/letters/{id}."""
         mock_shard.delete_letter = AsyncMock(return_value=True)
 
-        with patch("arkham_shard_letters.api._get_shard", return_value=mock_shard):
-            response = client.delete("/api/letters/letter-1")
+        response = client.delete("/api/letters/letter-1")
 
-            assert response.status_code == 204
+        assert response.status_code == 204
 
 
 class TestLetterExport:
@@ -208,44 +209,34 @@ class TestLetterExport:
             letter_id="letter-1",
             success=True,
             export_format=ExportFormat.PDF,
-            file_path="/tmp/letter-1.pdf",
+            file_path="/api/letters/letter-1/download",
             file_size=2048,
             processing_time_ms=123.45,
         )
 
         mock_shard.export_letter = AsyncMock(return_value=export_result)
 
-        with patch("arkham_shard_letters.api._get_shard", return_value=mock_shard):
-            response = client.post(
-                "/api/letters/letter-1/export",
-                json={"export_format": "pdf"},
-            )
+        response = client.post(
+            "/api/letters/letter-1/export",
+            json={"export_format": "pdf"},
+        )
 
-            assert response.status_code == 200
-            data = response.json()
-            assert data["success"] is True
-            assert data["export_format"] == "pdf"
-            assert data["file_path"] == "/tmp/letter-1.pdf"
-            assert data["file_size"] == 2048
+        assert response.status_code == 200
+        data = response.json()
+        assert data["success"] is True
+        assert data["export_format"] == "pdf"
+        assert data["file_path"] == "/api/letters/letter-1/download"
+        assert data["file_size"] == 2048
 
     def test_download_letter(self, client, mock_shard):
         """Test GET /api/letters/{id}/download."""
-        mock_letter = Letter(
-            id="letter-1",
-            title="Test",
-            letter_type=LetterType.FOIA,
-            last_export_path="/tmp/letter-1.pdf",
-            last_export_format=ExportFormat.PDF,
-        )
+        mock_shard.get_export = AsyncMock(return_value=(ExportFormat.TXT, b"Letter text"))
+        response = client.get("/api/letters/letter-1/download")
 
-        mock_shard.get_letter = AsyncMock(return_value=mock_letter)
-
-        with patch("arkham_shard_letters.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/letters/letter-1/download")
-
-            assert response.status_code == 200
-            data = response.json()
-            assert "file_path" in data
+        assert response.status_code == 200
+        assert response.content == b"Letter text"
+        assert response.headers["Content-Disposition"] == 'attachment; filename="letter.txt"'
+        assert response.headers["X-Content-Type-Options"] == "nosniff"
 
 
 class TestTemplates:
@@ -265,14 +256,13 @@ class TestTemplates:
 
         mock_shard.list_templates = AsyncMock(return_value=[mock_template])
 
-        with patch("arkham_shard_letters.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/letters/templates")
+        response = client.get("/api/letters/templates")
 
-            assert response.status_code == 200
-            data = response.json()
-            assert len(data) == 1
-            assert data[0]["id"] == "template-1"
-            assert data[0]["name"] == "FOIA Template"
+        assert response.status_code == 200
+        data = response.json()
+        assert len(data) == 1
+        assert data[0]["id"] == "template-1"
+        assert data[0]["name"] == "FOIA Template"
 
     def test_create_template(self, client, mock_shard):
         """Test POST /api/letters/templates."""
@@ -288,21 +278,20 @@ class TestTemplates:
 
         mock_shard.create_template = AsyncMock(return_value=created_template)
 
-        with patch("arkham_shard_letters.api._get_shard", return_value=mock_shard):
-            response = client.post(
-                "/api/letters/templates",
-                json={
-                    "name": "New Template",
-                    "letter_type": "complaint",
-                    "description": "Test template",
-                    "content_template": "Template {{field}}",
-                },
-            )
+        response = client.post(
+            "/api/letters/templates",
+            json={
+                "name": "New Template",
+                "letter_type": "complaint",
+                "description": "Test template",
+                "content_template": "Template {{field}}",
+            },
+        )
 
-            assert response.status_code == 201
-            data = response.json()
-            assert data["id"] == "new-template"
-            assert data["name"] == "New Template"
+        assert response.status_code == 201
+        data = response.json()
+        assert data["id"] == "new-template"
+        assert data["name"] == "New Template"
 
     def test_get_template(self, client, mock_shard):
         """Test GET /api/letters/templates/{id}."""
@@ -318,12 +307,11 @@ class TestTemplates:
 
         mock_shard.get_template = AsyncMock(return_value=mock_template)
 
-        with patch("arkham_shard_letters.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/letters/templates/template-1")
+        response = client.get("/api/letters/templates/template-1")
 
-            assert response.status_code == 200
-            data = response.json()
-            assert data["id"] == "template-1"
+        assert response.status_code == 200
+        data = response.json()
+        assert data["id"] == "template-1"
 
 
 class TestTemplateApplication:
@@ -342,22 +330,21 @@ class TestTemplateApplication:
 
         mock_shard.apply_template = AsyncMock(return_value=created_letter)
 
-        with patch("arkham_shard_letters.api._get_shard", return_value=mock_shard):
-            response = client.post(
-                "/api/letters/apply-template",
-                json={
-                    "template_id": "template-1",
-                    "title": "Letter from Template",
-                    "placeholder_values": [
-                        {"key": "name", "value": "John Doe"},
-                    ],
-                },
-            )
+        response = client.post(
+            "/api/letters/apply-template",
+            json={
+                "template_id": "template-1",
+                "title": "Letter from Template",
+                "placeholder_values": [
+                    {"key": "name", "value": "John Doe"},
+                ],
+            },
+        )
 
-            assert response.status_code == 201
-            data = response.json()
-            assert data["id"] == "new-letter"
-            assert data["template_id"] == "template-1"
+        assert response.status_code == 201
+        data = response.json()
+        assert data["id"] == "new-letter"
+        assert data["template_id"] == "template-1"
 
 
 class TestStatistics:
@@ -374,14 +361,13 @@ class TestStatistics:
 
         mock_shard.get_statistics = AsyncMock(return_value=mock_stats)
 
-        with patch("arkham_shard_letters.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/letters/stats")
+        response = client.get("/api/letters/stats")
 
-            assert response.status_code == 200
-            data = response.json()
-            assert data["total_letters"] == 100
-            assert data["by_status"]["draft"] == 20
-            assert data["total_templates"] == 10
+        assert response.status_code == 200
+        data = response.json()
+        assert data["total_letters"] == 100
+        assert data["by_status"]["draft"] == 20
+        assert data["total_templates"] == 10
 
 
 class TestFilteredLists:
@@ -399,22 +385,20 @@ class TestFilteredLists:
         mock_shard.list_letters = AsyncMock(return_value=[mock_letter])
         mock_shard.get_count = AsyncMock(return_value=1)
 
-        with patch("arkham_shard_letters.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/letters/drafts")
+        response = client.get("/api/letters/drafts")
 
-            assert response.status_code == 200
-            data = response.json()
-            assert data["total"] == 1
-            assert len(data["letters"]) == 1
+        assert response.status_code == 200
+        data = response.json()
+        assert data["total"] == 1
+        assert len(data["items"]) == 1
 
     def test_list_finalized(self, client, mock_shard):
         """Test GET /api/letters/finalized."""
         mock_shard.list_letters = AsyncMock(return_value=[])
         mock_shard.get_count = AsyncMock(return_value=0)
 
-        with patch("arkham_shard_letters.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/letters/finalized")
+        response = client.get("/api/letters/finalized")
 
-            assert response.status_code == 200
-            data = response.json()
-            assert data["total"] == 0
+        assert response.status_code == 200
+        data = response.json()
+        assert data["total"] == 0

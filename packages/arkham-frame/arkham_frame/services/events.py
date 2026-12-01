@@ -10,6 +10,16 @@ import fnmatch
 
 logger = logging.getLogger(__name__)
 
+# Shared history and generic subscribers (such as Provenance) have no tenant ACL.
+_DOCUMENT_SHARDS = frozenset({"reports", "letters", "templates", "packets"})
+
+
+def is_document_event(event_type: str, source: str) -> bool:
+    """These publishers and event namespaces are reserved for document shards."""
+    namespace = event_type.partition(".")[0].casefold()
+    publisher = source.casefold().removesuffix("-shard")
+    return namespace in _DOCUMENT_SHARDS or publisher in _DOCUMENT_SHARDS
+
 
 class EventValidationError(Exception):
     """Event validation failed."""
@@ -76,22 +86,19 @@ class EventBus:
         source: str,
     ) -> None:
         """Emit an event."""
-        self._sequence += 1
+        private = is_document_event(event_type, source)
+        if not private:
+            self._sequence += 1
+            event = Event(event_type, payload, source, sequence=self._sequence)
+            self._event_history.insert(0, event)
+            if len(self._event_history) > self._max_history:
+                self._event_history = self._event_history[:self._max_history]
 
-        event = Event(
-            event_type=event_type,
-            payload=payload,
-            source=source,
-            sequence=self._sequence,
-        )
-
-        # Add to history
-        self._event_history.insert(0, event)
-        if len(self._event_history) > self._max_history:
-            self._event_history = self._event_history[:self._max_history]
-
-        # Deliver to subscribers
+        # Document-specific listeners may consume events in-process. Generic
+        # collectors must not turn private payloads into globally visible records.
         for pattern, callbacks in self._subscribers.items():
+            if private and pattern.partition(".")[0].casefold() not in _DOCUMENT_SHARDS:
+                continue
             if fnmatch.fnmatch(event_type, pattern):
                 for callback in callbacks:
                     try:

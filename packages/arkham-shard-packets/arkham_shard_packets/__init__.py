@@ -6,5 +6,5 @@ Bundle and share documents, entities, and analyses for archiving and collaborati
 
 from .shard import PacketsShard
 
-__version__ = "0.1.0"
+__version__ = "0.1.2"
 __all__ = ["PacketsShard"]

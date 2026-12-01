@@ -1,14 +1,16 @@
 [project]
 name = "arkham-shard-letters"
-version = "0.1.1"
+version = "0.1.2"
 description = "Letter generation shard for ArkhamFrame - create formal letters from templates including FOIA requests, complaints, and legal correspondence"
 license = {text = "MIT"}
 readme = "README.md"
 requires-python = ">=3.10"
 
 dependencies = [
-    "arkham-frame>=0.1.1",
+    "arkham-frame>=0.1.2",
     "pydantic>=2.0.0",
+    "reportlab>=4.0.0",
+    "python-docx>=1.0.0",
 ]
 
 [project.optional-dependencies]

@@ -10,6 +10,10 @@ from enum import Enum
 from typing import Any, Dict, List, Optional
 
 
+class LetterSizeError(ValueError):
+    """Document text exceeds the shared storage or export budget."""
+
+
 # === Enums ===
 
 class LetterType(str, Enum):

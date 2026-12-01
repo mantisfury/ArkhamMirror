@@ -6,8 +6,10 @@ REST API endpoints for packet management.
 
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from pydantic import BaseModel, Field
+from arkham_frame.auth.dependencies import require_tenant_user
+from arkham_frame.auth.models import User, UserRole
 
 from .models import (
     ContentType,
@@ -20,7 +22,12 @@ from .models import (
 if TYPE_CHECKING:
     from .shard import PacketsShard
 
-router = APIRouter(prefix="/api/packets", tags=["packets"])
+async def require_packet_access(request: Request, user: User = Depends(require_tenant_user)):
+    if request.method not in {"GET", "HEAD"} and not UserRole.has_permission(user.role, "write"):
+        raise HTTPException(status_code=403, detail="Analyst role required")
+
+
+router = APIRouter(prefix="/api/packets", tags=["packets"], dependencies=[Depends(require_packet_access)])
 
 # === Pydantic Request/Response Models ===
 
@@ -487,7 +494,7 @@ async def revoke_share(packet_id: str, share_id: str, request: Request):
     """Revoke a packet share."""
     shard = get_shard(request)
 
-    success = await shard.revoke_share(share_id)
+    success = await shard.revoke_share(packet_id, share_id)
 
     if not success:
         raise HTTPException(status_code=404, detail=f"Share {share_id} not found")
@@ -524,10 +531,10 @@ async def import_packet(body: ImportRequest, request: Request):
     """Import a packet from a file."""
     shard = get_shard(request)
 
-    result = await shard.import_packet(
-        file_path=body.file_path,
-        merge_mode=body.merge_mode,
-    )
+    try:
+        result = await shard.import_packet(file_path=body.file_path, merge_mode=body.merge_mode)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     return ImportResponse(
         packet_id=result.packet_id,

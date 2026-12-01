@@ -7,12 +7,13 @@
 
 import { useState } from 'react';
 import { Icon } from '../../components/common/Icon';
+import { TemplateFields, readTemplateValues, type TemplateField } from '../../components/common/TemplateFields';
 import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { useFetch } from '../../hooks/useFetch';
 import { usePaginatedFetch } from '../../hooks';
 import { sanitizeHtml } from '../../utils/sanitize';
-import { apiFetch, apiPost } from '../../utils/api';
+import { apiDelete, apiDownload, apiFetch, apiPost } from '../../utils/api';
 import './ReportsPage.css';
 
 // Types
@@ -50,13 +51,7 @@ interface SharedTemplate {
   description: string;
   template_type: string;
   content: string;
-  placeholders: Array<{
-    name: string;
-    description: string;
-    data_type: string;
-    default_value: string | null;
-    required: boolean;
-  }>;
+  placeholders: TemplateField[];
   created_at: string;
   updated_at: string;
 }
@@ -83,20 +78,31 @@ const FORMAT_OPTIONS = [
   { value: 'json', label: 'JSON', icon: 'Braces' },
 ];
 
+function ReportPreview({ report }: { report: Report }) {
+  const { data, loading, error } = useFetch<{ content: string }>(
+    `/api/reports/${encodeURIComponent(report.id)}/content`, { request: apiFetch }
+  );
+  if (loading) return <div className="loading-content">Loading report...</div>;
+  if (error || !data) return <p role="alert">Unable to load report content.</p>;
+  if (report.output_format === 'html') {
+    return <div className="report-html-content" dangerouslySetInnerHTML={{ __html: sanitizeHtml(data.content) }} />;
+  }
+  return <pre className="report-text-content">{data.content}</pre>;
+}
+
 export function ReportsPage() {
   const { toast } = useToast();
   const { hasRole } = useAuth();
-  const canUseSharedTemplates = hasRole('analyst');
+  const canEdit = hasRole('analyst');
   const [activeTab, setActiveTab] = useState<'reports' | 'templates'>('reports');
   const [showCreateDialog, setShowCreateDialog] = useState(false);
   const [_selectedTemplate, setSelectedTemplate] = useState<string>('');
   const [reportTitle, setReportTitle] = useState('');
   const [reportType, setReportType] = useState('summary');
+  const [entityId, setEntityId] = useState('');
   const [outputFormat, setOutputFormat] = useState('html');
   const [creating, setCreating] = useState(false);
   const [viewingReport, setViewingReport] = useState<Report | null>(null);
-  const [reportContent, setReportContent] = useState<string>('');
-  const [loadingContent, setLoadingContent] = useState(false);
   const [templateDialog, setTemplateDialog] = useState<SharedTemplate | null>(null);
   const [templateTitle, setTemplateTitle] = useState('');
 
@@ -106,11 +112,11 @@ export function ReportsPage() {
     loading: reportsLoading,
     error: reportsError,
     refetch: refetchReports,
-  } = usePaginatedFetch<Report>('/api/reports/');
+  } = usePaginatedFetch<Report>('/api/reports/', { request: apiFetch });
 
   // Fetch templates
   const { data: templates, loading: templatesLoading, error: templatesError, refetch: refetchTemplates } = useFetch<ReportTemplate[]>(
-    '/api/reports/templates'
+    '/api/reports/templates', { request: apiFetch }
   );
 
   // Fetch shared templates from Templates shard
@@ -118,36 +124,42 @@ export function ReportsPage() {
     '/api/reports/templates/shared', { request: apiFetch }
   );
 
+  const showGenerationResult = (report: Report) => {
+    refetchReports();
+    if (report.status === 'failed') {
+      toast.error(report.error || 'Report generation failed.');
+      return false;
+    }
+    if (report.status === 'completed') toast.success('Report generated');
+    else toast.info(`Report status: ${report.status}`);
+    return true;
+  };
+
   const handleCreateReport = async () => {
     if (!reportTitle.trim()) {
       toast.error('Please enter a report title');
       return;
     }
+    if (reportType === 'entity_profile' && !entityId.trim()) {
+      toast.error('Enter an entity ID to generate its profile.');
+      return;
+    }
 
     setCreating(true);
     try {
-      const response = await fetch('/api/reports/', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          report_type: reportType,
-          title: reportTitle,
-          parameters: {},
-          output_format: outputFormat,
-        }),
+      const report = await apiPost<Report>('/api/reports/', {
+        report_type: reportType,
+        title: reportTitle,
+        parameters: reportType === 'entity_profile' ? { entity_id: entityId.trim() } : {},
+        output_format: outputFormat,
       });
 
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.detail || 'Failed to create report');
-      }
-
-      toast.success('Report generation started');
+      if (!showGenerationResult(report)) return;
       setShowCreateDialog(false);
       setReportTitle('');
       setReportType('summary');
+      setEntityId('');
       setOutputFormat('html');
-      refetchReports();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to create report');
     } finally {
@@ -157,14 +169,7 @@ export function ReportsPage() {
 
   const handleDeleteReport = async (reportId: string) => {
     try {
-      const response = await fetch(`/api/reports/${reportId}`, {
-        method: 'DELETE',
-      });
-
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.detail || 'Failed to delete report');
-      }
+      await apiDelete(`/api/reports/${encodeURIComponent(reportId)}`);
 
       toast.success('Report deleted');
       refetchReports();
@@ -175,32 +180,13 @@ export function ReportsPage() {
 
   const handleDownloadReport = async (report: Report) => {
     try {
-      // Open download in new tab
-      window.open(`/api/reports/${report.id}/download`, '_blank');
+      await apiDownload(`/api/reports/${encodeURIComponent(report.id)}/download`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to download report');
     }
   };
 
-  const handleViewReport = async (report: Report) => {
-    setViewingReport(report);
-    setLoadingContent(true);
-    try {
-      const response = await fetch(`/api/reports/${report.id}/content`);
-      if (response.ok) {
-        const data = await response.json();
-        setReportContent(data.content);
-      } else {
-        setReportContent('Unable to load report content');
-      }
-    } catch (err) {
-      setReportContent('Error loading report content');
-    } finally {
-      setLoadingContent(false);
-    }
-  };
-
-  const handleUseSharedTemplate = async () => {
+  const handleUseSharedTemplate = async (form: HTMLFormElement) => {
     if (!templateDialog || !templateTitle.trim()) {
       toast.error('Please enter a report title');
       return;
@@ -208,16 +194,15 @@ export function ReportsPage() {
 
     setCreating(true);
     try {
-      await apiPost('/api/reports/from-shared-template', {
+      const report = await apiPost<Report>('/api/reports/from-shared-template', {
         template_id: templateDialog.id,
         title: templateTitle,
-        placeholder_values: {},
+        placeholder_values: readTemplateValues(templateDialog.placeholders, form),
       });
 
-      toast.success('Report created from template');
+      if (!showGenerationResult(report)) return;
       setTemplateDialog(null);
       setTemplateTitle('');
-      refetchReports();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to create report from template');
     } finally {
@@ -279,15 +264,17 @@ export function ReportsPage() {
           </div>
         </div>
 
-        <div className="header-actions">
-          <button
-            className="btn btn-primary"
-            onClick={() => setShowCreateDialog(true)}
-          >
-            <Icon name="Plus" size={16} />
-            New Report
-          </button>
-        </div>
+        {canEdit && (
+          <div className="header-actions">
+            <button
+              className="btn btn-primary"
+              onClick={() => setShowCreateDialog(true)}
+            >
+              <Icon name="Plus" size={16} />
+              New Report
+            </button>
+          </div>
+        )}
       </header>
 
       {/* Tabs */}
@@ -373,15 +360,20 @@ export function ReportsPage() {
                   )}
 
                   <div className="report-actions">
-                    {report.status === 'completed' && (
+                    {report.status === 'completed' && !report.file_path && (
+                      <span>This report needs to be generated again before it can be opened.</span>
+                    )}
+                    {report.status === 'completed' && report.file_path && (
                       <>
-                        <button
-                          className="btn btn-sm btn-secondary"
-                          onClick={() => handleViewReport(report)}
-                        >
-                          <Icon name="Eye" size={14} />
-                          View
-                        </button>
+                        {report.output_format !== 'pdf' && (
+                          <button
+                            className="btn btn-sm btn-secondary"
+                            onClick={() => setViewingReport(report)}
+                          >
+                            <Icon name="Eye" size={14} />
+                            View
+                          </button>
+                        )}
                         <button
                           className="btn btn-sm btn-primary"
                           onClick={() => handleDownloadReport(report)}
@@ -391,13 +383,15 @@ export function ReportsPage() {
                         </button>
                       </>
                     )}
-                    <button
-                      className="btn btn-sm btn-danger"
-                      onClick={() => handleDeleteReport(report.id)}
-                    >
-                      <Icon name="Trash2" size={14} />
-                      Delete
-                    </button>
+                    {canEdit && (
+                      <button
+                        className="btn btn-sm btn-danger"
+                        onClick={() => handleDeleteReport(report.id)}
+                      >
+                        <Icon name="Trash2" size={14} />
+                        Delete
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}
@@ -406,12 +400,14 @@ export function ReportsPage() {
             <div className="reports-empty">
               <Icon name="FileText" size={48} />
               <span>No reports yet</span>
-              <button
-                className="btn btn-primary"
-                onClick={() => setShowCreateDialog(true)}
-              >
-                Create your first report
-              </button>
+              {canEdit && (
+                <button
+                  className="btn btn-primary"
+                  onClick={() => setShowCreateDialog(true)}
+                >
+                  Create your first report
+                </button>
+              )}
             </div>
           )}
         </main>
@@ -446,7 +442,7 @@ export function ReportsPage() {
                         <span>{template.placeholders.length} placeholders</span>
                       </div>
                     </div>
-                    {canUseSharedTemplates && (
+                    {canEdit && (
                       <button
                         className="btn btn-sm btn-primary"
                         onClick={() => {
@@ -501,17 +497,19 @@ export function ReportsPage() {
                         <span>Format: {template.default_format}</span>
                       </div>
                     </div>
-                    <button
-                      className="btn btn-sm btn-primary"
-                      onClick={() => {
-                        setSelectedTemplate(template.id);
-                        setReportType(template.report_type);
-                        setOutputFormat(template.default_format);
-                        setShowCreateDialog(true);
-                      }}
-                    >
-                      Use Template
-                    </button>
+                    {canEdit && (
+                      <button
+                        className="btn btn-sm btn-primary"
+                        onClick={() => {
+                          setSelectedTemplate(template.id);
+                          setReportType(template.report_type);
+                          setOutputFormat(template.default_format);
+                          setShowCreateDialog(true);
+                        }}
+                      >
+                        Use Template
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
@@ -526,7 +524,7 @@ export function ReportsPage() {
       )}
 
       {/* Create Report Dialog */}
-      {showCreateDialog && (
+      {canEdit && showCreateDialog && (
         <div className="dialog-overlay" onClick={() => setShowCreateDialog(false)}>
           <div className="dialog" onClick={e => e.stopPropagation()}>
             <div className="dialog-header">
@@ -549,6 +547,7 @@ export function ReportsPage() {
                   value={reportTitle}
                   onChange={e => setReportTitle(e.target.value)}
                   placeholder="Enter report title"
+                  maxLength={500}
                 />
               </div>
 
@@ -568,6 +567,18 @@ export function ReportsPage() {
                 </select>
               </div>
 
+              {reportType === 'entity_profile' && (
+                <div className="form-group">
+                  <label htmlFor="report-entity-id">Entity ID</label>
+                  <input
+                    id="report-entity-id"
+                    className="form-input"
+                    value={entityId}
+                    onChange={e => setEntityId(e.target.value)}
+                    required
+                  />
+                </div>
+              )}
               <div className="form-group">
                 <label htmlFor="output-format">Output Format</label>
                 <select
@@ -628,19 +639,7 @@ export function ReportsPage() {
               </button>
             </div>
             <div className="dialog-content report-viewer">
-              {loadingContent ? (
-                <div className="loading-content">
-                  <Icon name="Loader2" size={32} className="spin" />
-                  <span>Loading report...</span>
-                </div>
-              ) : viewingReport.output_format === 'html' ? (
-                <div
-                  className="report-html-content"
-                  dangerouslySetInnerHTML={{ __html: sanitizeHtml(reportContent) }}
-                />
-              ) : (
-                <pre className="report-text-content">{reportContent}</pre>
-              )}
+              <ReportPreview key={viewingReport.id} report={viewingReport} />
             </div>
             <div className="dialog-actions">
               <button
@@ -662,12 +661,16 @@ export function ReportsPage() {
       )}
 
       {/* Use Shared Template Dialog */}
-      {canUseSharedTemplates && templateDialog && (
+      {canEdit && templateDialog && (
         <div className="dialog-overlay" onClick={() => setTemplateDialog(null)}>
-          <div className="dialog" onClick={e => e.stopPropagation()}>
+          <form className="dialog" onClick={e => e.stopPropagation()} onSubmit={e => {
+            e.preventDefault();
+            handleUseSharedTemplate(e.currentTarget);
+          }}>
             <div className="dialog-header">
               <h2>Create Report from Template</h2>
               <button
+                type="button"
                 className="dialog-close"
                 onClick={() => setTemplateDialog(null)}
               >
@@ -689,25 +692,15 @@ export function ReportsPage() {
                   value={templateTitle}
                   onChange={e => setTemplateTitle(e.target.value)}
                   placeholder="Enter report title"
+                  maxLength={500}
                 />
               </div>
 
-              {templateDialog.placeholders.length > 0 && (
-                <div className="placeholders-info">
-                  <label>Template Placeholders</label>
-                  <div className="placeholder-list">
-                    {templateDialog.placeholders.map(p => (
-                      <div key={p.name} className="placeholder-item">
-                        <span className="placeholder-name">{p.name}</span>
-                        <span className="placeholder-desc">{p.description}</span>
-                      </div>
-                    ))}
-                  </div>
-                </div>
-              )}
+              <TemplateFields fields={templateDialog.placeholders} />
             </div>
             <div className="dialog-actions">
               <button
+                type="button"
                 className="btn btn-secondary"
                 onClick={() => setTemplateDialog(null)}
                 disabled={creating}
@@ -715,8 +708,8 @@ export function ReportsPage() {
                 Cancel
               </button>
               <button
+                type="submit"
                 className="btn btn-primary"
-                onClick={handleUseSharedTemplate}
                 disabled={creating}
               >
                 {creating ? (
@@ -732,7 +725,7 @@ export function ReportsPage() {
                 )}
               </button>
             </div>
-          </div>
+          </form>
         </div>
       )}
     </div>

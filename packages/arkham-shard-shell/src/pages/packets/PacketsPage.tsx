@@ -7,9 +7,11 @@
 
 import { useState, useEffect } from 'react';
 import { Icon } from '../../components/common/Icon';
+import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { useFetch } from '../../hooks/useFetch';
 import { usePaginatedFetch } from '../../hooks';
+import { apiFetch } from '../../utils/api';
 import './PacketsPage.css';
 
 // Types
@@ -49,25 +51,27 @@ const STATUS_LABELS: Record<string, { label: string; icon: string; color: string
 
 export function PacketsPage() {
   const { toast } = useToast();
+  const { hasRole } = useAuth();
+  const canEdit = hasRole('analyst');
   const [selectedPacket, setSelectedPacket] = useState<string | null>(null);
   const [showCreateModal, setShowCreateModal] = useState(false);
   const [showAddContentModal, setShowAddContentModal] = useState(false);
 
   // Fetch packets with usePaginatedFetch
   const { items: packets, loading, error, refetch } = usePaginatedFetch<Packet>(
-    '/api/packets/'
+    '/api/packets/', { request: apiFetch }
   );
 
   const selectedPacketData = packets.find(p => p.id === selectedPacket);
 
   // Fetch contents for selected packet
   const { data: contents, refetch: refetchContents } = useFetch<PacketContent[]>(
-    selectedPacket ? `/api/packets/${selectedPacket}/contents` : null
+    selectedPacket ? `/api/packets/${encodeURIComponent(selectedPacket)}/contents` : null, { request: apiFetch }
   );
 
   const handleCreatePacket = async (name: string, description: string) => {
     try {
-      const response = await fetch('/api/packets/', {
+      const response = await apiFetch('/api/packets/', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -94,7 +98,7 @@ export function PacketsPage() {
 
   const handleFinalizePacket = async (packetId: string) => {
     try {
-      const response = await fetch(`/api/packets/${packetId}/finalize`, {
+      const response = await apiFetch(`/api/packets/${encodeURIComponent(packetId)}/finalize`, {
         method: 'POST',
       });
 
@@ -114,7 +118,7 @@ export function PacketsPage() {
     if (!confirm('Archive this packet?')) return;
 
     try {
-      const response = await fetch(`/api/packets/${packetId}`, {
+      const response = await apiFetch(`/api/packets/${encodeURIComponent(packetId)}`, {
         method: 'DELETE',
       });
 
@@ -135,7 +139,7 @@ export function PacketsPage() {
 
   const handleRemoveContent = async (packetId: string, contentId: string) => {
     try {
-      const response = await fetch(`/api/packets/${packetId}/contents/${contentId}`, {
+      const response = await apiFetch(`/api/packets/${encodeURIComponent(packetId)}/contents/${encodeURIComponent(contentId)}`, {
         method: 'DELETE',
       });
 
@@ -182,12 +186,14 @@ export function PacketsPage() {
           </div>
         </div>
 
-        <div className="header-actions">
-          <button className="btn btn-primary" onClick={() => setShowCreateModal(true)}>
-            <Icon name="Plus" size={16} />
-            New Packet
-          </button>
-        </div>
+        {canEdit && (
+          <div className="header-actions">
+            <button className="btn btn-primary" onClick={() => setShowCreateModal(true)}>
+              <Icon name="Plus" size={16} />
+              New Packet
+            </button>
+          </div>
+        )}
       </header>
 
       <div className="packets-layout">
@@ -207,9 +213,11 @@ export function PacketsPage() {
             <div className="packets-empty">
               <Icon name="Package" size={48} />
               <p>No packets yet</p>
-              <button className="btn btn-secondary" onClick={() => setShowCreateModal(true)}>
-                Create your first packet
-              </button>
+              {canEdit && (
+                <button className="btn btn-secondary" onClick={() => setShowCreateModal(true)}>
+                  Create your first packet
+                </button>
+              )}
             </div>
           ) : (
             <div className="packets-list">
@@ -280,33 +288,35 @@ export function PacketsPage() {
                   </div>
                 </div>
 
-                <div className="packet-actions">
-                  {selectedPacketData.status === 'draft' && (
-                    <>
-                      <button
-                        className="btn btn-secondary"
-                        onClick={() => setShowAddContentModal(true)}
-                      >
-                        <Icon name="Plus" size={16} />
-                        Add Content
-                      </button>
-                      <button
-                        className="btn btn-primary"
-                        onClick={() => handleFinalizePacket(selectedPacketData.id)}
-                      >
-                        <Icon name="Lock" size={16} />
-                        Finalize
-                      </button>
-                    </>
-                  )}
-                  <button
-                    className="btn btn-secondary"
-                    onClick={() => handleDeletePacket(selectedPacketData.id)}
-                  >
-                    <Icon name="Archive" size={16} />
-                    Archive
-                  </button>
-                </div>
+                {canEdit && (
+                  <div className="packet-actions">
+                    {selectedPacketData.status === 'draft' && (
+                      <>
+                        <button
+                          className="btn btn-secondary"
+                          onClick={() => setShowAddContentModal(true)}
+                        >
+                          <Icon name="Plus" size={16} />
+                          Add Content
+                        </button>
+                        <button
+                          className="btn btn-primary"
+                          onClick={() => handleFinalizePacket(selectedPacketData.id)}
+                        >
+                          <Icon name="Lock" size={16} />
+                          Finalize
+                        </button>
+                      </>
+                    )}
+                    <button
+                      className="btn btn-secondary"
+                      onClick={() => handleDeletePacket(selectedPacketData.id)}
+                    >
+                      <Icon name="Archive" size={16} />
+                      Archive
+                    </button>
+                  </div>
+                )}
               </div>
 
               <div className="packet-contents">
@@ -315,7 +325,7 @@ export function PacketsPage() {
                   <div className="contents-empty">
                     <Icon name="FileText" size={32} />
                     <p>No content in this packet</p>
-                    {selectedPacketData.status === 'draft' && (
+                    {canEdit && selectedPacketData.status === 'draft' && (
                       <button
                         className="btn btn-secondary"
                         onClick={() => setShowAddContentModal(true)}
@@ -333,7 +343,7 @@ export function PacketsPage() {
                           <h4>{content.content_title}</h4>
                           <span className="content-type">{content.content_type}</span>
                         </div>
-                        {selectedPacketData.status === 'draft' && (
+                        {canEdit && selectedPacketData.status === 'draft' && (
                           <button
                             className="btn-icon"
                             onClick={() =>
@@ -355,7 +365,7 @@ export function PacketsPage() {
       </div>
 
       {/* Create Packet Modal */}
-      {showCreateModal && (
+      {canEdit && showCreateModal && (
         <CreatePacketModal
           onClose={() => setShowCreateModal(false)}
           onCreate={handleCreatePacket}
@@ -363,13 +373,13 @@ export function PacketsPage() {
       )}
 
       {/* Add Content Modal */}
-      {showAddContentModal && selectedPacket && (
+      {canEdit && showAddContentModal && selectedPacket && (
         <AddContentModal
           packetId={selectedPacket}
           onClose={() => setShowAddContentModal(false)}
           onAdd={async (contentType, contentId, contentTitle) => {
             try {
-              const response = await fetch(`/api/packets/${selectedPacket}/contents`, {
+              const response = await apiFetch(`/api/packets/${encodeURIComponent(selectedPacket)}/contents`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
@@ -385,6 +395,7 @@ export function PacketsPage() {
               }
               toast.success('Content added to packet');
               setShowAddContentModal(false);
+              refetch();
               refetchContents();
             } catch (err) {
               toast.error(err instanceof Error ? err.message : 'Failed to add content');
@@ -495,17 +506,20 @@ function AddContentModal({ onClose, onAdd }: AddContentModalProps) {
 
   // Fetch items when content type changes or search query changes
   useEffect(() => {
+    const controller = new AbortController();
+    setResults([]);
+    setSelectedItem(null);
+    setLoading(true);
     const fetchItems = async () => {
       if (!currentType) return;
 
-      setLoading(true);
       try {
         const params = new URLSearchParams({ limit: '20' });
         if (searchQuery) {
           params.append('search', searchQuery);
         }
 
-        const response = await fetch(`${currentType.endpoint}?${params}`);
+        const response = await apiFetch(`${currentType.endpoint}?${params}`, { signal: controller.signal });
         if (!response.ok) {
           setResults([]);
           return;
@@ -528,20 +542,24 @@ function AddContentModal({ onClose, onAdd }: AddContentModalProps) {
 
         setResults(items);
       } catch (err) {
+        if (controller.signal.aborted) return;
         console.error('Failed to fetch items:', err);
         setResults([]);
       } finally {
-        setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       }
     };
 
     const debounce = setTimeout(fetchItems, 300);
-    return () => clearTimeout(debounce);
+    return () => {
+      clearTimeout(debounce);
+      controller.abort();
+    };
   }, [contentType, searchQuery, currentType]);
 
   const handleAdd = () => {
     if (!selectedItem) return;
-    onAdd(contentType, selectedItem.id, selectedItem.title);
+    onAdd(selectedItem.type, selectedItem.id, selectedItem.title);
   };
 
   return (

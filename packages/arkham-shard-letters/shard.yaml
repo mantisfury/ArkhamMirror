@@ -3,11 +3,11 @@
 # Generate formal letters from templates (FOIA requests, complaints, legal correspondence)
 
 name: letters
-version: "0.1.1"
+version: "0.1.2"
 description: Letter generation shard - create formal letters from templates including FOIA requests, complaints, legal correspondence, and custom documents
 entry_point: arkham_shard_letters:LettersShard
 api_prefix: /api/letters
-requires_frame: ">=0.1.1"
+requires_frame: ">=0.1.2"
 
 navigation:
   category: Export

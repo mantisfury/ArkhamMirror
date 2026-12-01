@@ -3,11 +3,11 @@
 # Investigation packet creation and sharing for bundled analyses
 
 name: packets
-version: "0.1.0"
+version: "0.1.2"
 description: Investigation packet management - bundle and share documents, entities, and analyses for archiving and collaboration
 entry_point: arkham_shard_packets:PacketsShard
 api_prefix: /api/packets
-requires_frame: ">=0.1.0"
+requires_frame: ">=0.1.2"
 
 navigation:
   category: Export

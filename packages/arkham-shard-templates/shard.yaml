@@ -3,11 +3,11 @@
 # Template management UI for reports, letters, and exports
 
 name: templates
-version: "0.1.1"
+version: "0.1.2"
 description: Template management shard - create, edit, version, and render templates for reports, letters, and exports
 entry_point: arkham_shard_templates:TemplatesShard
 api_prefix: /api/templates
-requires_frame: ">=0.1.1"
+requires_frame: ">=0.1.2"
 
 navigation:
   category: Export

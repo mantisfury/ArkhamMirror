@@ -1,6 +1,5 @@
 """Regression coverage for the Reports and Letters consumers of the optional Templates shard."""
 
-from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
@@ -21,7 +20,6 @@ def document_app(request, tmp_path):
     if kind == "reports":
         from arkham_shard_reports.shard import ReportsShard
         documents = ReportsShard()
-        documents._reports_dir = tmp_path
     else:
         from arkham_shard_letters.shard import LettersShard
         documents = LettersShard()
@@ -86,7 +84,8 @@ def test_shared_template_access(document_app):
     if kind == "reports":
         assert insert["tenant_id"] == str(tenant_id)
         assert result["status"] == "completed"
-        report_html = Path(result["file_path"]).read_text(encoding="utf-8")
+        assert result["file_path"] == f"/api/reports/{result['id']}/download"
+        report_html = documents._db.execute.await_args.args[1]["artifact"].decode("utf-8")
         assert "Dear Alex" in report_html
         assert "System Context" not in report_html
     else:

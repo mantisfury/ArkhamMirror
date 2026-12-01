@@ -315,14 +315,19 @@ class DatabaseService:
 
     async def execute(self, query: str, params=None) -> None:
         """Execute a query (for DDL, INSERT, UPDATE, DELETE)."""
+        await self.execute_affected(query, params)
+
+    async def execute_affected(self, query: str, params=None) -> int:
+        """Commit a statement and return its affected row count."""
         if not self._connected:
             raise DatabaseError("Database not connected")
         try:
             from sqlalchemy import text
             query, params = self._convert_params(query, params)
             with self._engine.connect() as conn:
-                conn.execute(text(query), params)
+                result = conn.execute(text(query), params)
                 conn.commit()
+                return result.rowcount
         except Exception as e:
             raise QueryExecutionError(str(e), query)
 

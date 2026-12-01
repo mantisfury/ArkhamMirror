@@ -6,9 +6,9 @@ Tests for the FastAPI routes.
 
 import pytest
 from datetime import datetime
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 
-from fastapi import HTTPException
+from fastapi import FastAPI, HTTPException, Request
 from arkham_shard_packets.models import (
     Packet,
     PacketContent,
@@ -30,7 +30,7 @@ def mock_shard():
     """Create a mock PacketsShard."""
     shard = MagicMock()
     shard.name = "packets"
-    shard.version = "0.1.0"
+    shard.version = "0.1.2"
 
     # Mock async methods
     shard.create_packet = AsyncMock()
@@ -52,6 +52,9 @@ def mock_shard():
     shard.get_statistics = AsyncMock()
     shard.get_count = AsyncMock()
 
+    app = FastAPI()
+    app.state.packets_shard = shard
+    shard.request = Request({"type": "http", "app": app})
     return shard
 
 
@@ -63,12 +66,11 @@ class TestHealthEndpoint:
         """Test health check returns shard info."""
         from arkham_shard_packets.api import health_check
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            response = await health_check()
+        response = await health_check(request=mock_shard.request)
 
-            assert response.status == "healthy"
-            assert response.shard == "packets"
-            assert response.version == "0.1.0"
+        assert response.status == "healthy"
+        assert response.shard == "packets"
+        assert response.version == "0.1.2"
 
 
 class TestCountEndpoint:
@@ -81,11 +83,10 @@ class TestCountEndpoint:
 
         mock_shard.get_count.return_value = 42
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            response = await get_packets_count()
+        response = await get_packets_count(request=mock_shard.request, status=None)
 
-            assert response.count == 42
-            mock_shard.get_count.assert_called_once_with(status=None)
+        assert response.count == 42
+        mock_shard.get_count.assert_called_once_with(status=None)
 
     @pytest.mark.asyncio
     async def test_get_count_with_filter(self, mock_shard):
@@ -94,11 +95,10 @@ class TestCountEndpoint:
 
         mock_shard.get_count.return_value = 15
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            response = await get_packets_count(status="draft")
+        response = await get_packets_count(status='draft', request=mock_shard.request)
 
-            assert response.count == 15
-            mock_shard.get_count.assert_called_once_with(status="draft")
+        assert response.count == 15
+        mock_shard.get_count.assert_called_once_with(status="draft")
 
 
 class TestPacketCRUDEndpoints:
@@ -119,12 +119,11 @@ class TestPacketCRUDEndpoints:
         )
         mock_shard.create_packet.return_value = packet
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            request = PacketCreate(name="Test Packet", description="Test")
-            response = await create_packet(request)
+        request = PacketCreate(name="Test Packet", description="Test")
+        response = await create_packet(request, request=mock_shard.request)
 
-            assert response.id == "test-id"
-            assert response.name == "Test Packet"
+        assert response.id == "test-id"
+        assert response.name == "Test Packet"
 
     @pytest.mark.asyncio
     async def test_get_packet_success(self, mock_shard):
@@ -140,11 +139,10 @@ class TestPacketCRUDEndpoints:
         )
         mock_shard.get_packet.return_value = packet
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            response = await get_packet("test-id")
+        response = await get_packet('test-id', request=mock_shard.request)
 
-            assert response.id == "test-id"
-            assert response.name == "Test Packet"
+        assert response.id == "test-id"
+        assert response.name == "Test Packet"
 
     @pytest.mark.asyncio
     async def test_get_packet_not_found(self, mock_shard):
@@ -153,11 +151,10 @@ class TestPacketCRUDEndpoints:
 
         mock_shard.get_packet.return_value = None
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            with pytest.raises(HTTPException) as exc_info:
-                await get_packet("nonexistent")
+        with pytest.raises(HTTPException) as exc_info:
+            await get_packet('nonexistent', request=mock_shard.request)
 
-            assert exc_info.value.status_code == 404
+        assert exc_info.value.status_code == 404
 
     @pytest.mark.asyncio
     async def test_list_packets(self, mock_shard):
@@ -172,11 +169,10 @@ class TestPacketCRUDEndpoints:
         mock_shard.list_packets.return_value = packets
         mock_shard.get_count.return_value = 2
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            response = await list_packets()
+        response = await list_packets(request=mock_shard.request, status=None, visibility=None, created_by=None, search=None, has_contents=None, min_version=None, limit=50, offset=0)
 
-            assert len(response.packets) == 2
-            assert response.total == 2
+        assert len(response.items) == 2
+        assert response.total == 2
 
     @pytest.mark.asyncio
     async def test_update_packet(self, mock_shard):
@@ -192,11 +188,10 @@ class TestPacketCRUDEndpoints:
         )
         mock_shard.update_packet.return_value = packet
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            request = PacketUpdate(name="Updated Name")
-            response = await update_packet("test-id", request)
+        request = PacketUpdate(name="Updated Name")
+        response = await update_packet('test-id', request, request=mock_shard.request)
 
-            assert response.name == "Updated Name"
+        assert response.name == "Updated Name"
 
     @pytest.mark.asyncio
     async def test_delete_packet(self, mock_shard):
@@ -213,10 +208,9 @@ class TestPacketCRUDEndpoints:
         )
         mock_shard.archive_packet.return_value = packet
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            await delete_packet("test-id")
+        await delete_packet('test-id', request=mock_shard.request)
 
-            mock_shard.archive_packet.assert_called_once_with("test-id")
+        mock_shard.archive_packet.assert_called_once_with("test-id")
 
 
 class TestPacketStatusEndpoints:
@@ -237,15 +231,14 @@ class TestPacketStatusEndpoints:
         )
         mock_shard.finalize_packet.return_value = packet
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            response = await finalize_packet("test-id")
+        response = await finalize_packet('test-id', request=mock_shard.request)
 
-            assert response.status == "finalized"
+        assert response.status == "finalized"
 
     @pytest.mark.asyncio
     async def test_archive_packet(self, mock_shard):
         """Test archiving a packet."""
-        from arkham_shard_packets.api import archive_packet
+        from arkham_shard_packets.api import archive_packet_endpoint as archive_packet
 
         now = datetime.utcnow()
         packet = Packet(
@@ -257,10 +250,9 @@ class TestPacketStatusEndpoints:
         )
         mock_shard.archive_packet.return_value = packet
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            response = await archive_packet("test-id")
+        response = await archive_packet('test-id', request=mock_shard.request)
 
-            assert response.status == "archived"
+        assert response.status == "archived"
 
 
 class TestContentEndpoints:
@@ -286,11 +278,10 @@ class TestContentEndpoints:
         mock_shard.get_packet.return_value = packet
         mock_shard.get_packet_contents.return_value = contents
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            response = await get_packet_contents("p1")
+        response = await get_packet_contents('p1', request=mock_shard.request)
 
-            assert len(response) == 1
-            assert response[0].content_title == "Document 1"
+        assert len(response) == 1
+        assert response[0].content_title == "Document 1"
 
     @pytest.mark.asyncio
     async def test_add_packet_content(self, mock_shard):
@@ -308,15 +299,14 @@ class TestContentEndpoints:
         )
         mock_shard.add_content.return_value = content
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            request = ContentCreate(
-                content_type=ContentType.ENTITY,
-                content_id="ent-1",
-                content_title="Entity 1",
-            )
-            response = await add_packet_content("p1", request)
+        request = ContentCreate(
+            content_type=ContentType.ENTITY,
+            content_id="ent-1",
+            content_title="Entity 1",
+        )
+        response = await add_packet_content('p1', request, request=mock_shard.request)
 
-            assert response.content_type == "entity"
+        assert response.content_type == "entity"
 
     @pytest.mark.asyncio
     async def test_remove_packet_content(self, mock_shard):
@@ -325,10 +315,9 @@ class TestContentEndpoints:
 
         mock_shard.remove_content.return_value = True
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            await remove_packet_content("p1", "c1")
+        await remove_packet_content('p1', 'c1', request=mock_shard.request)
 
-            mock_shard.remove_content.assert_called_once_with("p1", "c1")
+        mock_shard.remove_content.assert_called_once_with("p1", "c1")
 
 
 class TestShareEndpoints:
@@ -350,12 +339,11 @@ class TestShareEndpoints:
         )
         mock_shard.share_packet.return_value = share
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            request = ShareCreate(shared_with="user-123")
-            response = await share_packet("p1", request)
+        request = ShareCreate(shared_with="user-123")
+        response = await share_packet('p1', request, request=mock_shard.request)
 
-            assert response.shared_with == "user-123"
-            assert response.access_token == "token-abc"
+        assert response.shared_with == "user-123"
+        assert response.access_token == "token-abc"
 
     @pytest.mark.asyncio
     async def test_get_packet_shares(self, mock_shard):
@@ -376,10 +364,9 @@ class TestShareEndpoints:
         mock_shard.get_packet.return_value = packet
         mock_shard.get_packet_shares.return_value = shares
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            response = await get_packet_shares("p1")
+        response = await get_packet_shares('p1', request=mock_shard.request)
 
-            assert len(response) == 1
+        assert len(response) == 1
 
     @pytest.mark.asyncio
     async def test_revoke_share(self, mock_shard):
@@ -388,10 +375,9 @@ class TestShareEndpoints:
 
         mock_shard.revoke_share.return_value = True
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            await revoke_share("p1", "s1")
+        await revoke_share('p1', 's1', request=mock_shard.request)
 
-            mock_shard.revoke_share.assert_called_once_with("s1")
+        mock_shard.revoke_share.assert_called_once_with("p1", "s1")
 
 
 class TestExportImportEndpoints:
@@ -413,12 +399,11 @@ class TestExportImportEndpoints:
         )
         mock_shard.export_packet.return_value = result
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            request = ExportRequest(format=ExportFormat.ZIP)
-            response = await export_packet("p1", request)
+        request = ExportRequest(format=ExportFormat.ZIP)
+        response = await export_packet('p1', request, request=mock_shard.request)
 
-            assert response.export_format == "zip"
-            assert response.contents_exported == 5
+        assert response.export_format == "zip"
+        assert response.contents_exported == 5
 
     @pytest.mark.asyncio
     async def test_import_packet(self, mock_shard):
@@ -435,12 +420,11 @@ class TestExportImportEndpoints:
         )
         mock_shard.import_packet.return_value = result
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            request = ImportRequest(file_path="/imports/packet.zip")
-            response = await import_packet(request)
+        request = ImportRequest(file_path="/imports/packet.zip")
+        response = await import_packet(request, request=mock_shard.request)
 
-            assert response.packet_id == "p-new"
-            assert response.contents_imported == 10
+        assert response.packet_id == "p-new"
+        assert response.contents_imported == 10
 
 
 class TestVersionEndpoints:
@@ -466,11 +450,10 @@ class TestVersionEndpoints:
         mock_shard.get_packet.return_value = packet
         mock_shard.get_packet_versions.return_value = versions
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            response = await get_packet_versions("p1")
+        response = await get_packet_versions('p1', request=mock_shard.request)
 
-            assert len(response) == 1
-            assert response[0].version_number == 1
+        assert len(response) == 1
+        assert response[0].version_number == 1
 
 
 class TestStatisticsEndpoints:
@@ -490,11 +473,10 @@ class TestStatisticsEndpoints:
         )
         mock_shard.get_statistics.return_value = stats
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            response = await get_statistics()
+        response = await get_statistics(request=mock_shard.request)
 
-            assert response.total_packets == 100
-            assert response.avg_contents_per_packet == 5.0
+        assert response.total_packets == 100
+        assert response.avg_contents_per_packet == 5.0
 
 
 class TestFilteredListEndpoints:
@@ -518,11 +500,10 @@ class TestFilteredListEndpoints:
         mock_shard.list_packets.return_value = packets
         mock_shard.get_count.return_value = 1
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            response = await list_draft_packets()
+        response = await list_draft_packets(request=mock_shard.request, limit=50, offset=0)
 
-            assert len(response.packets) == 1
-            assert response.packets[0].status == "draft"
+        assert len(response.items) == 1
+        assert response.items[0].status == "draft"
 
     @pytest.mark.asyncio
     async def test_list_finalized_packets(self, mock_shard):
@@ -542,10 +523,9 @@ class TestFilteredListEndpoints:
         mock_shard.list_packets.return_value = packets
         mock_shard.get_count.return_value = 1
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            response = await list_finalized_packets()
+        response = await list_finalized_packets(request=mock_shard.request, limit=50, offset=0)
 
-            assert len(response.packets) == 1
+        assert len(response.items) == 1
 
     @pytest.mark.asyncio
     async def test_list_shared_packets(self, mock_shard):
@@ -565,7 +545,6 @@ class TestFilteredListEndpoints:
         mock_shard.list_packets.return_value = packets
         mock_shard.get_count.return_value = 1
 
-        with patch('arkham_shard_packets.api._get_shard', return_value=mock_shard):
-            response = await list_shared_packets()
+        response = await list_shared_packets(request=mock_shard.request, limit=50, offset=0)
 
-            assert len(response.packets) == 1
+        assert len(response.items) == 1
