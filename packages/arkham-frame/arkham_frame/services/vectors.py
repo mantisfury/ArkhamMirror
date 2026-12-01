@@ -173,6 +173,29 @@ CLOUD_EMBEDDING_MODELS = {
 EMBEDDING_DIMENSIONS = {**LOCAL_EMBEDDING_MODELS, **CLOUD_EMBEDDING_MODELS}
 
 
+_EMBEDDING_DIMENSIONS = """
+    SELECT NULLIF(atttypmod, -1) FROM pg_attribute
+    WHERE attrelid = to_regclass('arkham_vectors.embeddings') AND attname = 'embedding'
+"""
+
+
+def _ivfflat_index_name(collection: str) -> str:
+    # Match existing index names, including PostgreSQL's folding of unquoted names.
+    identifier = "idx_ivfflat_" + collection.replace("-", "_").replace(".", "_").lower()
+    return '"' + identifier.replace('"', '""') + '"'
+
+
+async def _create_ivfflat_index(conn, collection: str, distance: str, lists: int) -> None:
+    opclass = {"cosine": "vector_cosine_ops", "euclidean": "vector_l2_ops", "dot": "vector_ip_ops"}[distance]
+    # Parameters cannot appear inside a partial index predicate.
+    literal = await conn.fetchval("SELECT quote_literal($1::text)", collection)
+    await conn.execute(f"""
+        CREATE INDEX IF NOT EXISTS {_ivfflat_index_name(collection)}
+        ON arkham_vectors.embeddings USING ivfflat (embedding {opclass})
+        WITH (lists = {int(lists)}) WHERE collection = {literal}
+    """)
+
+
 class VectorService:
     """
     pgvector vector store service with IVFFlat indexes and embedding support.
@@ -403,31 +426,30 @@ class VectorService:
 
     async def _ensure_standard_collections(self) -> None:
         """Ensure standard collections exist with correct dimensions."""
+        async with self._pool.acquire() as conn:
+            fixed_dimensions = await conn.fetchval(_EMBEDDING_DIMENSIONS)
+        dimension = fixed_dimensions or self._default_dimension
         standard = [
-            (self.COLLECTION_DOCUMENTS, self._default_dimension, 316),   # ~100k expected
-            (self.COLLECTION_CHUNKS, self._default_dimension, 1000),     # ~1M expected
-            (self.COLLECTION_ENTITIES, self._default_dimension, 707),    # ~500k expected
+            (self.COLLECTION_DOCUMENTS, 316),
+            (self.COLLECTION_CHUNKS, 1000),
+            (self.COLLECTION_ENTITIES, 707),
         ]
 
-        for collection_name, dimension, lists in standard:
+        for collection_name, lists in standard:
             try:
                 if await self.collection_exists(collection_name):
                     # Check if existing collection has matching dimension
                     info = await self.get_collection(collection_name)
                     if info.vector_size != dimension:
                         if info.points_count == 0:
-                            logger.warning(
-                                f"Collection {collection_name} has wrong dimension "
-                                f"({info.vector_size} vs {dimension}), recreating..."
-                            )
-                            await self.delete_collection(collection_name)
-                            await self.create_collection(
-                                name=collection_name,
-                                vector_size=dimension,
-                                distance=DistanceMetric.COSINE,
-                                lists=lists,
-                            )
-                            logger.info(f"Recreated collection: {collection_name} (dim={dimension})")
+                            # Keep existing settings and never delete vectors on startup.
+                            async with self._pool.acquire() as conn:
+                                await conn.execute("""
+                                    UPDATE arkham_vectors.collections SET vector_size = $2
+                                    WHERE name = $1 AND NOT EXISTS (
+                                        SELECT 1 FROM arkham_vectors.embeddings WHERE collection = $1
+                                    )
+                                """, collection_name, dimension)
                         else:
                             logger.warning(
                                 f"Collection {collection_name} has wrong dimension "
@@ -500,26 +522,17 @@ class VectorService:
         expected_rows: int = 100000,
         project_id: str = None,
     ) -> CollectionInfo:
-        """Create a new vector collection with IVFFlat index."""
+        """Create a collection using an index when the embedding column supports it."""
         if not self._available:
             raise VectorStoreUnavailableError("pgvector not available")
 
         # Apply project prefix if provided
         collection_name = f"project_{project_id}_{name}" if project_id else name
-        safe_name = collection_name.replace("-", "_").replace(".", "_")
 
         # Calculate optimal IVFFlat parameters
         if lists is None:
             lists = self._optimal_lists(expected_rows)
         probes = self._optimal_probes(lists)
-
-        # Map distance metric to pgvector operator class
-        ops_map = {
-            DistanceMetric.COSINE: "vector_cosine_ops",
-            DistanceMetric.EUCLIDEAN: "vector_l2_ops",
-            DistanceMetric.DOT: "vector_ip_ops",
-        }
-        ops = ops_map.get(distance, "vector_cosine_ops")
 
         try:
             async with self._pool.acquire() as conn:
@@ -532,23 +545,18 @@ class VectorService:
                     raise CollectionExistsError(collection_name)
 
                 async with conn.transaction():
-                    # Insert collection metadata
+                    fixed_dimensions = await conn.fetchval(_EMBEDDING_DIMENSIONS)
+                    if fixed_dimensions is not None and vector_size != fixed_dimensions:
+                        raise VectorDimensionError(fixed_dimensions, vector_size)
+                    index_type = "ivfflat" if fixed_dimensions is not None else "none"
                     await conn.execute("""
                         INSERT INTO arkham_vectors.collections
                             (name, vector_size, distance_metric, index_type, lists, probes)
-                        VALUES ($1, $2, $3, 'ivfflat', $4, $5)
-                    """, collection_name, vector_size, distance.value, lists, probes)
+                        VALUES ($1, $2, $3, $4, $5, $6)
+                    """, collection_name, vector_size, distance.value, index_type, lists, probes)
 
-                    # Create IVFFlat partial index
-                    # DDL statements don't support parameters, use escaped literal
-                    escaped_name = collection_name.replace("'", "''")
-                    await conn.execute(f"""
-                        CREATE INDEX IF NOT EXISTS idx_ivfflat_{safe_name}
-                        ON arkham_vectors.embeddings
-                        USING ivfflat (embedding {ops})
-                        WITH (lists = {lists})
-                        WHERE collection = '{escaped_name}'
-                    """)
+                    if index_type == "ivfflat":
+                        await _create_ivfflat_index(conn, collection_name, distance.value, lists)
 
             logger.info(f"Created collection: {collection_name} (size={vector_size}, lists={lists})")
 
@@ -557,12 +565,12 @@ class VectorService:
                 vector_size=vector_size,
                 distance=distance,
                 created_at=datetime.utcnow(),
-                index_type="ivfflat",
+                index_type=index_type,
                 lists=lists,
                 probes=probes,
             )
 
-        except CollectionExistsError:
+        except (CollectionExistsError, VectorDimensionError):
             raise
         except Exception as e:
             raise VectorServiceError(f"Failed to create collection: {e}")
@@ -571,8 +579,6 @@ class VectorService:
         """Delete a collection and its index."""
         if not self._available:
             raise VectorStoreUnavailableError("pgvector not available")
-
-        safe_name = name.replace("-", "_").replace(".", "_")
 
         try:
             async with self._pool.acquire() as conn:
@@ -584,7 +590,7 @@ class VectorService:
                     )
 
                     # Drop index
-                    await conn.execute(f"DROP INDEX IF EXISTS arkham_vectors.idx_ivfflat_{safe_name}")
+                    await conn.execute(f"DROP INDEX IF EXISTS arkham_vectors.{_ivfflat_index_name(name)}")
 
                     # Delete metadata
                     result = await conn.execute(
@@ -1261,37 +1267,21 @@ class VectorService:
                     name
                 )
 
-                # Calculate new optimal parameters
+                fixed_dimensions = await conn.fetchval(_EMBEDDING_DIMENSIONS)
+                if coll["index_type"] != "ivfflat" or fixed_dimensions is None:
+                    return {"collection": name, "vectors": count, "status": "skipped",
+                            "reason": "No managed IVFFlat index for this collection"}
+
                 new_lists = self._optimal_lists(count)
                 new_probes = self._optimal_probes(new_lists, self._target_recall)
-
-                safe_name = name.replace("-", "_").replace(".", "_")
-
-                # Determine operator class
-                ops_map = {
-                    'cosine': 'vector_cosine_ops',
-                    'euclidean': 'vector_l2_ops',
-                    'dot': 'vector_ip_ops',
-                }
-                ops = ops_map.get(coll['distance_metric'], 'vector_cosine_ops')
-
-                # Drop and recreate index
-                await conn.execute(f"DROP INDEX IF EXISTS arkham_vectors.idx_ivfflat_{safe_name}")
-
-                await conn.execute(f"""
-                    CREATE INDEX idx_ivfflat_{safe_name}
-                    ON arkham_vectors.embeddings
-                    USING ivfflat (embedding {ops})
-                    WITH (lists = {new_lists})
-                    WHERE collection = $1
-                """, name)
-
-                # Update metadata
-                await conn.execute("""
-                    UPDATE arkham_vectors.collections
-                    SET lists = $2, probes = $3, last_reindex = NOW(), vector_count = $4
-                    WHERE name = $1
-                """, name, new_lists, new_probes, count)
+                async with conn.transaction():
+                    await conn.execute(f"DROP INDEX IF EXISTS arkham_vectors.{_ivfflat_index_name(name)}")
+                    await _create_ivfflat_index(conn, name, coll["distance_metric"], new_lists)
+                    await conn.execute("""
+                        UPDATE arkham_vectors.collections
+                        SET lists = $2, probes = $3, last_reindex = NOW(), vector_count = $4
+                        WHERE name = $1
+                    """, name, new_lists, new_probes, count)
 
             logger.info(f"Reindex complete for '{name}': lists={new_lists}, probes={new_probes}, vectors={count}")
 

@@ -15,11 +15,11 @@ from fastapi_users.db import SQLAlchemyUserDatabase
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
 
-from .models import User, UserRole, Base
-from .manager import UserManager
+from .models import User, UserRole, Base, Tenant
+from ..middleware.tenant import get_current_tenant_id, set_current_tenant_id
+from .manager import SECRET_KEY, UserManager
 
 # Configuration from environment
-SECRET_KEY = os.environ.get("AUTH_SECRET_KEY", "CHANGE-ME-IN-PRODUCTION")
 JWT_LIFETIME = int(os.environ.get("JWT_LIFETIME_SECONDS", "3600"))
 DATABASE_URL = os.environ.get(
     "AUTH_DATABASE_URL",
@@ -80,6 +80,23 @@ fastapi_users = FastAPIUsers[User, uuid.UUID](get_user_manager, [auth_backend])
 current_active_user = fastapi_users.current_user(active=True)
 current_superuser = fastapi_users.current_user(active=True, superuser=True)
 current_optional_user = fastapi_users.current_user(active=True, optional=True)
+
+
+async def require_tenant_user(
+    user: User = Depends(current_active_user),
+    session: AsyncSession = Depends(get_async_session),
+) -> AsyncGenerator[User, None]:
+    """Bind shard queries to the active tenant of the authenticated user."""
+    tenant = await session.get(Tenant, user.tenant_id) if user.tenant_id else None
+    if tenant is None or not tenant.is_active or not UserRole.has_permission(user.role, "read"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Active tenant access required")
+
+    previous = get_current_tenant_id()
+    set_current_tenant_id(tenant.id)
+    try:
+        yield user
+    finally:
+        set_current_tenant_id(previous)
 
 
 def require_role(required_role: str):

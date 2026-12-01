@@ -4,6 +4,7 @@ ArkhamFrame - The core orchestrator.
 Initializes and manages all Frame services.
 """
 
+from . import __version__
 from typing import Optional, Dict, Any
 import logging
 
@@ -360,7 +361,7 @@ class ArkhamFrame:
     def get_state(self) -> Dict[str, Any]:
         """Get current Frame state for API."""
         state = {
-            "version": "0.1.0",
+            "version": __version__,
             "active_project_id": self._active_project_id,
             "services": {
                 "config": self.config is not None,

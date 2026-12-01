@@ -11,6 +11,7 @@ import logging
 import os
 import tempfile
 from datetime import datetime
+from html import escape
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
@@ -33,6 +34,7 @@ from .models import (
     ReportTemplate,
     ReportType,
 )
+from .shared_output import shared_document_html, shared_document_text
 
 logger = logging.getLogger(__name__)
 
@@ -50,7 +52,7 @@ class ReportsShard(ArkhamShard):
     """
 
     name = "reports"
-    version = "0.1.0"
+    version = "0.1.1"
     description = "Analytical report generation - summary reports, entity profiles, timeline reports"
 
     def __init__(self):
@@ -775,6 +777,18 @@ class ReportsShard(ArkhamShard):
             "parameters": report.parameters,
         }
 
+        if (
+            report.report_type == ReportType.CUSTOM
+            and report.parameters.get("from_shared_template")
+            and "rendered_content" in report.parameters
+        ):
+            # The caller already rendered this document in its authenticated tenant.
+            data["content"] = {
+                "rendered_content": report.parameters["rendered_content"],
+                "template_name": report.parameters.get("shared_template_name", ""),
+            }
+            return data
+
         try:
             async with httpx.AsyncClient(timeout=60.0) as client:
                 if report.report_type == ReportType.SUMMARY:
@@ -1006,15 +1020,6 @@ class ReportsShard(ArkhamShard):
         """Fetch custom data based on parameters."""
         custom_data = {}
 
-        # Check if this is from a shared template with rendered content
-        if params.get("from_shared_template") and params.get("rendered_content"):
-            custom_data["rendered_content"] = params["rendered_content"]
-            custom_data["template_name"] = params.get("shared_template_name", "")
-            # Also fetch summary data for context
-            summary = await self._fetch_summary_data(client, params)
-            custom_data["system_summary"] = summary
-            return custom_data
-
         # Allow custom endpoints to be specified
         endpoints = params.get("endpoints", [])
         if endpoints:
@@ -1068,7 +1073,7 @@ class ReportsShard(ArkhamShard):
             spaceAfter=20,
             textColor=colors.darkblue,
         )
-        story.append(Paragraph(report.title, title_style))
+        story.append(Paragraph(escape(report.title), title_style))
         story.append(Spacer(1, 12))
 
         # Report metadata
@@ -1091,6 +1096,14 @@ class ReportsShard(ArkhamShard):
             self._add_contradictions_to_pdf(story, content, styles)
         elif report.report_type == ReportType.ACH_ANALYSIS:
             self._add_ach_to_pdf(story, content, styles)
+        elif report.report_type == ReportType.CUSTOM and "rendered_content" in content:
+            template_name = escape(content.get("template_name", ""))
+            story.append(Paragraph(f"Generated from template: {template_name}", info_style))
+            for line in shared_document_text(content["rendered_content"]).splitlines():
+                if line:
+                    story.append(Paragraph(escape(line), info_style))
+                else:
+                    story.append(Spacer(1, 10))
         else:
             self._add_generic_to_pdf(story, content, styles)
 
@@ -1321,7 +1334,7 @@ class ReportsShard(ArkhamShard):
 <html>
 <head>
     <meta charset="UTF-8">
-    <title>{report.title}</title>
+    <title>{escape(report.title)}</title>
     <style>
         body {{ font-family: Arial, sans-serif; margin: 40px; line-height: 1.6; }}
         h1 {{ color: #2c3e50; border-bottom: 2px solid #3498db; padding-bottom: 10px; }}
@@ -1338,7 +1351,7 @@ class ReportsShard(ArkhamShard):
     </style>
 </head>
 <body>
-    <h1>{report.title}</h1>
+    <h1>{escape(report.title)}</h1>
     <div class="meta">
         <p><strong>Report Type:</strong> {report.report_type.value.replace('_', ' ').title()}</p>
         <p><strong>Generated:</strong> {datetime.utcnow().strftime('%Y-%m-%d %H:%M:%S UTC')}</p>
@@ -1436,14 +1449,12 @@ class ReportsShard(ArkhamShard):
 
     def _generate_custom_html(self, content: Dict[str, Any]) -> str:
         """Generate custom report HTML content."""
-        html = ""
-        
-        # Check if this is from a shared template
-        if content.get("rendered_content"):
-            template_name = content.get("template_name", "Custom Template")
-            rendered = content["rendered_content"]
-            
-            html += f"""
+        if "rendered_content" not in content:
+            return self._generate_summary_html(content)
+
+        template_name = escape(content.get("template_name", "Custom Template"))
+        rendered = shared_document_html(content["rendered_content"])
+        return f"""
     <h2>Report Content</h2>
     <div class="section">
         <p><em>Generated from template: {template_name}</em></p>
@@ -1452,16 +1463,6 @@ class ReportsShard(ArkhamShard):
         {rendered}
     </div>
 """
-            
-            # Add system summary if available
-            if content.get("system_summary"):
-                html += "<h2>System Context</h2>"
-                html += self._generate_summary_html(content["system_summary"])
-        else:
-            # Fallback to summary-style output
-            html += self._generate_summary_html(content)
-        
-        return html
 
     async def _generate_markdown(self, file_path: str, report: Report, data: Dict[str, Any]) -> None:
         """Generate Markdown report."""

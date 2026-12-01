@@ -422,7 +422,7 @@ npm run dev
 ### Docker Deployment (Recommended)
 
 ```bash
-# Copy environment template
+# On a fresh installation, copy the environment template
 cp .env.example .env
 
 # Generate a secure auth key
@@ -435,6 +435,20 @@ docker compose up -d
 # Access the application
 open http://localhost:8100
 ```
+
+Docker binds the app and PostgreSQL to the host's IPv4 loopback address by default.
+When upgrading a shared installation that uses the app port directly, set
+`APP_BIND_ADDRESS` in `.env` to the server's LAN IPv4 address before running
+`docker compose up -d --build`. Users can then use the server's address and their
+existing accounts. Keep the existing `.env`, PostgreSQL volume and document volume.
+For remote access, restrict the installation to trusted users behind a VPN or an
+independently authenticated proxy. The HTTPS overlay below provides transport
+security. Access controls vary across shards.
+
+**Upgrading saved templates:** Back up PostgreSQL before upgrading. Templates and
+versions without a recorded organization stay in the database and are hidden until
+the operator confirms ownership. See [recovering saved templates](packages/arkham-shard-templates/README.md#recover-templates-after-upgrading).
+Scripts that use the Templates API must send an existing user's bearer token.
 
 The Docker setup includes:
 - PostgreSQL 14 with pgvector extension pre-installed
@@ -512,12 +526,12 @@ For production deployments with HTTPS, SHATTERED includes Traefik integration.
 
 1. A domain name pointing to your server
 2. Ports 80 and 443 open for Let's Encrypt verification
-3. Docker and Docker Compose installed
+3. Docker Engine 28+ and Docker Compose 2.24.4+ for the supplied HTTPS overlay
 
 ### Setup
 
 ```bash
-# 1. Configure environment
+# 1. Configure a fresh environment (upgrades use the existing .env)
 cp .env.example .env
 
 # Edit .env and set:
@@ -533,6 +547,11 @@ chmod 600 traefik/acme.json
 # 3. Start with HTTPS
 docker compose -f docker-compose.yml -f docker-compose.traefik.yml up -d
 ```
+
+The overlay publishes ports 80 and 443. The application and PostgreSQL stay on the Docker network. Traefik reads its startup settings from the overlay and its TLS and security-header settings from `traefik/dynamic/security.yml`.
+
+If you customized the older `traefik/traefik.yml`, transfer your static settings
+to the Compose overlay before upgrading. Keep your existing `traefik/acme.json`.
 
 ### What Traefik Provides
 
@@ -557,17 +576,19 @@ curl -I https://your-domain.com | grep -i "strict-transport"
 
 ### Traefik Dashboard (Optional)
 
-To enable the Traefik dashboard:
+Set both dashboard variables to publish the dashboard. With either setting absent, the proxy publishes only the application.
 
 ```bash
 # Generate password hash
-htpasswd -nb admin your-password
+htpasswd -nB admin
 
 # Add to .env
 TRAEFIK_DASHBOARD=true
-TRAEFIK_DASHBOARD_AUTH=admin:$apr1$...  # output from htpasswd
+TRAEFIK_DASHBOARD_AUTH='admin:$2y$...'  # paste the complete htpasswd output in single quotes
 
-# Access at https://traefik.your-domain.com
+# Point the dashboard hostname at the same server, then recreate the proxy.
+docker compose -f docker-compose.yml -f docker-compose.traefik.yml up -d traefik
+# Access at https://traefik.your-domain.com/dashboard/
 ```
 
 ---

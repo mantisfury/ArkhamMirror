@@ -5,7 +5,7 @@ The core infrastructure for document intelligence.
 Provides services that shards consume through a unified API.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.1.1"
 
 # Shard interface
 from .shard_interface import ArkhamShard, ShardManifest

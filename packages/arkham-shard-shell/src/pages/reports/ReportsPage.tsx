@@ -7,10 +7,12 @@
 
 import { useState } from 'react';
 import { Icon } from '../../components/common/Icon';
+import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { useFetch } from '../../hooks/useFetch';
 import { usePaginatedFetch } from '../../hooks';
 import { sanitizeHtml } from '../../utils/sanitize';
+import { apiFetch, apiPost } from '../../utils/api';
 import './ReportsPage.css';
 
 // Types
@@ -83,6 +85,8 @@ const FORMAT_OPTIONS = [
 
 export function ReportsPage() {
   const { toast } = useToast();
+  const { hasRole } = useAuth();
+  const canUseSharedTemplates = hasRole('analyst');
   const [activeTab, setActiveTab] = useState<'reports' | 'templates'>('reports');
   const [showCreateDialog, setShowCreateDialog] = useState(false);
   const [_selectedTemplate, setSelectedTemplate] = useState<string>('');
@@ -110,8 +114,8 @@ export function ReportsPage() {
   );
 
   // Fetch shared templates from Templates shard
-  const { data: sharedTemplatesData, loading: sharedLoading } = useFetch<SharedTemplatesResponse>(
-    '/api/reports/templates/shared'
+  const { data: sharedTemplatesData, loading: sharedLoading, error: sharedError } = useFetch<SharedTemplatesResponse>(
+    '/api/reports/templates/shared', { request: apiFetch }
   );
 
   const handleCreateReport = async () => {
@@ -204,27 +208,18 @@ export function ReportsPage() {
 
     setCreating(true);
     try {
-      const response = await fetch('/api/reports/from-shared-template', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          template_id: templateDialog.id,
-          title: templateTitle,
-          placeholder_values: {},
-        }),
+      await apiPost('/api/reports/from-shared-template', {
+        template_id: templateDialog.id,
+        title: templateTitle,
+        placeholder_values: {},
       });
 
-      if (response.ok) {
-        toast.success('Report created from template');
-        setTemplateDialog(null);
-        setTemplateTitle('');
-        refetchReports();
-      } else {
-        const error = await response.json();
-        toast.error(error.detail || 'Failed to create report');
-      }
+      toast.success('Report created from template');
+      setTemplateDialog(null);
+      setTemplateTitle('');
+      refetchReports();
     } catch (err) {
-      toast.error('Failed to create report from template');
+      toast.error(err instanceof Error ? err.message : 'Failed to create report from template');
     } finally {
       setCreating(false);
     }
@@ -436,6 +431,8 @@ export function ReportsPage() {
                 <Icon name="Loader2" size={24} className="spin" />
                 <span>Loading shared templates...</span>
               </div>
+            ) : sharedError ? (
+              <div className="templates-error" role="alert">Failed to load shared templates. {sharedError.message}</div>
             ) : sharedTemplatesData?.templates && sharedTemplatesData.templates.length > 0 ? (
               <div className="templates-list">
                 {sharedTemplatesData.templates.map(template => (
@@ -449,15 +446,17 @@ export function ReportsPage() {
                         <span>{template.placeholders.length} placeholders</span>
                       </div>
                     </div>
-                    <button
-                      className="btn btn-sm btn-primary"
-                      onClick={() => {
-                        setTemplateDialog(template);
-                        setTemplateTitle(`Report from ${template.name}`);
-                      }}
-                    >
-                      Use Template
-                    </button>
+                    {canUseSharedTemplates && (
+                      <button
+                        className="btn btn-sm btn-primary"
+                        onClick={() => {
+                          setTemplateDialog(template);
+                          setTemplateTitle(`Report from ${template.name}`);
+                        }}
+                      >
+                        Use Template
+                      </button>
+                    )}
                   </div>
                 ))}
               </div>
@@ -663,7 +662,7 @@ export function ReportsPage() {
       )}
 
       {/* Use Shared Template Dialog */}
-      {templateDialog && (
+      {canUseSharedTemplates && templateDialog && (
         <div className="dialog-overlay" onClick={() => setTemplateDialog(null)}>
           <div className="dialog" onClick={e => e.stopPropagation()}>
             <div className="dialog-header">

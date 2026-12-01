@@ -3,7 +3,7 @@ Tests for Templates Shard Implementation
 """
 
 import pytest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import MagicMock
 
 from arkham_shard_templates import TemplatesShard
 from arkham_shard_templates.models import (
@@ -15,26 +15,6 @@ from arkham_shard_templates.models import (
     OutputFormat,
     PlaceholderDataType,
 )
-
-
-@pytest.fixture
-def mock_frame():
-    """Create a mock ArkhamFrame."""
-    frame = MagicMock()
-    frame.get_service = MagicMock(side_effect=lambda name: {
-        "database": MagicMock(),
-        "events": AsyncMock(),
-        "storage": None,  # Optional
-    }.get(name))
-    return frame
-
-
-@pytest.fixture
-async def shard(mock_frame):
-    """Create and initialize a Templates shard."""
-    shard = TemplatesShard()
-    await shard.initialize(mock_frame)
-    return shard
 
 
 class TestShardInitialization:

@@ -5,10 +5,12 @@
  * preview, and rendering capabilities.
  */
 
-import { useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { Icon } from '../../components/common/Icon';
+import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
-import { usePaginatedFetch } from '../../hooks';
+import { useFetch, usePaginatedFetch } from '../../hooks';
+import { apiDelete, apiFetch, apiPost, apiPut } from '../../utils/api';
 import './TemplatesPage.css';
 
 // Types
@@ -66,19 +68,19 @@ const TEMPLATE_TYPES = [
 
 export function TemplatesPage() {
   const { toast } = useToast();
+  const { hasRole } = useAuth();
+  const canManage = hasRole('analyst');
   const [selectedType, setSelectedType] = useState<string | null>(null);
   const [selectedTemplate, setSelectedTemplate] = useState<Template | null>(null);
   const [showEditor, setShowEditor] = useState(false);
   const [showPreview, setShowPreview] = useState(false);
-  const [previewData, setPreviewData] = useState<Record<string, unknown>>({});
-  const [previewResult, setPreviewResult] = useState<PreviewResult | null>(null);
-  const [versions, setVersions] = useState<TemplateVersion[]>([]);
   const [showVersions, setShowVersions] = useState(false);
 
   // Fetch templates list with pagination
   const { items: templates, loading, error, refetch } = usePaginatedFetch<Template>(
     '/api/templates/',
     {
+      request: apiFetch,
       params: selectedType ? { template_type: selectedType } : {},
     }
   );
@@ -96,21 +98,10 @@ export function TemplatesPage() {
 
   const handleSaveTemplate = async (templateData: Partial<Template>) => {
     try {
-      const url = selectedTemplate
-        ? `/api/templates/${selectedTemplate.id}`
-        : '/api/templates/';
-
-      const method = selectedTemplate ? 'PUT' : 'POST';
-
-      const response = await fetch(url, {
-        method,
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(templateData),
-      });
-
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.detail || 'Failed to save template');
+      if (selectedTemplate) {
+        await apiPut(`/api/templates/${selectedTemplate.id}`, templateData);
+      } else {
+        await apiPost('/api/templates/', templateData);
       }
 
       toast.success(selectedTemplate ? 'Template updated' : 'Template created');
@@ -126,14 +117,7 @@ export function TemplatesPage() {
     if (!confirm('Are you sure you want to delete this template?')) return;
 
     try {
-      const response = await fetch(`/api/templates/${id}`, {
-        method: 'DELETE',
-      });
-
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.detail || 'Failed to delete template');
-      }
+      await apiDelete(`/api/templates/${id}`);
 
       toast.success('Template deleted');
       if (selectedTemplate?.id === id) {
@@ -149,14 +133,7 @@ export function TemplatesPage() {
   const handleToggleActive = async (template: Template) => {
     try {
       const action = template.is_active ? 'deactivate' : 'activate';
-      const response = await fetch(`/api/templates/${template.id}/${action}`, {
-        method: 'POST',
-      });
-
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.detail || `Failed to ${action} template`);
-      }
+      await apiPost(`/api/templates/${template.id}/${action}`);
 
       toast.success(`Template ${template.is_active ? 'deactivated' : 'activated'}`);
       refetch();
@@ -165,51 +142,14 @@ export function TemplatesPage() {
     }
   };
 
-  const handlePreview = async (template: Template) => {
+  const handlePreview = (template: Template) => {
     setSelectedTemplate(template);
     setShowPreview(true);
-
-    // Generate preview data from placeholders
-    const sampleData: Record<string, unknown> = {};
-    template.placeholders.forEach(p => {
-      sampleData[p.name] = p.example || p.default_value || `[${p.name}]`;
-    });
-    setPreviewData(sampleData);
-
-    // Fetch preview
-    try {
-      const response = await fetch(`/api/templates/${template.id}/preview`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(sampleData),
-      });
-
-      if (!response.ok) {
-        throw new Error('Failed to generate preview');
-      }
-
-      const result = await response.json();
-      setPreviewResult(result);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to preview template');
-    }
   };
 
-  const handleViewVersions = async (template: Template) => {
+  const handleViewVersions = (template: Template) => {
     setSelectedTemplate(template);
     setShowVersions(true);
-
-    try {
-      const response = await fetch(`/api/templates/${template.id}/versions`);
-      if (!response.ok) {
-        throw new Error('Failed to load versions');
-      }
-
-      const data = await response.json();
-      setVersions(data);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : 'Failed to load versions');
-    }
   };
 
   const handleRestoreVersion = async (versionId: string) => {
@@ -217,14 +157,7 @@ export function TemplatesPage() {
     if (!confirm('Restore this version? This will create a new version with this content.')) return;
 
     try {
-      const response = await fetch(
-        `/api/templates/${selectedTemplate.id}/restore/${versionId}`,
-        { method: 'POST' }
-      );
-
-      if (!response.ok) {
-        throw new Error('Failed to restore version');
-      }
+      await apiPost(`/api/templates/${selectedTemplate.id}/restore/${versionId}`);
 
       toast.success('Version restored');
       setShowVersions(false);
@@ -234,7 +167,7 @@ export function TemplatesPage() {
     }
   };
 
-  if (showEditor) {
+  if (canManage && showEditor) {
     return (
       <TemplateEditor
         template={selectedTemplate}
@@ -247,16 +180,11 @@ export function TemplatesPage() {
     );
   }
 
-  if (showPreview && selectedTemplate) {
+  if (canManage && showPreview && selectedTemplate) {
     return (
       <TemplatePreview
         template={selectedTemplate}
-        previewData={previewData}
-        previewResult={previewResult}
-        onClose={() => {
-          setShowPreview(false);
-          setPreviewResult(null);
-        }}
+        onClose={() => setShowPreview(false)}
         onEdit={() => {
           setShowPreview(false);
           handleEditTemplate(selectedTemplate);
@@ -269,12 +197,8 @@ export function TemplatesPage() {
     return (
       <TemplateVersions
         template={selectedTemplate}
-        versions={versions}
-        onRestore={handleRestoreVersion}
-        onClose={() => {
-          setShowVersions(false);
-          setVersions([]);
-        }}
+        onRestore={canManage ? handleRestoreVersion : undefined}
+        onClose={() => setShowVersions(false)}
       />
     );
   }
@@ -290,10 +214,12 @@ export function TemplatesPage() {
           </div>
         </div>
 
-        <button className="btn btn-primary" onClick={handleCreateTemplate}>
-          <Icon name="Plus" size={16} />
-          Create Template
-        </button>
+        {canManage && (
+          <button className="btn btn-primary" onClick={handleCreateTemplate}>
+            <Icon name="Plus" size={16} />
+            Create Template
+          </button>
+        )}
       </header>
 
       <div className="templates-layout">
@@ -352,20 +278,16 @@ export function TemplatesPage() {
                       </div>
                     </div>
                     <div className="template-actions">
-                      <button
-                        className="icon-btn"
-                        onClick={() => handlePreview(template)}
-                        title="Preview"
-                      >
-                        <Icon name="Eye" size={16} />
-                      </button>
-                      <button
-                        className="icon-btn"
-                        onClick={() => handleEditTemplate(template)}
-                        title="Edit"
-                      >
-                        <Icon name="Edit" size={16} />
-                      </button>
+                      {canManage && (
+                        <>
+                          <button className="icon-btn" onClick={() => handlePreview(template)} title="Preview">
+                            <Icon name="Eye" size={16} />
+                          </button>
+                          <button className="icon-btn" onClick={() => handleEditTemplate(template)} title="Edit">
+                            <Icon name="Edit" size={16} />
+                          </button>
+                        </>
+                      )}
                       <button
                         className="icon-btn"
                         onClick={() => handleViewVersions(template)}
@@ -373,13 +295,11 @@ export function TemplatesPage() {
                       >
                         <Icon name="History" size={16} />
                       </button>
-                      <button
-                        className="icon-btn"
-                        onClick={() => handleDeleteTemplate(template.id)}
-                        title="Delete"
-                      >
-                        <Icon name="Trash2" size={16} />
-                      </button>
+                      {canManage && (
+                        <button className="icon-btn" onClick={() => handleDeleteTemplate(template.id)} title="Delete">
+                          <Icon name="Trash2" size={16} />
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -401,6 +321,7 @@ export function TemplatesPage() {
                   <div className="template-footer">
                     <button
                       className={`toggle-btn ${template.is_active ? 'active' : ''}`}
+                      disabled={!canManage}
                       onClick={() => handleToggleActive(template)}
                     >
                       {template.is_active ? 'Active' : 'Inactive'}
@@ -417,9 +338,11 @@ export function TemplatesPage() {
                   ? `No ${selectedType.toLowerCase()} templates found`
                   : 'No templates yet'}
               </span>
-              <button className="btn btn-primary" onClick={handleCreateTemplate}>
-                Create Your First Template
-              </button>
+              {canManage && (
+                <button className="btn btn-primary" onClick={handleCreateTemplate}>
+                  Create Your First Template
+                </button>
+              )}
             </div>
           )}
         </main>
@@ -544,19 +467,46 @@ function TemplateEditor({ template, onSave, onCancel }: TemplateEditorProps) {
 // Template Preview Component
 interface TemplatePreviewProps {
   template: Template;
-  previewData: Record<string, unknown>;
-  previewResult: PreviewResult | null;
   onClose: () => void;
   onEdit: () => void;
 }
 
 function TemplatePreview({
   template,
-  previewData,
-  previewResult,
   onClose,
   onEdit,
 }: TemplatePreviewProps) {
+  const [previewResult, setPreviewResult] = useState<PreviewResult | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const previewData = useMemo(() => Object.fromEntries(
+    template.placeholders.map(p => [p.name, p.example ?? p.default_value ?? `[${p.name}]`])
+  ), [template]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    async function loadPreview() {
+      try {
+        const response = await apiFetch(`/api/templates/${template.id}/preview`, {
+          method: 'POST',
+          body: JSON.stringify(previewData),
+          signal: controller.signal,
+        });
+        if (!response.ok) {
+          const failure = await response.json().catch(() => null);
+          throw new Error(failure?.detail || 'Failed to generate preview');
+        }
+        const result: PreviewResult = await response.json();
+        if (!controller.signal.aborted) setPreviewResult(result);
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          setError(err instanceof Error ? err.message : 'Failed to generate preview');
+        }
+      }
+    }
+    void loadPreview();
+    return () => controller.abort();
+  }, [template.id, previewData]);
+
   return (
     <div className="template-preview">
       <header className="page-header">
@@ -594,7 +544,9 @@ function TemplatePreview({
 
         <div className="preview-section">
           <h3>Rendered Output</h3>
-          {previewResult ? (
+          {error ? (
+            <div className="templates-error" role="alert">{error}</div>
+          ) : previewResult ? (
             <div className="preview-output">
               {previewResult.warnings.length > 0 && (
                 <div className="preview-warnings">
@@ -623,17 +575,18 @@ function TemplatePreview({
 // Template Versions Component
 interface TemplateVersionsProps {
   template: Template;
-  versions: TemplateVersion[];
-  onRestore: (versionId: string) => void;
+  onRestore?: (versionId: string) => void;
   onClose: () => void;
 }
 
 function TemplateVersions({
   template,
-  versions,
   onRestore,
   onClose,
 }: TemplateVersionsProps) {
+  const { data: versions, loading, error } = useFetch<TemplateVersion[]>(
+    `/api/templates/${template.id}/versions`, { request: apiFetch }
+  );
   return (
     <div className="template-versions">
       <header className="page-header">
@@ -650,7 +603,9 @@ function TemplateVersions({
       </header>
 
       <div className="versions-list">
-        {versions.map(version => (
+        {loading && <span>Loading versions...</span>}
+        {error && <div className="templates-error" role="alert">Failed to load versions. {error.message}</div>}
+        {versions?.map(version => (
           <div key={version.id} className="version-item">
             <div className="version-header">
               <div className="version-info">
@@ -662,7 +617,7 @@ function TemplateVersions({
                   <span className="version-author">by {version.created_by}</span>
                 )}
               </div>
-              {version.version_number < template.version && (
+              {onRestore && version.version_number < template.version && (
                 <button
                   className="btn btn-sm btn-secondary"
                   onClick={() => onRestore(version.id)}

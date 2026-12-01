@@ -7,9 +7,11 @@
 
 import { useState, useCallback } from 'react';
 import { Icon } from '../../components/common/Icon';
+import { useAuth } from '../../context/AuthContext';
 import { useToast } from '../../context/ToastContext';
 import { useFetch } from '../../hooks/useFetch';
 import { usePaginatedFetch } from '../../hooks';
+import { apiFetch, apiPost } from '../../utils/api';
 import './LettersPage.css';
 
 // Types
@@ -116,8 +118,8 @@ export function LettersPage() {
   );
 
   // Fetch shared templates from Templates shard
-  const { data: sharedTemplatesData, loading: loadingShared } = useFetch<SharedTemplatesResponse>(
-    '/api/letters/templates/shared'
+  const { data: sharedTemplatesData, loading: loadingShared, error: sharedError } = useFetch<SharedTemplatesResponse>(
+    '/api/letters/templates/shared', { request: apiFetch }
   );
 
   const { data: stats } = useFetch<Statistics>('/api/letters/stats');
@@ -445,11 +447,13 @@ export function LettersPage() {
           <TemplateSelector
             templates={templates || []}
             sharedTemplates={sharedTemplatesData?.templates || []}
+            sharedError={sharedError}
             loading={loadingTemplates || loadingShared}
             onSelect={handleCreateFromTemplate}
-            onSelectShared={(_template) => {
-              // When selecting a shared template, use its content directly
-              setViewMode('create');
+            onSelectShared={letter => {
+              setSelectedLetter(letter);
+              setViewMode('edit');
+              refetchLetters();
             }}
           />
         )}
@@ -480,13 +484,16 @@ export function LettersPage() {
 interface TemplateSelectorProps {
   templates: Template[];
   sharedTemplates: SharedTemplate[];
+  sharedError: Error | null;
   loading: boolean;
   onSelect: (template: Template) => void;
-  onSelectShared: (template: SharedTemplate) => void;
+  onSelectShared: (letter: Letter) => void;
 }
 
-function TemplateSelector({ templates, sharedTemplates, loading, onSelect, onSelectShared }: TemplateSelectorProps) {
+function TemplateSelector({ templates, sharedTemplates, sharedError, loading, onSelect, onSelectShared }: TemplateSelectorProps) {
   const { toast } = useToast();
+  const { hasRole } = useAuth();
+  const canUseSharedTemplates = hasRole('analyst');
   const [filterType, setFilterType] = useState<string>('');
   const [activeTab, setActiveTab] = useState<'local' | 'shared'>('shared');
 
@@ -497,23 +504,14 @@ function TemplateSelector({ templates, sharedTemplates, loading, onSelect, onSel
   const handleUseSharedTemplate = async (template: SharedTemplate) => {
     try {
       // Create letter from shared template
-      const response = await fetch('/api/letters/from-shared-template', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          template_id: template.id,
-          title: `Letter from ${template.name}`,
-          placeholder_values: {},
-        }),
+      const letter = await apiPost<Letter>('/api/letters/from-shared-template', {
+        template_id: template.id,
+        title: `Letter from ${template.name}`,
+        placeholder_values: {},
       });
 
-      if (!response.ok) {
-        const error = await response.json();
-        throw new Error(error.detail || 'Failed to create letter from template');
-      }
-
       toast.success('Letter created from template');
-      onSelectShared(template);
+      onSelectShared(letter);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to use template');
     }
@@ -552,10 +550,12 @@ function TemplateSelector({ templates, sharedTemplates, loading, onSelect, onSel
 
       {activeTab === 'shared' && (
         <>
-          {sharedTemplates.length > 0 ? (
+          {sharedError ? (
+            <div className="templates-error" role="alert">Failed to load shared templates. {sharedError.message}</div>
+          ) : sharedTemplates.length > 0 ? (
             <div className="templates-grid">
               {sharedTemplates.map(template => (
-                <div key={template.id} className="template-card shared" onClick={() => handleUseSharedTemplate(template)}>
+                <div key={template.id} className="template-card shared">
                   <div className="template-icon">
                     <Icon name="Library" size={24} />
                   </div>
@@ -567,6 +567,11 @@ function TemplateSelector({ templates, sharedTemplates, loading, onSelect, onSel
                       {template.placeholders.length} placeholders
                     </span>
                   </div>
+                  {canUseSharedTemplates && (
+                    <button className="btn btn-sm btn-primary" onClick={() => handleUseSharedTemplate(template)}>
+                      Use Template
+                    </button>
+                  )}
                 </div>
               ))}
             </div>

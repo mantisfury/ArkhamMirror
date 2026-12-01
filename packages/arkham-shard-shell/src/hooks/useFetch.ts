@@ -11,6 +11,7 @@
 import { useState, useEffect, useCallback, useRef } from 'react';
 
 interface UseFetchOptions {
+  request?: (url: string, options?: RequestInit) => Promise<Response>;
   /** Timeout in milliseconds (default: 30000) */
   timeout?: number;
 }
@@ -32,6 +33,7 @@ export function useFetch<T>(url: string | null, options?: UseFetchOptions): UseF
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const timeout = options?.timeout ?? DEFAULT_TIMEOUT;
+  const request = options?.request ?? fetch;
 
   const fetchData = useCallback(async () => {
     if (!url) {
@@ -55,7 +57,7 @@ export function useFetch<T>(url: string | null, options?: UseFetchOptions): UseF
     }, timeout);
 
     try {
-      const response = await fetch(url, {
+      const response = await request(url, {
         signal: abortRef.current.signal,
       });
 
@@ -84,7 +86,7 @@ export function useFetch<T>(url: string | null, options?: UseFetchOptions): UseF
       }
       setLoading(false);
     }
-  }, [url, timeout]);
+  }, [url, timeout, request]);
 
   useEffect(() => {
     fetchData();

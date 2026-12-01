@@ -55,7 +55,7 @@ class TestShardMetadata:
     def test_shard_version(self):
         """Verify shard version is semver."""
         shard = ReportsShard()
-        assert shard.version == "0.1.0"
+        assert shard.version == "0.1.1"
 
     def test_shard_description(self):
         """Verify shard has description."""

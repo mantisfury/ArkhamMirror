@@ -5,13 +5,15 @@ Provides template management, versioning, and rendering capabilities.
 Uses PostgreSQL for persistence following the ACH shard pattern.
 """
 
+from collections import Counter
 import json
 import logging
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
-from jinja2 import Environment, TemplateSyntaxError, meta
+from jinja2 import TemplateError, TemplateSyntaxError, meta
+from jinja2.sandbox import ImmutableSandboxedEnvironment, SecurityError
 from arkham_frame import ArkhamShard
 
 from .models import (
@@ -49,6 +51,12 @@ def _parse_json_field(value: Any, default: Any = None) -> Any:
     return default if default is not None else []
 
 
+class _TemplateEnvironment(ImmutableSandboxedEnvironment):
+    def unsafe_undefined(self, obj, attribute):
+        # Denied attributes should produce a clear error, even when printed directly.
+        raise SecurityError("This template uses a restricted operation.")
+
+
 class TemplatesShard(ArkhamShard):
     """
     Template management and rendering shard.
@@ -71,7 +79,7 @@ class TemplatesShard(ArkhamShard):
     """
 
     name = "templates"
-    version = "0.1.0"
+    version = "0.1.1"
     description = "Template management shard - create, edit, version, and render templates for reports, letters, and exports"
 
     def __init__(self):
@@ -81,7 +89,7 @@ class TemplatesShard(ArkhamShard):
         self._event_bus = None
         self._storage = None
         self._jinja_env = None
-        self._render_count = 0
+        self._render_counts = Counter()
 
     async def initialize(self, frame) -> None:
         """Initialize the shard with Frame services."""
@@ -102,7 +110,7 @@ class TemplatesShard(ArkhamShard):
             logger.info("Storage service not available - export features limited")
 
         # Initialize Jinja2 environment
-        self._jinja_env = Environment(
+        self._jinja_env = _TemplateEnvironment(
             autoescape=True,  # Security: auto-escape by default
             trim_blocks=True,
             lstrip_blocks=True,
@@ -244,14 +252,8 @@ class TemplatesShard(ArkhamShard):
             raise RuntimeError("Shard not initialized")
 
         # Build WHERE clause and parameters
-        where_clauses = []
-        params: Dict[str, Any] = {}
-
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            where_clauses.append("tenant_id = :tenant_id")
-            params["tenant_id"] = str(tenant_id)
+        where_clauses = ["tenant_id = :tenant_id"]
+        params: Dict[str, Any] = {"tenant_id": str(self.get_tenant_id())}
 
         if filters:
             if filters.template_type:
@@ -270,7 +272,7 @@ class TemplatesShard(ArkhamShard):
                 where_clauses.append("created_at <= :created_before")
                 params["created_before"] = filters.created_before
 
-        where_sql = " AND ".join(where_clauses) if where_clauses else "1=1"
+        where_sql = " AND ".join(where_clauses)
 
         # Get total count
         count_query = f"SELECT COUNT(*) as count FROM arkham_templates WHERE {where_sql}"
@@ -395,20 +397,12 @@ class TemplatesShard(ArkhamShard):
         if not template:
             return False
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            # Delete from database (CASCADE will handle versions)
-            await self._db.execute(
-                "DELETE FROM arkham_templates WHERE id = :id AND tenant_id = :tenant_id",
-                {"id": template_id, "tenant_id": str(tenant_id)}
-            )
-        else:
-            # Delete from database (CASCADE will handle versions)
-            await self._db.execute(
-                "DELETE FROM arkham_templates WHERE id = :id",
-                {"id": template_id}
-            )
+        tenant_id = self.get_tenant_id()
+        # Delete from database (CASCADE will handle versions)
+        await self._db.execute(
+            "DELETE FROM arkham_templates WHERE id = :id AND tenant_id = :tenant_id",
+            {"id": template_id, "tenant_id": str(tenant_id)}
+        )
 
         # Publish event
         if self._event_bus:
@@ -555,26 +549,16 @@ class TemplatesShard(ArkhamShard):
         if not self._db:
             raise RuntimeError("Shard not initialized")
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            rows = await self._db.fetch_all(
-                """
-                SELECT * FROM arkham_template_versions
-                WHERE template_id = :template_id AND tenant_id = :tenant_id
-                ORDER BY version_number DESC
-                """,
-                {"template_id": template_id, "tenant_id": str(tenant_id)}
-            )
-        else:
-            rows = await self._db.fetch_all(
-                """
-                SELECT * FROM arkham_template_versions
-                WHERE template_id = :template_id
-                ORDER BY version_number DESC
-                """,
-                {"template_id": template_id}
-            )
+        tenant_id = self.get_tenant_id()
+        rows = await self._db.fetch_all(
+            """
+            SELECT v.* FROM arkham_template_versions v
+            JOIN arkham_templates t ON t.id = v.template_id AND t.tenant_id = v.tenant_id
+            WHERE v.template_id = :template_id AND v.tenant_id = :tenant_id
+            ORDER BY version_number DESC
+            """,
+            {"template_id": template_id, "tenant_id": str(tenant_id)}
+        )
 
         return [self._row_to_version(row) for row in rows]
 
@@ -596,24 +580,15 @@ class TemplatesShard(ArkhamShard):
         if not self._db:
             raise RuntimeError("Shard not initialized")
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            row = await self._db.fetch_one(
-                """
-                SELECT * FROM arkham_template_versions
-                WHERE id = :id AND template_id = :template_id AND tenant_id = :tenant_id
-                """,
-                {"id": version_id, "template_id": template_id, "tenant_id": str(tenant_id)}
-            )
-        else:
-            row = await self._db.fetch_one(
-                """
-                SELECT * FROM arkham_template_versions
-                WHERE id = :id AND template_id = :template_id
-                """,
-                {"id": version_id, "template_id": template_id}
-            )
+        tenant_id = self.get_tenant_id()
+        row = await self._db.fetch_one(
+            """
+            SELECT v.* FROM arkham_template_versions v
+            JOIN arkham_templates t ON t.id = v.template_id AND t.tenant_id = v.tenant_id
+            WHERE v.id = :id AND v.template_id = :template_id AND v.tenant_id = :tenant_id
+            """,
+            {"id": version_id, "template_id": template_id, "tenant_id": str(tenant_id)}
+        )
 
         if not row:
             return None
@@ -710,19 +685,26 @@ class TemplatesShard(ArkhamShard):
         # Apply defaults for missing optional placeholders
         data = self._apply_defaults(template, render_request.data)
 
+        # In-process callers get the same plain JSON values as HTTP clients.
+        try:
+            data = json.loads(json.dumps(data, allow_nan=False))
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise ValueError("Template data must contain JSON values.") from exc
+
         # Render with Jinja2
         try:
             jinja_template = self._jinja_env.from_string(template.content)
             rendered = jinja_template.render(**data)
-        except Exception as e:
-            logger.error(f"Template render error: {e}")
-            raise ValueError(f"Template rendering failed: {e}")
+        except SecurityError as exc:
+            raise ValueError("This template uses a restricted operation.") from exc
+        except (TemplateError, ArithmeticError, TypeError, ValueError, LookupError) as exc:
+            raise ValueError("Template could not be rendered with the supplied data.") from exc
 
         # Track what was used
         placeholders_used = [k for k in data.keys() if k in template.content]
 
         # Increment render count
-        self._render_count += 1
+        self._render_counts[self.get_tenant_id()] += 1
 
         result = TemplateRenderResult(
             rendered_content=rendered,
@@ -813,21 +795,17 @@ class TemplatesShard(ArkhamShard):
         if not self._db:
             raise RuntimeError("Shard not initialized")
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        tenant_filter = " WHERE tenant_id = :tenant_id" if tenant_id else ""
-        tenant_filter_and = " AND tenant_id = :tenant_id" if tenant_id else ""
-        params = {"tenant_id": str(tenant_id)} if tenant_id else {}
+        params = {"tenant_id": str(self.get_tenant_id())}
 
         # Count total and active/inactive
         total_row = await self._db.fetch_one(
-            f"SELECT COUNT(*) as count FROM arkham_templates{tenant_filter}",
+            "SELECT COUNT(*) as count FROM arkham_templates WHERE tenant_id = :tenant_id",
             params
         )
         total_templates = total_row["count"] if total_row else 0
 
         active_row = await self._db.fetch_one(
-            f"SELECT COUNT(*) as count FROM arkham_templates WHERE is_active = TRUE{tenant_filter_and}",
+            "SELECT COUNT(*) as count FROM arkham_templates WHERE is_active = TRUE AND tenant_id = :tenant_id",
             params
         )
         active_templates = active_row["count"] if active_row else 0
@@ -835,9 +813,9 @@ class TemplatesShard(ArkhamShard):
 
         # Count by type
         type_rows = await self._db.fetch_all(
-            f"""
+            """
             SELECT template_type, COUNT(*) as count
-            FROM arkham_templates{tenant_filter}
+            FROM arkham_templates WHERE tenant_id = :tenant_id
             GROUP BY template_type
             """,
             params
@@ -846,8 +824,8 @@ class TemplatesShard(ArkhamShard):
 
         # Recent templates (last 5)
         recent_rows = await self._db.fetch_all(
-            f"""
-            SELECT * FROM arkham_templates{tenant_filter}
+            """
+            SELECT * FROM arkham_templates WHERE tenant_id = :tenant_id
             ORDER BY created_at DESC
             LIMIT 5
             """,
@@ -857,7 +835,9 @@ class TemplatesShard(ArkhamShard):
 
         # Total versions
         versions_row = await self._db.fetch_one(
-            f"SELECT COUNT(*) as count FROM arkham_template_versions{tenant_filter}",
+            """SELECT COUNT(*) as count FROM arkham_template_versions v
+               JOIN arkham_templates t ON t.id = v.template_id AND t.tenant_id = v.tenant_id
+               WHERE v.tenant_id = :tenant_id""",
             params
         )
         total_versions = versions_row["count"] if versions_row else 0
@@ -868,7 +848,7 @@ class TemplatesShard(ArkhamShard):
             inactive_templates=inactive_templates,
             by_type=by_type,
             total_versions=total_versions,
-            total_renders=self._render_count,
+            total_renders=self._render_counts[self.get_tenant_id()],
             recent_templates=recent,
         )
 
@@ -885,31 +865,11 @@ class TemplatesShard(ArkhamShard):
         if not self._db:
             raise RuntimeError("Shard not initialized")
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-
-        if active_only:
-            if tenant_id:
-                row = await self._db.fetch_one(
-                    "SELECT COUNT(*) as count FROM arkham_templates WHERE is_active = TRUE AND tenant_id = :tenant_id",
-                    {"tenant_id": str(tenant_id)}
-                )
-            else:
-                row = await self._db.fetch_one(
-                    "SELECT COUNT(*) as count FROM arkham_templates WHERE is_active = TRUE",
-                    {}
-                )
-        else:
-            if tenant_id:
-                row = await self._db.fetch_one(
-                    "SELECT COUNT(*) as count FROM arkham_templates WHERE tenant_id = :tenant_id",
-                    {"tenant_id": str(tenant_id)}
-                )
-            else:
-                row = await self._db.fetch_one(
-                    "SELECT COUNT(*) as count FROM arkham_templates",
-                    {}
-                )
+        active_filter = " AND is_active = TRUE" if active_only else ""
+        row = await self._db.fetch_one(
+            f"SELECT COUNT(*) as count FROM arkham_templates WHERE tenant_id = :tenant_id{active_filter}",
+            {"tenant_id": str(self.get_tenant_id())},
+        )
 
         return row["count"] if row else 0
 
@@ -923,16 +883,13 @@ class TemplatesShard(ArkhamShard):
         if not self._db:
             raise RuntimeError("Shard not initialized")
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        tenant_filter = " WHERE tenant_id = :tenant_id" if tenant_id else ""
-        params = {"tenant_id": str(tenant_id)} if tenant_id else {}
+        params = {"tenant_id": str(self.get_tenant_id())}
 
         # Get counts by type
         type_rows = await self._db.fetch_all(
-            f"""
+            """
             SELECT template_type, COUNT(*) as count
-            FROM arkham_templates{tenant_filter}
+            FROM arkham_templates WHERE tenant_id = :tenant_id
             GROUP BY template_type
             """,
             params
@@ -1005,27 +962,10 @@ class TemplatesShard(ArkhamShard):
             ON arkham_template_versions(template_id)
         """)
 
-        # ===========================================
-        # Multi-tenancy Migration
-        # ===========================================
-        await self._db.execute("""
-            DO $$
-            DECLARE
-                tables_to_update TEXT[] := ARRAY['arkham_templates', 'arkham_template_versions'];
-                tbl TEXT;
-            BEGIN
-                FOREACH tbl IN ARRAY tables_to_update LOOP
-                    IF NOT EXISTS (
-                        SELECT 1 FROM information_schema.columns
-                        WHERE table_schema = 'public'
-                        AND table_name = tbl
-                        AND column_name = 'tenant_id'
-                    ) THEN
-                        EXECUTE format('ALTER TABLE %I ADD COLUMN tenant_id UUID', tbl);
-                    END IF;
-                END LOOP;
-            END $$;
-        """)
+        # Preserve older installations. Unassigned records are visible only to the
+        # operator using the offline ownership recovery script.
+        await self._db.execute("ALTER TABLE arkham_templates ADD COLUMN IF NOT EXISTS tenant_id UUID")
+        await self._db.execute("ALTER TABLE arkham_template_versions ADD COLUMN IF NOT EXISTS tenant_id UUID")
 
         await self._db.execute("""
             CREATE INDEX IF NOT EXISTS idx_arkham_templates_tenant
@@ -1057,79 +997,45 @@ class TemplatesShard(ArkhamShard):
             for p in template.placeholders
         ])
 
-        # Include tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
+        tenant_id = self.get_tenant_id()
 
         # Check if template exists
         existing = await self._db.fetch_one(
-            "SELECT id FROM arkham_templates WHERE id = :id",
-            {"id": template.id}
+            "SELECT id FROM arkham_templates WHERE id = :id AND tenant_id = :tenant_id",
+            {"id": template.id, "tenant_id": str(tenant_id)}
         )
 
         if existing:
-            # Update with tenant_id filter
-            if tenant_id:
-                await self._db.execute(
-                    """
-                    UPDATE arkham_templates SET
-                        name = :name,
-                        template_type = :template_type,
-                        description = :description,
-                        content = :content,
-                        placeholders = :placeholders,
-                        version = :version,
-                        is_active = :is_active,
-                        metadata = :metadata,
-                        updated_at = :updated_at,
-                        updated_by = :updated_by,
-                        tenant_id = :tenant_id
-                    WHERE id = :id AND tenant_id = :tenant_id
-                    """,
-                    {
-                        "id": template.id,
-                        "name": template.name,
-                        "template_type": template.template_type.value,
-                        "description": template.description,
-                        "content": template.content,
-                        "placeholders": placeholders_json,
-                        "version": template.version,
-                        "is_active": template.is_active,
-                        "metadata": json.dumps(template.metadata),
-                        "updated_at": template.updated_at,
-                        "updated_by": template.updated_by,
-                        "tenant_id": str(tenant_id),
-                    }
-                )
-            else:
-                await self._db.execute(
-                    """
-                    UPDATE arkham_templates SET
-                        name = :name,
-                        template_type = :template_type,
-                        description = :description,
-                        content = :content,
-                        placeholders = :placeholders,
-                        version = :version,
-                        is_active = :is_active,
-                        metadata = :metadata,
-                        updated_at = :updated_at,
-                        updated_by = :updated_by
-                    WHERE id = :id
-                    """,
-                    {
-                        "id": template.id,
-                        "name": template.name,
-                        "template_type": template.template_type.value,
-                        "description": template.description,
-                        "content": template.content,
-                        "placeholders": placeholders_json,
-                        "version": template.version,
-                        "is_active": template.is_active,
-                        "metadata": json.dumps(template.metadata),
-                        "updated_at": template.updated_at,
-                        "updated_by": template.updated_by,
-                    }
-                )
+            await self._db.execute(
+                """
+                UPDATE arkham_templates SET
+                    name = :name,
+                    template_type = :template_type,
+                    description = :description,
+                    content = :content,
+                    placeholders = :placeholders,
+                    version = :version,
+                    is_active = :is_active,
+                    metadata = :metadata,
+                    updated_at = :updated_at,
+                    updated_by = :updated_by
+                WHERE id = :id AND tenant_id = :tenant_id
+                """,
+                {
+                    "id": template.id,
+                    "name": template.name,
+                    "template_type": template.template_type.value,
+                    "description": template.description,
+                    "content": template.content,
+                    "placeholders": placeholders_json,
+                    "version": template.version,
+                    "is_active": template.is_active,
+                    "metadata": json.dumps(template.metadata),
+                    "updated_at": template.updated_at,
+                    "updated_by": template.updated_by,
+                    "tenant_id": str(tenant_id),
+                }
+            )
         else:
             # Insert with tenant_id
             await self._db.execute(
@@ -1158,7 +1064,7 @@ class TemplatesShard(ArkhamShard):
                     "updated_at": template.updated_at,
                     "created_by": template.created_by,
                     "updated_by": template.updated_by,
-                    "tenant_id": str(tenant_id) if tenant_id else None,
+                    "tenant_id": str(tenant_id),
                 }
             )
 
@@ -1167,18 +1073,11 @@ class TemplatesShard(ArkhamShard):
         if not self._db:
             return None
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            row = await self._db.fetch_one(
-                "SELECT * FROM arkham_templates WHERE id = :id AND tenant_id = :tenant_id",
-                {"id": template_id, "tenant_id": str(tenant_id)}
-            )
-        else:
-            row = await self._db.fetch_one(
-                "SELECT * FROM arkham_templates WHERE id = :id",
-                {"id": template_id}
-            )
+        tenant_id = self.get_tenant_id()
+        row = await self._db.fetch_one(
+            "SELECT * FROM arkham_templates WHERE id = :id AND tenant_id = :tenant_id",
+            {"id": template_id, "tenant_id": str(tenant_id)}
+        )
 
         if not row:
             return None
@@ -1285,8 +1184,7 @@ class TemplatesShard(ArkhamShard):
             for p in version.placeholders
         ])
 
-        # Include tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
+        tenant_id = self.get_tenant_id()
         await self._db.execute(
             """
             INSERT INTO arkham_template_versions (
@@ -1306,7 +1204,7 @@ class TemplatesShard(ArkhamShard):
                 "created_at": version.created_at,
                 "created_by": version.created_by,
                 "changes": version.changes,
-                "tenant_id": str(tenant_id) if tenant_id else None,
+                "tenant_id": str(tenant_id),
             }
         )
 

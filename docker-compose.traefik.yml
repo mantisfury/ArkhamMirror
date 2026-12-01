@@ -28,33 +28,45 @@ services:
   # Traefik Reverse Proxy
   # ---------------------------------------------------------------------------
   traefik:
-    image: traefik:v3.2
+    image: traefik:v3.8.0
     container_name: shattered-traefik
     restart: unless-stopped
     ports:
       - "80:80"     # HTTP (redirects to HTTPS)
       - "443:443"   # HTTPS
     environment:
-      - ACME_EMAIL=${ACME_EMAIL:?ACME_EMAIL is required for Let's Encrypt}
-      - TRAEFIK_DASHBOARD_AUTH=${TRAEFIK_DASHBOARD_AUTH:-}
+      # Keep the startup configuration in one source so Compose supplies the actual ACME email.
+      TRAEFIK_GLOBAL_CHECKNEWVERSION: "false"
+      TRAEFIK_GLOBAL_SENDANONYMOUSUSAGE: "false"
+      TRAEFIK_API_DASHBOARD: "${TRAEFIK_DASHBOARD:-false}"
+      DASHBOARD_DOMAIN: "traefik.${DOMAIN:?DOMAIN is required}"
+      DASHBOARD_USERS: "${TRAEFIK_DASHBOARD_AUTH:-}"
+      TRAEFIK_ENTRYPOINTS_WEB_ADDRESS: ":80"
+      TRAEFIK_ENTRYPOINTS_WEB_HTTP_REDIRECTIONS_ENTRYPOINT_TO: websecure
+      TRAEFIK_ENTRYPOINTS_WEB_HTTP_REDIRECTIONS_ENTRYPOINT_SCHEME: https
+      TRAEFIK_ENTRYPOINTS_WEB_HTTP_REDIRECTIONS_ENTRYPOINT_PERMANENT: "true"
+      TRAEFIK_ENTRYPOINTS_WEBSECURE_ADDRESS: ":443"
+      TRAEFIK_ENTRYPOINTS_WEBSECURE_HTTP_TLS_CERTRESOLVER: letsencrypt
+      TRAEFIK_ENTRYPOINTS_WEBSECURE_HTTP_MIDDLEWARES: security-headers@file
+      TRAEFIK_ENTRYPOINTS_HEALTH_ADDRESS: "127.0.0.1:8082"
+      TRAEFIK_PING_ENTRYPOINT: health
+      TRAEFIK_PROVIDERS_DOCKER_EXPOSEDBYDEFAULT: "false"
+      TRAEFIK_PROVIDERS_DOCKER_NETWORK: shattered-network
+      TRAEFIK_PROVIDERS_FILE_DIRECTORY: /etc/traefik/dynamic
+      TRAEFIK_CERTIFICATESRESOLVERS_LETSENCRYPT_ACME_EMAIL: "${ACME_EMAIL:?ACME_EMAIL is required for Let's Encrypt}"
+      TRAEFIK_CERTIFICATESRESOLVERS_LETSENCRYPT_ACME_STORAGE: /etc/traefik/acme.json
+      TRAEFIK_CERTIFICATESRESOLVERS_LETSENCRYPT_ACME_HTTPCHALLENGE_ENTRYPOINT: web
+      TRAEFIK_ACCESSLOG_FILTERS_STATUSCODES: "400-599"
+      TRAEFIK_LOG_LEVEL: INFO
     volumes:
       # Docker socket for container discovery
       - /var/run/docker.sock:/var/run/docker.sock:ro
-      # Traefik configuration
-      - ./traefik/traefik.yml:/etc/traefik/traefik.yml:ro
+      # Routing middleware and TLS options
       - ./traefik/dynamic:/etc/traefik/dynamic:ro
       # Certificate storage (MUST be chmod 600)
       - ./traefik/acme.json:/etc/traefik/acme.json
     networks:
       - shattered-net
-    labels:
-      # Enable Traefik for this container (dashboard)
-      - "traefik.enable=${TRAEFIK_DASHBOARD:-false}"
-      - "traefik.http.routers.traefik.rule=Host(`traefik.${DOMAIN}`)"
-      - "traefik.http.routers.traefik.entrypoints=websecure"
-      - "traefik.http.routers.traefik.tls.certresolver=letsencrypt"
-      - "traefik.http.routers.traefik.service=api@internal"
-      - "traefik.http.routers.traefik.middlewares=dashboard-auth@file"
     healthcheck:
       test: ["CMD", "traefik", "healthcheck"]
       interval: 30s
@@ -66,7 +78,7 @@ services:
   # ---------------------------------------------------------------------------
   # Remove direct port exposure, add Traefik labels
   app:
-    ports: []  # Remove port 8100 exposure - Traefik handles it
+    ports: !reset []  # Only Traefik publishes the application.
     environment:
       # Update CORS to use HTTPS domain
       - CORS_ORIGINS=https://${DOMAIN:?DOMAIN is required}
@@ -92,21 +104,7 @@ services:
   # ---------------------------------------------------------------------------
   # Remove external port exposure in production
   postgres:
-    ports: []  # Don't expose PostgreSQL externally
-
-  # ---------------------------------------------------------------------------
-  # Qdrant Override
-  # ---------------------------------------------------------------------------
-  # Remove external port exposure in production
-  qdrant:
-    ports: []  # Don't expose Qdrant externally
-
-  # ---------------------------------------------------------------------------
-  # Redis Override
-  # ---------------------------------------------------------------------------
-  # Remove external port exposure in production
-  redis:
-    ports: []  # Don't expose Redis externally
+    ports: !reset []
 
 # -----------------------------------------------------------------------------
 # Network (same as base)

@@ -6,11 +6,18 @@ REST API endpoints for report generation and management.
 
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
 
-import httpx
 from pathlib import Path
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel, Field
+
+from arkham_frame.auth.dependencies import require_analyst, require_tenant_user
+from arkham_frame.shared_templates import (
+    SharedTemplatesResponse,
+    get_shared_template,
+    list_shared_templates,
+    render_shared_template,
+)
 
 if TYPE_CHECKING:
     from .shard import ReportsShard
@@ -405,28 +412,6 @@ async def list_templates(
 
 # === Shared Templates Integration (from Templates Shard) ===
 
-INTERNAL_API_BASE = "http://127.0.0.1:8100"
-
-
-class SharedTemplateInfo(BaseModel):
-    """Info about a template from the Templates shard."""
-    id: str
-    name: str
-    description: str
-    template_type: str
-    content: str
-    placeholders: List[Dict[str, Any]]
-    created_at: str
-    updated_at: str
-
-
-class SharedTemplatesResponse(BaseModel):
-    """Response for shared templates."""
-    templates: List[SharedTemplateInfo]
-    count: int
-    source: str = "templates-shard"
-
-
 class ApplySharedTemplateRequest(BaseModel):
     """Request to apply a shared template for report generation."""
     template_id: str = Field(..., description="Template ID from Templates shard")
@@ -436,106 +421,45 @@ class ApplySharedTemplateRequest(BaseModel):
     parameters: Optional[Dict[str, Any]] = Field(default=None, description="Additional report parameters")
 
 
-@router.get("/templates/shared", response_model=SharedTemplatesResponse)
-async def get_shared_templates(
-    request: Request,
-    limit: int = Query(50, ge=1, le=200),
-):
-    """
-    Get report templates from the Templates shard.
-    
-    Fetches templates of type REPORT from the centralized Templates shard.
-    """
-    try:
-        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
-            response = await client.get(
-                f"{INTERNAL_API_BASE}/api/templates",
-                params={"template_type": "REPORT", "limit": limit, "is_active": True}
-            )
-            
-            if response.status_code != 200:
-                return SharedTemplatesResponse(templates=[], count=0)
-            
-            data = response.json()
-            templates_data = data.get("items", [])
-            
-            templates = []
-            for t in templates_data:
-                templates.append(SharedTemplateInfo(
-                    id=t.get("id", ""),
-                    name=t.get("name", ""),
-                    description=t.get("description", ""),
-                    template_type=t.get("template_type", "REPORT"),
-                    content=t.get("content", ""),
-                    placeholders=t.get("placeholders", []),
-                    created_at=t.get("created_at", ""),
-                    updated_at=t.get("updated_at", ""),
-                ))
-            
-            return SharedTemplatesResponse(templates=templates, count=len(templates))
-    except httpx.RequestError as e:
-        return SharedTemplatesResponse(templates=[], count=0, source="error: " + str(e))
+@router.get(
+    "/templates/shared",
+    response_model=SharedTemplatesResponse,
+    dependencies=[Depends(require_tenant_user)],
+)
+async def get_shared_templates(request: Request, limit: int = Query(50, ge=1, le=200)):
+    """List active shared templates in the current tenant."""
+    return await list_shared_templates(request, "REPORT", limit)
 
 
-@router.get("/templates/shared/{template_id}")
+@router.get("/templates/shared/{template_id}", dependencies=[Depends(require_tenant_user)])
 async def get_shared_template_detail(template_id: str, request: Request):
-    """Get details of a specific shared template."""
-    try:
-        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
-            response = await client.get(f"{INTERNAL_API_BASE}/api/templates/{template_id}")
-            if response.status_code != 200:
-                raise HTTPException(status_code=404, detail="Template not found")
-            return response.json()
-    except httpx.RequestError as e:
-        raise HTTPException(status_code=503, detail=f"Templates shard unavailable: {str(e)}")
+    """Get a shared template in the current tenant."""
+    return await get_shared_template(request, template_id)
 
 
-@router.post("/from-shared-template", response_model=ReportResponse)
+@router.post(
+    "/from-shared-template",
+    response_model=ReportResponse,
+    dependencies=[Depends(require_tenant_user), Depends(require_analyst)],
+)
 async def create_report_from_shared_template(body: ApplySharedTemplateRequest, request: Request):
-    """Create a report using a template from the Templates shard."""
-    from .models import ReportType
-    
+    """Render a shared template and save the report for the same tenant."""
     shard = get_shard(request)
-    
-    try:
-        async with httpx.AsyncClient(timeout=10.0, follow_redirects=True) as client:
-            response = await client.get(f"{INTERNAL_API_BASE}/api/templates/{body.template_id}")
-            
-            if response.status_code != 200:
-                raise HTTPException(status_code=404, detail=f"Template {body.template_id} not found")
-            
-            template_data = response.json()
-            
-            render_response = await client.post(
-                f"{INTERNAL_API_BASE}/api/templates/{body.template_id}/render",
-                json={"data": body.placeholder_values}
-            )
-            
-            if render_response.status_code != 200:
-                rendered_content = template_data.get("content", "")
-            else:
-                render_result = render_response.json()
-                rendered_content = render_result.get("rendered_content", template_data.get("content", ""))
-            
-            params = body.parameters or {}
-            params.update({
-                "from_shared_template": True,
-                "shared_template_id": body.template_id,
-                "shared_template_name": template_data.get("name", ""),
-                "rendered_content": rendered_content,
-            })
-            
-            report = await shard.generate_report(
-                report_type=ReportType.CUSTOM,
-                title=body.title,
-                parameters=params,
-                output_format=body.output_format,
-            )
-            
-            return _report_to_response(report)
-            
-    except httpx.RequestError as e:
-        raise HTTPException(status_code=503, detail=f"Templates shard unavailable: {str(e)}")
+    name, content = await render_shared_template(request, body.template_id, body.placeholder_values)
+    parameters = {
+        **(body.parameters or {}),
+        "from_shared_template": True,
+        "shared_template_id": body.template_id,
+        "shared_template_name": name,
+        "rendered_content": content,
+    }
+    report = await shard.generate_report(
+        report_type=ReportType.CUSTOM,
+        title=body.title,
+        parameters=parameters,
+        output_format=body.output_format,
+    )
+    return _report_to_response(report)
 
 
 @router.get("/templates/{template_id}", response_model=TemplateResponse)

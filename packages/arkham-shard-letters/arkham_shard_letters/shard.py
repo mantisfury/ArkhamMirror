@@ -44,7 +44,7 @@ class LettersShard(ArkhamShard):
     """
 
     name = "letters"
-    version = "0.1.0"
+    version = "0.1.1"
     description = "Letter generation - create formal letters from templates"
 
     def __init__(self):

@@ -20,6 +20,7 @@ interface PaginatedResponse<T> {
 }
 
 interface UsePaginatedFetchOptions {
+  request?: (url: string, options?: RequestInit) => Promise<Response>;
   /** Override the global page_size setting for this component */
   defaultPageSize?: number;
   /** Whether to sync pagination to URL params (default: true) */
@@ -63,7 +64,7 @@ export function usePaginatedFetch<T>(
   baseUrl: string | null,
   options: UsePaginatedFetchOptions = {}
 ): UsePaginatedFetchResult<T> {
-  const { defaultPageSize, syncToUrl = true, params = {} } = options;
+  const { defaultPageSize, syncToUrl = true, params = {}, request = fetch } = options;
 
   // Get global page size from settings
   const globalPageSize = usePageSize();
@@ -124,7 +125,7 @@ export function usePaginatedFetch<T>(
     setError(null);
 
     try {
-      const response = await fetch(fullUrl, {
+      const response = await request(fullUrl, {
         signal: abortRef.current.signal,
       });
 
@@ -143,7 +144,7 @@ export function usePaginatedFetch<T>(
     } finally {
       setLoading(false);
     }
-  }, [fullUrl]);
+  }, [fullUrl, request]);
 
   useEffect(() => {
     fetchData();

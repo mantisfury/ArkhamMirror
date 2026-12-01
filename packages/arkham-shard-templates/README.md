@@ -10,6 +10,37 @@
 
 The Templates shard provides template management for SHATTERED's document generation needs. It supports creating, editing, versioning, and rendering templates used by reports, letters, and exports. Templates use Jinja2-style syntax with placeholder validation.
 
+### Access and rendering
+
+Sign in with an account in an active organization to use Templates. Viewers can read that organization's templates and versions. Analysts and administrators can also create, edit, delete, preview, render, and restore them. API clients send their existing bearer token with each request.
+
+Custom and saved templates render in an immutable Jinja sandbox using JSON data. Placeholders, loops, conditionals and ordinary filters remain available. A preview or render that calls a blocked operation returns a template error. You can edit a stored template to remove the operation and preview it again.
+
+### Recover templates after upgrading
+
+Older releases could save templates and revisions without an organization ID. These records stay in PostgreSQL. The application shows records with a verified organization, so some older templates may be missing from the screen after an upgrade.
+
+An operator with access to the PostgreSQL database can inspect unassigned records. Make a database backup and verify ownership from the installation's records before assigning a template. On a shared installation, review each template separately.
+
+```sql
+SELECT t.id, t.name, t.created_at, t.created_by, t.tenant_id
+FROM public.arkham_templates t
+WHERE t.tenant_id IS NULL OR EXISTS (
+    SELECT 1 FROM public.arkham_template_versions v
+    WHERE v.template_id = t.id AND v.tenant_id IS DISTINCT FROM t.tenant_id
+)
+ORDER BY t.created_at;
+SELECT id, name FROM arkham_auth.tenants WHERE is_active ORDER BY name;
+```
+
+From the repository root, run the following with `psql` connected to the application's database. Substitute the verified IDs for the two example values. Standard PostgreSQL connection settings such as `PGDATABASE`, `PGHOST`, and `PGUSER` select the database.
+
+```sh
+psql -v template_id=tpl_REPLACE -v tenant_id=REPLACE_WITH_TENANT_UUID -f packages/arkham-shard-templates/scripts/recover_template_owner.sql
+```
+
+The script assigns just that template and its unassigned revisions in one transaction. It preserves content, IDs, and history. Repeating the same assignment is safe. Conflicting ownership aborts the transaction and requires an operator to investigate.
+
 ### Key Capabilities
 
 1. **Template Management** - CRUD operations on templates
@@ -283,7 +314,8 @@ No subscribed events - triggered by API calls.
 ## Development
 
 ```bash
-# Run tests
+# Point ARKHAM_TEST_DATABASE_URL at a disposable PostgreSQL database.
+# Each database-backed test creates and removes a private test schema.
 pytest packages/arkham-shard-templates/tests/
 
 # Type checking

@@ -105,34 +105,47 @@ BEGIN
 END;
 $$ LANGUAGE plpgsql;
 
--- Initialize default collections
-INSERT INTO arkham_vectors.collections
-    (name, vector_size, distance_metric, index_type, lists, probes)
-VALUES
-    ('arkham_chunks', 1024, 'cosine', 'ivfflat', 1000, 32),
-    ('arkham_documents', 1024, 'cosine', 'ivfflat', 316, 18),
-    ('arkham_entities', 1024, 'cosine', 'ivfflat', 707, 27)
-ON CONFLICT (name) DO NOTHING;
+-- A vector(n) column can use IVFFlat directly. An untyped column supports
+-- different model sizes across collections and uses exact nearest-neighbor search.
+DO $collections$
+DECLARE
+    fixed_dimensions integer;
+    seed record;
+    settings record;
+    opclass text;
+BEGIN
+    SELECT NULLIF(atttypmod, -1) INTO fixed_dimensions
+    FROM pg_attribute
+    WHERE attrelid = 'arkham_vectors.embeddings'::regclass AND attname = 'embedding';
 
--- Default IVFFlat indexes for standard collections
--- Note: These will be empty until data is inserted
-CREATE INDEX IF NOT EXISTS idx_ivfflat_arkham_chunks
-    ON arkham_vectors.embeddings
-    USING ivfflat (embedding vector_cosine_ops)
-    WITH (lists = 1000)
-    WHERE collection = 'arkham_chunks';
+    FOR seed IN SELECT * FROM (VALUES
+        ('arkham_chunks', 1000, 32),
+        ('arkham_documents', 316, 18),
+        ('arkham_entities', 707, 27)
+    ) AS defaults(name, lists, probes)
+    LOOP
+        INSERT INTO arkham_vectors.collections
+            (name, vector_size, distance_metric, index_type, lists, probes)
+        VALUES (seed.name, COALESCE(fixed_dimensions, 384), 'cosine',
+                CASE WHEN fixed_dimensions IS NULL THEN 'none' ELSE 'ivfflat' END,
+                seed.lists, seed.probes)
+        ON CONFLICT (name) DO NOTHING;
 
-CREATE INDEX IF NOT EXISTS idx_ivfflat_arkham_documents
-    ON arkham_vectors.embeddings
-    USING ivfflat (embedding vector_cosine_ops)
-    WITH (lists = 316)
-    WHERE collection = 'arkham_documents';
-
-CREATE INDEX IF NOT EXISTS idx_ivfflat_arkham_entities
-    ON arkham_vectors.embeddings
-    USING ivfflat (embedding vector_cosine_ops)
-    WITH (lists = 707)
-    WHERE collection = 'arkham_entities';
+        SELECT index_type, distance_metric, lists INTO STRICT settings
+        FROM arkham_vectors.collections WHERE name = seed.name;
+        IF fixed_dimensions IS NOT NULL AND settings.index_type = 'ivfflat' THEN
+            opclass := CASE settings.distance_metric
+                WHEN 'euclidean' THEN 'vector_l2_ops' WHEN 'dot' THEN 'vector_ip_ops'
+                ELSE 'vector_cosine_ops' END;
+            EXECUTE format(
+                'CREATE INDEX IF NOT EXISTS %I ON arkham_vectors.embeddings
+                 USING ivfflat (embedding %I) WITH (lists = %s) WHERE collection = %L',
+                'idx_ivfflat_' || seed.name, opclass, settings.lists, seed.name
+            );
+        END IF;
+    END LOOP;
+END
+$collections$;
 
 -- ============================================
 -- STEP 4: Job Queue (replaces Redis)
@@ -431,10 +444,7 @@ BEGIN
     RAISE NOTICE 'Schemas created: arkham_vectors, arkham_jobs';
     RAISE NOTICE 'Extensions: vector (pgvector)';
     RAISE NOTICE '';
-    RAISE NOTICE 'Vector collections:';
-    RAISE NOTICE '  - arkham_chunks (IVFFlat, lists=1000)';
-    RAISE NOTICE '  - arkham_documents (IVFFlat, lists=316)';
-    RAISE NOTICE '  - arkham_entities (IVFFlat, lists=707)';
+    RAISE NOTICE 'Vector collections: arkham_chunks, arkham_documents, arkham_entities';
     RAISE NOTICE '';
     RAISE NOTICE 'Job queue tables:';
     RAISE NOTICE '  - arkham_jobs.jobs';

@@ -1,6 +1,7 @@
 """User manager for FastAPI-Users."""
 
 import os
+import secrets
 import uuid
 from datetime import datetime
 from typing import Optional
@@ -13,7 +14,21 @@ from .models import User
 
 logger = logging.getLogger(__name__)
 
-SECRET_KEY = os.environ.get("AUTH_SECRET_KEY", "CHANGE-ME-IN-PRODUCTION")
+def _signing_secret() -> str:
+    configured = os.environ.get("AUTH_SECRET_KEY")
+    if configured and configured.strip() not in {
+        "", "CHANGE-ME-IN-PRODUCTION", "CHANGE-ME-generate-a-secure-random-key",
+        "generate-with-openssl-rand-hex-32", "your-secure-random-key",
+    }:
+        return configured
+    logger.warning(
+        "Using a temporary authentication secret. Set AUTH_SECRET_KEY to a unique "
+        "random value to keep sessions across restarts or share them between workers."
+    )
+    return secrets.token_urlsafe(48)
+
+
+SECRET_KEY = _signing_secret()
 
 
 class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):

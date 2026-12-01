@@ -7,6 +7,16 @@
 # =============================================================================
 
 http:
+  {{ if and (eq (env "TRAEFIK_API_DASHBOARD") "true") (env "DASHBOARD_USERS") }}
+  routers:
+    dashboard:
+      rule: {{ printf "Host(`%s`)" (env "DASHBOARD_DOMAIN") | quote }}
+      entryPoints: [websecure]
+      tls:
+        certResolver: letsencrypt
+      service: api@internal
+      middlewares: [dashboard-auth]
+  {{ end }}
   middlewares:
     # -------------------------------------------------------------------------
     # Security Headers Middleware
@@ -33,7 +43,7 @@ http:
 
         # Content Security Policy
         # Note: May need adjustment based on application requirements
-        contentSecurityPolicy: |
+        contentSecurityPolicy: >-
           default-src 'self';
           script-src 'self' 'unsafe-inline' 'unsafe-eval';
           style-src 'self' 'unsafe-inline';
@@ -45,7 +55,7 @@ http:
           form-action 'self';
 
         # Permissions Policy (formerly Feature Policy)
-        permissionsPolicy: |
+        permissionsPolicy: >-
           accelerometer=(),
           camera=(),
           geolocation=(),
@@ -90,7 +100,22 @@ http:
     # -------------------------------------------------------------------------
     # Used to protect Traefik dashboard
     # Generate password: htpasswd -nb admin your-password
+    {{ if env "DASHBOARD_USERS" }}
     dashboard-auth:
       basicAuth:
         users:
-          - "${TRAEFIK_DASHBOARD_AUTH:-admin:$$apr1$$placeholder$$placeholder}"
+          - {{ env "DASHBOARD_USERS" | quote }}
+    {{ end }}
+
+tls:
+  options:
+    default:
+      minVersion: VersionTLS12
+      sniStrict: true
+      cipherSuites:
+        - TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384
+        - TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384
+        - TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256
+        - TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256
+        - TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305
+        - TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305

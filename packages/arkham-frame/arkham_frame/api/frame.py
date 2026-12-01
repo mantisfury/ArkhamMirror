@@ -6,6 +6,7 @@ Provides Shell integration endpoints:
 - /api/frame/health - Frame health status
 """
 
+from .. import __version__
 from fastapi import APIRouter
 from typing import Dict, Any
 import logging
@@ -92,7 +93,7 @@ async def get_frame_health() -> Dict[str, Any]:
         frame = get_frame()
         return {
             "status": "healthy",
-            "version": "0.1.0",
+            "version": __version__,
             "services": {
                 "config": frame.config is not None,
                 "database": frame.db is not None,

@@ -79,18 +79,69 @@ jobs:
             type=semver,pattern={{version}}
             type=semver,pattern={{major}}.{{minor}}
 
-      - name: Build and push Docker image
-        id: build
+      - name: Build local release candidate
         uses: docker/build-push-action@v5
         with:
           context: .
-          push: ${{ github.event_name != 'pull_request' }}
-          tags: ${{ steps.meta.outputs.tags }}
+          load: true
+          tags: |
+            shattered:local
+            ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
-          # Single platform to reduce disk usage; add arm64 in separate job if needed
           platforms: linux/amd64
+
+      - name: Test the release candidate with PostgreSQL
+        run: |
+          docker compose up -d --no-build --wait --wait-timeout 240
+          test "$(docker compose port app 8100)" = "127.0.0.1:8100"
+          test "$(docker compose port postgres 5432)" = "127.0.0.1:5432"
+          DOMAIN=arkham.invalid ACME_EMAIL=ci@example.org docker compose \
+            -f docker-compose.yml -f docker-compose.traefik.yml config --format json |
+            jq -e '(.services.app.ports // []) == [] and (.services.postgres.ports // []) == []
+              and ([.services.traefik.ports[].target] | sort) == [80, 443]'
+          python3 .github/tests/template_smoke.py
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Test sandbox, organization isolation and shared document workflows
+        env:
+          ARKHAM_TEST_DATABASE_URL: postgresql://arkham:arkhampass@127.0.0.1:5432/arkhamdb
+        run: |
+          python3 -m venv "$RUNNER_TEMP/arkham-tests"
+          source "$RUNNER_TEMP/arkham-tests/bin/activate"
+          pip install './packages/arkham-frame[dev]' './packages/arkham-shard-templates[dev]' \
+            './packages/arkham-shard-reports[dev]' './packages/arkham-shard-letters'
+          python -m pytest -q packages/arkham-shard-templates/tests
+          python -m pytest -q packages/arkham-frame/tests/test_template_auth.py \
+            packages/arkham-frame/tests/test_tenant_isolation.py packages/arkham-frame/tests/test_vector_collection_bootstrap.py
+          python -m pytest -q packages/arkham-shard-reports/tests/test_shared_document_templates.py
+
+      - name: Container logs on failure
+        if: failure()
+        run: docker compose logs --tail=150
+
+      - name: Stop the disposable test stack
+        if: always()
+        run: docker compose down -v
+
+      - name: Publish the tested local image
+        id: publish
+        if: github.event_name != 'pull_request'
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          while IFS= read -r tag; do
+            [[ -n "$tag" ]] || continue
+            docker push "$tag" | tee "$RUNNER_TEMP/arkham-image-push.log"
+            digest=$(awk '$2 == "digest:" {print $3}' "$RUNNER_TEMP/arkham-image-push.log")
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          done <<< "$IMAGE_TAGS"
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
 
       - name: Generate artifact attestation
         if: github.event_name != 'pull_request'
@@ -98,91 +149,5 @@ jobs:
         uses: actions/attest-build-provenance@v1
         with:
           subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          subject-digest: ${{ steps.build.outputs.digest }}
+          subject-digest: ${{ steps.publish.outputs.digest }}
           push-to-registry: true
-
-  # ---------------------------------------------------------------------------
-  # Test the built image (on PRs only)
-  # ---------------------------------------------------------------------------
-  test:
-    name: Test Image
-    needs: build
-    if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-
-    services:
-      postgres:
-        image: postgres:16-alpine
-        env:
-          POSTGRES_USER: shattered
-          POSTGRES_PASSWORD: shattered
-          POSTGRES_DB: shattered
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
-    steps:
-      - name: Free disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet
-          sudo rm -rf /usr/local/lib/android
-          sudo rm -rf /opt/ghc
-          sudo docker image prune -af
-
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build test image
-        uses: docker/build-push-action@v5
-        with:
-          context: .
-          load: true
-          tags: shattered-test:latest
-          cache-from: type=gha
-
-      - name: Start container
-        run: |
-          docker run -d \
-            --name shattered-test \
-            --network host \
-            -e DATABASE_URL=postgresql://shattered:shattered@localhost:5432/shattered \
-            -e ARKHAM_SERVE_SHELL=true \
-            shattered-test:latest
-
-      - name: Wait for startup
-        run: |
-          echo "Waiting for application to start..."
-          for i in {1..60}; do
-            if curl -sf http://localhost:8100/api/health > /dev/null 2>&1; then
-              echo "Application is healthy!"
-              break
-            fi
-            echo "Waiting... ($i/60)"
-            sleep 2
-          done
-
-      - name: Health check
-        run: |
-          curl -sf http://localhost:8100/api/health | jq .
-
-      - name: Check API status
-        run: |
-          curl -sf http://localhost:8100/api/status | jq .
-
-      - name: Container logs
-        if: always()
-        run: |
-          docker logs shattered-test
-
-      - name: Cleanup
-        if: always()
-        run: |
-          docker stop shattered-test || true
-          docker rm shattered-test || true

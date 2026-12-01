@@ -29,6 +29,12 @@ class UserUpdate(schemas.BaseUserUpdate):
     display_name: Optional[str] = None
     role: Optional[str] = None
 
+    def create_update_dict(self):
+        # FastAPI Users calls this method for self-service profile changes.
+        fields = super().create_update_dict()
+        fields.pop("role", None)
+        return fields
+
 
 class TenantRead(BaseModel):
     """Tenant read schema."""

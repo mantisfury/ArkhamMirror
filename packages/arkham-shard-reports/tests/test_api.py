@@ -25,7 +25,7 @@ from arkham_shard_reports.models import (
 def mock_shard():
     """Create a mock ReportsShard."""
     shard = MagicMock()
-    shard.version = "0.1.0"
+    shard.version = "0.1.1"
     shard._db = MagicMock()
     shard._events = MagicMock()
     shard._llm = None
@@ -70,7 +70,7 @@ class TestHealthEndpoint:
         assert response.status_code == 200
         data = response.json()
         assert data["status"] == "healthy"
-        assert data["version"] == "0.1.0"
+        assert data["version"] == "0.1.1"
         assert "services" in data
 
 

@@ -2,52 +2,6 @@
 Tests for Templates Shard API Routes
 """
 
-import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
-from fastapi.testclient import TestClient
-
-from arkham_shard_templates import TemplatesShard
-from arkham_shard_templates.api import router, set_shard
-from arkham_shard_templates.models import (
-    Template,
-    TemplateCreate,
-    TemplateType,
-    TemplatePlaceholder,
-    TemplateRenderRequest,
-    OutputFormat,
-)
-
-
-@pytest.fixture
-def mock_frame():
-    """Create a mock ArkhamFrame."""
-    frame = MagicMock()
-    frame.get_service = MagicMock(side_effect=lambda name: {
-        "database": MagicMock(),
-        "events": AsyncMock(),
-        "storage": None,
-    }.get(name))
-    return frame
-
-
-@pytest.fixture
-async def shard(mock_frame):
-    """Create and initialize a Templates shard."""
-    shard = TemplatesShard()
-    await shard.initialize(mock_frame)
-    set_shard(shard)
-    return shard
-
-
-@pytest.fixture
-def client(shard):
-    """Create a test client."""
-    from fastapi import FastAPI
-    app = FastAPI()
-    app.include_router(router)
-    return TestClient(app)
-
-
 class TestHealthEndpoints:
     """Test health and status endpoints."""
 

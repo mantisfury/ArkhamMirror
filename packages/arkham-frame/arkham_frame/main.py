@@ -4,6 +4,7 @@ ArkhamFrame FastAPI Application.
 The main entry point for the Frame REST API.
 """
 
+from . import __version__
 from contextlib import asynccontextmanager
 import os
 from pathlib import Path
@@ -142,7 +143,7 @@ def get_cors_origins() -> list[str]:
 app = FastAPI(
     title="ArkhamFrame",
     description="ArkhamMirror Shattered Frame - Core Infrastructure API",
-    version="0.1.0",
+    version=__version__,
     lifespan=lifespan,
 )
 

@@ -26,7 +26,7 @@ services:
     container_name: shattered-app
     restart: unless-stopped
     ports:
-      - "${APP_PORT:-8100}:8100"
+      - "${APP_BIND_ADDRESS:-127.0.0.1}:${APP_PORT:-8100}:8100"
     environment:
       # Database connection (includes pgvector for vectors and job queue)
       - DATABASE_URL=postgresql://${POSTGRES_USER:-arkham}:${POSTGRES_PASSWORD:-arkhampass}@postgres:5432/${POSTGRES_DB:-arkhamdb}
@@ -44,7 +44,7 @@ services:
       # Serve the React shell from FastAPI
       - ARKHAM_SERVE_SHELL=true
       # Auth security (REQUIRED for production - generate with: openssl rand -hex 32)
-      - AUTH_SECRET_KEY=${AUTH_SECRET_KEY:-CHANGE-ME-IN-PRODUCTION}
+      - AUTH_SECRET_KEY=${AUTH_SECRET_KEY:-}
       - JWT_LIFETIME_SECONDS=${JWT_LIFETIME_SECONDS:-3600}
     volumes:
       # Persist uploaded documents and exports
@@ -85,7 +85,7 @@ services:
       - shattered-net
     # Expose for local development (Python running on host)
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
 
 # -----------------------------------------------------------------------------
 # Volumes (Persistent Data)

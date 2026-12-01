@@ -36,6 +36,7 @@ docker compose down -v
 
 **Access Points:**
 - UI: http://localhost:8100
+- For direct LAN access, set `APP_BIND_ADDRESS` in `.env` to the host's LAN IPv4 address and recreate the app with `docker compose up -d --build`. The default is `127.0.0.1`.
 - API Docs: http://localhost:8100/docs
 - Health: http://localhost:8100/health
 

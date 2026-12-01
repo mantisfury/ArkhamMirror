@@ -43,7 +43,7 @@ class TestShardInitialization:
         """Test shard initialization."""
         shard = LettersShard()
         assert shard.name == "letters"
-        assert shard.version == "0.1.0"
+        assert shard.version == "0.1.1"
         assert not shard._initialized
 
         await shard.initialize(mock_frame)

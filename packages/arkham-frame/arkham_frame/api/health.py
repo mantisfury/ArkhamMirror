@@ -2,6 +2,7 @@
 Health check endpoints.
 """
 
+from .. import __version__
 import os
 from pathlib import Path
 from fastapi import APIRouter
@@ -23,7 +24,7 @@ async def root():
             return FileResponse(index_path)
 
     # Default API response
-    return JSONResponse({"message": "ArkhamFrame API", "version": "0.1.0"})
+    return JSONResponse({"message": "ArkhamFrame API", "version": __version__})
 
 
 @router.get("/health")

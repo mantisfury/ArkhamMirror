@@ -52,6 +52,8 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 **Important**:
 - Never use the default key in production
 - Rotate keys periodically (existing sessions will be invalidated)
+- An unset key or a shipped example value gets a random process-local key. Set a
+  unique, persistent key for multi-worker deployments and to keep sessions after restarts.
 - Keep the key secret - do not commit to version control
 
 ### Initial Setup
@@ -136,15 +138,23 @@ rows = await self.tenant_fetch("SELECT * FROM my_table")
 
 | Mode | Ports Exposed | Use Case |
 |------|---------------|----------|
-| Development | 8100 (app), 5432 (postgres), 6379 (redis), 6333 (qdrant) | Local development |
+| Local Docker | 8100 (app) and 5432 (PostgreSQL) on IPv4 loopback | Single-machine use |
 | Production | 80, 443 only | Internet-facing deployment |
 
 ### Production Network Isolation
 
+Use Docker Engine 28 or newer for loopback port isolation. For shared LAN access,
+bind the app to the server's LAN address with `APP_BIND_ADDRESS`. The database
+continues to use loopback. The HTTPS overlay requires Compose 2.24.4 or newer.
+Restrict remote deployments to trusted clients with a VPN or enforce independent
+authentication at the proxy for the entire app. The Templates role checks cover
+template operations and shared-template generation. Other shard routes have
+their own access controls.
+
 Using `docker-compose.traefik.yml`:
 
 - Only Traefik exposes ports 80/443
-- PostgreSQL, Redis, Qdrant are internal only
+- PostgreSQL is internal only
 - Application communicates via Docker network
 
 ### Firewall Recommendations
