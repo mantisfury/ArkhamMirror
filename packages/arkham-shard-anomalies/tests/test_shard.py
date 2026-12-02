@@ -37,7 +37,7 @@ class TestShardInitialization:
     @pytest.fixture
     def mock_frame(self):
         """Create mock Frame."""
-        frame = MagicMock()
+        frame = MagicMock(database=None)
         frame.get_service = MagicMock()
         return frame
 
@@ -49,14 +49,14 @@ class TestShardInitialization:
     @pytest.fixture
     def mock_db_service(self):
         """Create mock database service."""
-        return MagicMock()
+        return MagicMock(execute=AsyncMock())
 
     @pytest.fixture
     def mock_event_bus(self):
         """Create mock event bus."""
         mock = MagicMock()
-        mock.subscribe = MagicMock()
-        mock.unsubscribe = MagicMock()
+        mock.subscribe = AsyncMock()
+        mock.unsubscribe = AsyncMock()
         return mock
 
     @pytest.mark.asyncio
@@ -135,8 +135,8 @@ class TestShardInitialization:
 
         assert mock_event_bus.subscribe.call_count == 2
         event_names = [call[0][0] for call in mock_event_bus.subscribe.call_args_list]
-        assert "embeddings.created" in event_names
-        assert "documents.indexed" in event_names
+        assert "embed.document.completed" in event_names
+        assert "documents.metadata.updated" in event_names
 
     @pytest.mark.asyncio
     async def test_initialize_without_services(self, mock_frame):
@@ -157,7 +157,7 @@ class TestShardShutdown:
     @pytest.fixture
     def mock_frame(self):
         """Create mock Frame."""
-        frame = MagicMock()
+        frame = MagicMock(database=None)
         frame.get_service = MagicMock()
         return frame
 
@@ -165,8 +165,8 @@ class TestShardShutdown:
     async def test_shutdown_unsubscribes_events(self, mock_frame):
         """Test that shutdown unsubscribes from events."""
         mock_event_bus = MagicMock()
-        mock_event_bus.subscribe = MagicMock()
-        mock_event_bus.unsubscribe = MagicMock()
+        mock_event_bus.subscribe = AsyncMock()
+        mock_event_bus.unsubscribe = AsyncMock()
 
         mock_frame.get_service.side_effect = lambda name: {
             "events": mock_event_bus,

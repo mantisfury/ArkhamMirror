@@ -170,3 +170,61 @@ async def test_completed_parse_timeline_replay_and_ownership(case_database):
     finally:
         set_current_tenant_id(original)
         await db.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_evidence_chain_persistence_and_verification(case_database):
+    from arkham_shard_provenance import ProvenanceShard
+
+    db = case_database
+    await db.initialize()
+    original = get_current_tenant_id()
+    try:
+        set_current_tenant_id(uuid4())
+        shard = ProvenanceShard()
+        shard._db = db
+        await shard._create_schema()
+        chain = await shard.create_chain(title="Bridges")
+        assert (await shard.verify_chain(chain["id"]))["verified"] is False
+        a = await shard.create_artifact("document", "d", "arkham_frame.documents")
+        b = await shard.create_artifact("claim", "c", "arkham_claims")
+        await shard.add_link(chain["id"], a["id"], b["id"], "derived_from")
+        assert (await shard.verify_chain(chain["id"]))["verified"] is True
+        assert (await shard.get_lineage(b["id"], direction="upstream"))["ancestor_count"] == 1
+        assert (await shard.get_lineage(b["id"], direction="downstream"))["ancestor_count"] == 0
+        set_current_tenant_id(uuid4())
+        assert await shard.list_chains() == []
+        with pytest.raises(LookupError):
+            await shard.verify_chain(chain["id"])
+    finally:
+        set_current_tenant_id(original)
+        await db.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_contradiction_persistence_and_ownership(case_database):
+    from arkham_shard_contradictions import ContradictionsShard
+    from arkham_shard_contradictions.models import Contradiction, ContradictionStatus
+    from arkham_shard_contradictions.storage import ContradictionStore
+
+    db = case_database
+    await db.initialize()
+    original = get_current_tenant_id()
+    try:
+        set_current_tenant_id(uuid4())
+        shard = ContradictionsShard()
+        shard._db_service = db
+        await shard._create_schema()
+        store = ContradictionStore(db)
+        await store.create(Contradiction("c", "d1", "d2", "blue", "green"))
+        await store.update_status("c", ContradictionStatus.CONFIRMED)
+        assert (await store.get("c")).status == ContradictionStatus.CONFIRMED
+        assert len(await store.get_by_document("d2")) == 1
+        assert (await store.get_statistics())["total_contradictions"] == 1
+        set_current_tenant_id(uuid4())
+        assert await store.get_by_document("d2") == []
+        assert await store.get("c") is None
+        assert (await store.get_statistics())["total_contradictions"] == 0
+    finally:
+        set_current_tenant_id(original)
+        await db.shutdown()

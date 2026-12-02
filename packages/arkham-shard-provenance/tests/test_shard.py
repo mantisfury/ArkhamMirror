@@ -1,6 +1,7 @@
 """Tests for ProvenanceShard class."""
 
 import pytest
+import pytest_asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 from arkham_shard_provenance.shard import ProvenanceShard
 
@@ -11,6 +12,7 @@ class MockEventBus:
     def __init__(self):
         self.subscriptions = {}
         self.published_events = []
+        self.emit = AsyncMock()
 
     async def subscribe(self, pattern, handler):
         """Mock subscribe."""
@@ -33,8 +35,10 @@ class MockDatabase:
 
     def __init__(self):
         self.executed_sql = []
+        self.fetch_one = AsyncMock(return_value=None)
+        self.fetch_all = AsyncMock(return_value=[])
 
-    async def execute(self, sql):
+    async def execute(self, sql, params=None):
         """Mock execute."""
         self.executed_sql.append(sql)
 
@@ -79,7 +83,7 @@ def mock_frame():
     return MockFrame()
 
 
-@pytest.fixture
+@pytest_asyncio.fixture
 async def initialized_shard(mock_frame):
     """Fixture providing an initialized shard."""
     shard = ProvenanceShard()
@@ -225,6 +229,9 @@ class TestPublicAPI:
     @pytest.mark.asyncio
     async def test_create_chain(self, initialized_shard):
         """Test creating an evidence chain."""
+        initialized_shard.get_chain_impl = AsyncMock(
+            side_effect=lambda created_id: {"id": created_id, "title": "Test Chain"}
+        )
         result = await initialized_shard.create_chain(
             title="Test Chain",
             description="Test description",
@@ -236,18 +243,13 @@ class TestPublicAPI:
         assert result["title"] == "Test Chain"
 
     @pytest.mark.asyncio
-    async def test_add_link(self, initialized_shard):
-        """Test adding a link to a chain."""
-        result = await initialized_shard.add_link(
-            chain_id="chain-1",
-            source_id="src-1",
-            target_id="tgt-1",
-            link_type="derived_from",
-            confidence=0.95,
-        )
-
-        assert "id" in result
-        assert result["chain_id"] == "chain-1"
+    async def test_missing_artifact_rejected(self, initialized_shard):
+        initialized_shard.get_chain_impl = AsyncMock(return_value={"id": "chain-1"})
+        with pytest.raises(ValueError, match="Source artifact"):
+            await initialized_shard.add_link(
+                chain_id="chain-1", source_id="src-1", target_id="tgt-1",
+                link_type="derived_from", confidence=0.95,
+            )
 
     @pytest.mark.asyncio
     async def test_get_lineage(self, initialized_shard):
@@ -257,17 +259,18 @@ class TestPublicAPI:
             direction="both",
         )
 
-        assert result["artifact_id"] == "art-1"
+        assert result["root"] is None
         assert "nodes" in result
         assert "edges" in result
 
     @pytest.mark.asyncio
     async def test_verify_chain(self, initialized_shard):
         """Test verifying chain integrity."""
+        initialized_shard.get_chain_impl = AsyncMock(return_value={"id": "chain-1"})
         result = await initialized_shard.verify_chain(chain_id="chain-1")
 
         assert result["chain_id"] == "chain-1"
-        assert "verified" in result
+        assert result["verified"] is False
         assert "issues" in result
 
 

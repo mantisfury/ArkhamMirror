@@ -145,9 +145,9 @@ class TestShardInitialization:
         # Should subscribe to 3 events
         assert mock_event_bus.subscribe.call_count == 3
         event_names = [call[0][0] for call in mock_event_bus.subscribe.call_args_list]
-        assert "document.ingested" in event_names
-        assert "document.updated" in event_names
-        assert "llm.analysis.completed" in event_names
+        assert "documents.document.created" in event_names
+        assert "documents.document.updated" in event_names
+        assert "embed.document.completed" in event_names
 
     @pytest.mark.asyncio
     async def test_initialize_without_services(self, mock_frame):
@@ -224,26 +224,26 @@ class TestEventHandlers:
         shard._frame = MagicMock()
         shard.detector = MagicMock()
         shard.chain_detector = MagicMock()
-        shard.storage = MagicMock()
+        shard.storage = MagicMock(get_by_document=AsyncMock(return_value=[]))
         shard._event_bus = MagicMock()
         shard._worker_service = None
         return shard
 
     @pytest.mark.asyncio
-    async def test_on_document_ingested(self, initialized_shard):
+    async def test_on_document_created(self, initialized_shard):
         """Test handling document ingested event."""
         event = {"document_id": "doc-123"}
 
         # Should not raise
-        await initialized_shard._on_document_ingested(event)
+        await initialized_shard._on_document_created(event)
 
     @pytest.mark.asyncio
-    async def test_on_document_ingested_no_doc_id(self, initialized_shard):
+    async def test_on_document_created_no_doc_id(self, initialized_shard):
         """Test handling event with no document_id."""
         event = {}
 
         # Should not raise
-        await initialized_shard._on_document_ingested(event)
+        await initialized_shard._on_document_created(event)
 
     @pytest.mark.asyncio
     async def test_on_document_updated(self, initialized_shard):
@@ -254,12 +254,12 @@ class TestEventHandlers:
         await initialized_shard._on_document_updated(event)
 
     @pytest.mark.asyncio
-    async def test_on_llm_analysis_completed(self, initialized_shard):
+    async def test_on_document_embedded(self, initialized_shard):
         """Test handling LLM analysis completed event."""
         event = {"job_id": "job-123", "result": {}}
 
         # Should not raise
-        await initialized_shard._on_llm_analysis_completed(event)
+        await initialized_shard._on_document_embedded(event)
 
 
 class TestPublicAnalyzePairAPI:
@@ -271,6 +271,9 @@ class TestPublicAnalyzePairAPI:
         shard = ContradictionsShard()
         shard._frame = MagicMock()
         shard.detector = MagicMock()
+        shard._db_service = MagicMock(fetch_all=AsyncMock(return_value=[
+            {"text": "Sample", "filename": "Report"},
+        ]))
         shard.detector.extract_claims_simple = MagicMock(return_value=[])
         shard.detector.extract_claims_llm = AsyncMock(return_value=[])
         shard.detector.find_similar_claims = AsyncMock(return_value=[])
@@ -312,19 +315,21 @@ class TestPublicGetDocumentContradictionsAPI:
         shard._frame = MagicMock()
         shard.detector = MagicMock()
         shard.storage = MagicMock()
-        shard.storage.get_by_document = MagicMock(return_value=[])
+        shard.storage.get_by_document = AsyncMock(return_value=[])
         return shard
 
-    def test_get_document_contradictions_requires_init(self):
+    @pytest.mark.asyncio
+    async def test_get_document_contradictions_requires_init(self):
         """Test get_document_contradictions requires initialization."""
         shard = ContradictionsShard()
 
         with pytest.raises(RuntimeError, match="not initialized"):
-            shard.get_document_contradictions("doc-123")
+            await shard.get_document_contradictions("doc-123")
 
-    def test_get_document_contradictions_basic(self, initialized_shard):
+    @pytest.mark.asyncio
+    async def test_get_document_contradictions_basic(self, initialized_shard):
         """Test basic get_document_contradictions call."""
-        result = initialized_shard.get_document_contradictions("doc-123")
+        result = await initialized_shard.get_document_contradictions("doc-123")
         initialized_shard.storage.get_by_document.assert_called_with("doc-123")
         assert result == []
 
@@ -339,7 +344,7 @@ class TestPublicGetStatisticsAPI:
         shard._frame = MagicMock()
         shard.detector = MagicMock()
         shard.storage = MagicMock()
-        shard.storage.get_statistics = MagicMock(return_value={
+        shard.storage.get_statistics = AsyncMock(return_value={
             "total_contradictions": 50,
             "by_status": {"detected": 30, "confirmed": 20},
             "by_severity": {"high": 10, "medium": 40},
@@ -349,16 +354,18 @@ class TestPublicGetStatisticsAPI:
         })
         return shard
 
-    def test_get_statistics_requires_init(self):
+    @pytest.mark.asyncio
+    async def test_get_statistics_requires_init(self):
         """Test get_statistics requires initialization."""
         shard = ContradictionsShard()
 
         with pytest.raises(RuntimeError, match="not initialized"):
-            shard.get_statistics()
+            await shard.get_statistics()
 
-    def test_get_statistics_basic(self, initialized_shard):
+    @pytest.mark.asyncio
+    async def test_get_statistics_basic(self, initialized_shard):
         """Test basic get_statistics call."""
-        result = initialized_shard.get_statistics()
+        result = await initialized_shard.get_statistics()
 
         assert result["total_contradictions"] == 50
         assert result["by_status"]["confirmed"] == 20
@@ -377,8 +384,8 @@ class TestPublicDetectChainsAPI:
         shard.chain_detector = MagicMock()
         shard.chain_detector.detect_chains = MagicMock(return_value=[])
         shard.storage = MagicMock()
-        shard.storage.search = MagicMock(return_value=[])
-        shard.storage.create_chain = MagicMock(side_effect=lambda c: c)
+        shard.storage.search = AsyncMock(return_value=[])
+        shard.storage.create_chain = AsyncMock(side_effect=lambda c: c)
         return shard
 
     @pytest.mark.asyncio

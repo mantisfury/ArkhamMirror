@@ -1,5 +1,7 @@
 """Tests for Provenance Shard API endpoints."""
 
+from unittest.mock import AsyncMock, Mock
+
 import pytest
 from fastapi.testclient import TestClient
 from fastapi import FastAPI
@@ -17,14 +19,13 @@ def app():
 @pytest.fixture
 def client(app):
     """Create test client."""
-    # Initialize API with None values (stub mode)
-    init_api(
-        chain_manager=None,
-        lineage_tracker=None,
-        audit_logger=None,
-        event_bus=None,
-        storage=None,
-    )
+    from arkham_shard_provenance import ProvenanceShard
+
+    shard = ProvenanceShard()
+    shard._db = Mock(fetch_all=AsyncMock(return_value=[]), fetch_one=AsyncMock(return_value=None),
+                     execute=AsyncMock(return_value=1))
+    app.state.provenance_shard = shard
+    init_api(shard, event_bus=None, storage=None)
     return TestClient(app)
 
 
@@ -114,8 +115,12 @@ class TestChainEndpoints:
             "description": "A test evidence chain",
             "created_by": "user-1",
         }
+        client.app.state.provenance_shard.get_chain_impl = AsyncMock(
+            side_effect=lambda created_id: {"id": created_id, **chain_data}
+        )
         response = client.post("/api/provenance/chains", json=chain_data)
-        assert response.status_code == 501  # Not implemented
+        assert response.status_code == 200
+        assert response.json()["title"] == chain_data["title"]
 
     def test_get_chain(self, client):
         """Test getting a single chain."""
@@ -134,10 +139,7 @@ class TestChainEndpoints:
     def test_delete_chain(self, client):
         """Test deleting a chain."""
         response = client.delete("/api/provenance/chains/chain-123")
-        assert response.status_code == 200
-
-        data = response.json()
-        assert data["deleted"] is True
+        assert response.status_code == 404
 
 
 class TestLinkEndpoints:
@@ -152,7 +154,8 @@ class TestLinkEndpoints:
             "confidence": 0.95,
         }
         response = client.post("/api/provenance/chains/chain-1/links", json=link_data)
-        assert response.status_code == 501  # Not implemented
+        assert response.status_code == 400
+        assert "not found" in response.json()["detail"]
 
     def test_list_chain_links(self, client):
         """Test listing links in a chain."""
@@ -166,10 +169,7 @@ class TestLinkEndpoints:
     def test_delete_link(self, client):
         """Test deleting a link."""
         response = client.delete("/api/provenance/links/link-123")
-        assert response.status_code == 200
-
-        data = response.json()
-        assert data["deleted"] is True
+        assert response.status_code == 404
 
     def test_verify_link(self, client):
         """Test verifying a link."""
@@ -190,28 +190,33 @@ class TestLineageEndpoints:
         assert response.status_code == 200
 
         data = response.json()
-        assert data["artifact_id"] == "artifact-123"
+        assert data["root"] is None
         assert "nodes" in data
         assert "edges" in data
-        assert data["direction"] == "both"
         assert data["nodes"] == []
         assert data["edges"] == []
 
     def test_get_lineage_upstream(self, client):
         """Test getting upstream lineage."""
+        shard = client.app.state.provenance_shard
+        shard.get_lineage_impl = AsyncMock(wraps=shard.get_lineage_impl)
         response = client.get("/api/provenance/lineage/artifact-123?direction=upstream")
         assert response.status_code == 200
 
         data = response.json()
-        assert data["direction"] == "upstream"
+        shard.get_lineage_impl.assert_awaited_once_with("artifact-123", "upstream", 5)
+        assert data["root"] is None
 
     def test_get_lineage_downstream(self, client):
         """Test getting downstream lineage."""
+        shard = client.app.state.provenance_shard
+        shard.get_lineage_impl = AsyncMock(wraps=shard.get_lineage_impl)
         response = client.get("/api/provenance/lineage/artifact-123?direction=downstream")
         assert response.status_code == 200
 
         data = response.json()
-        assert data["direction"] == "downstream"
+        shard.get_lineage_impl.assert_awaited_once_with("artifact-123", "downstream", 5)
+        assert data["root"] is None
 
     def test_get_lineage_with_max_depth(self, client):
         """Test getting lineage with max depth."""
@@ -293,7 +298,7 @@ class TestAuditEndpoints:
     def test_export_audit_pdf(self, client):
         """Test exporting audit trail as PDF."""
         response = client.post("/api/provenance/audit/export?format=pdf")
-        assert response.status_code in [501, 503]
+        assert response.status_code == 422
 
     def test_export_audit_invalid_format(self, client):
         """Test exporting audit with invalid format."""
@@ -309,18 +314,9 @@ class TestAuditEndpoints:
 class TestVerificationEndpoints:
     """Test chain verification endpoints."""
 
-    def test_verify_chain(self, client):
-        """Test verifying chain integrity."""
+    def test_missing_chain_cannot_be_verified(self, client):
         response = client.post("/api/provenance/chains/chain-123/verify")
-        assert response.status_code == 200
-
-        data = response.json()
-        assert "chain_id" in data
-        assert "verified" in data
-        assert "issues" in data
-        assert data["chain_id"] == "chain-123"
-        assert data["verified"] is True
-        assert data["issues"] == []
+        assert response.status_code == 404
 
 
 class TestRequestValidation:
@@ -354,8 +350,7 @@ class TestRequestValidation:
         # Note: This test assumes confidence validation exists
         # If not, this would pass validation
         response = client.post("/api/provenance/chains/chain-1/links", json=link_data)
-        # Could be 422 if validation exists, or 501 if not implemented
-        assert response.status_code in [422, 501]
+        assert response.status_code == 422
 
     def test_list_chains_invalid_page(self, client):
         """Test listing chains with invalid page number."""
@@ -407,24 +402,12 @@ class TestAPIInitialization:
         """Test that init_api sets global variables."""
         from arkham_shard_provenance import api
 
-        # Mock objects
-        mock_chain_manager = object()
-        mock_lineage_tracker = object()
-        mock_audit_logger = object()
+        mock_shard = object()
         mock_event_bus = object()
         mock_storage = object()
+        init_api(mock_shard, mock_event_bus, mock_storage)
 
-        init_api(
-            chain_manager=mock_chain_manager,
-            lineage_tracker=mock_lineage_tracker,
-            audit_logger=mock_audit_logger,
-            event_bus=mock_event_bus,
-            storage=mock_storage,
-        )
-
-        assert api._chain_manager is mock_chain_manager
-        assert api._lineage_tracker is mock_lineage_tracker
-        assert api._audit_logger is mock_audit_logger
+        assert api._shard is mock_shard
         assert api._event_bus is mock_event_bus
         assert api._storage is mock_storage
 

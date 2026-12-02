@@ -1,11 +1,11 @@
 """Provenance Shard API endpoints."""
 
 import logging
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Literal, Dict, List, Optional, TYPE_CHECKING
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 if TYPE_CHECKING:
     from .shard import ProvenanceShard
@@ -104,7 +104,7 @@ class AddLinkRequest(BaseModel):
     source_artifact_id: str
     target_artifact_id: str
     link_type: str
-    confidence: float = 1.0
+    confidence: float = Field(default=1.0, ge=0, le=1)
     metadata: dict = {}
 
 
@@ -265,6 +265,8 @@ async def get_count(request: Request):
 @router.get("/chains", response_model=ChainListResponse)
 async def list_chains(
     request: Request,
+    sort: Literal["created_at", "updated_at", "title"] = "created_at",
+    order: Literal["asc", "desc"] = "desc",
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     project_id: Optional[str] = None,
@@ -288,6 +290,7 @@ async def list_chains(
     try:
         offset = (page - 1) * page_size
         chains = await shard.list_chains(
+            sort=sort, order=order,
             project_id=project_id,
             chain_type=chain_type,
             status=status,
@@ -538,7 +541,7 @@ async def get_lineage(
     """
     shard = get_shard(request)
     try:
-        lineage = await shard.get_lineage_impl(artifact_id)
+        lineage = await shard.get_lineage_impl(artifact_id, direction, max_depth)
         return lineage
     except Exception as e:
         logger.error(f"Error getting lineage: {e}")
@@ -750,6 +753,8 @@ async def verify_chain_endpoint(chain_id: str, request: Request, verified_by: Op
     try:
         result = await shard.verify_chain_impl(chain_id, verified_by=verified_by)
         return result
+    except LookupError:
+        raise HTTPException(status_code=404, detail="Chain not found")
     except Exception as e:
         logger.error(f"Error verifying chain: {e}")
         raise HTTPException(status_code=500, detail=str(e))

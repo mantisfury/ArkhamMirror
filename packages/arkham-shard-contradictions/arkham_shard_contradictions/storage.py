@@ -36,6 +36,15 @@ class ContradictionStore:
         self._contradictions: dict[str, Contradiction] = {}
         self._chains: dict[str, ContradictionChain] = {}
 
+    @staticmethod
+    def _tenant() -> str:
+        from arkham_frame.middleware.tenant import get_current_tenant_id
+
+        tenant = get_current_tenant_id()
+        if tenant is None:
+            raise RuntimeError("Contradictions require an organization")
+        return str(tenant)
+
     def _use_db(self) -> bool:
         """Check if database is available."""
         return self._db is not None
@@ -114,16 +123,17 @@ class ContradictionStore:
         await self._db.execute(
             """
             INSERT INTO arkham_contradictions.contradictions
-            (id, doc_a_id, doc_b_id, claim_a, claim_b, claim_a_location, claim_b_location,
+            (tenant_id, id, doc_a_id, doc_b_id, claim_a, claim_b, claim_a_location, claim_b_location,
              contradiction_type, severity, status, explanation, confidence_score, detected_by,
              analyst_notes, chain_id, related_contradictions, tags, metadata,
              confirmed_by, confirmed_at, created_at, updated_at)
-            VALUES (:id, :doc_a_id, :doc_b_id, :claim_a, :claim_b, :claim_a_location, :claim_b_location,
+            VALUES (:tenant, :id, :doc_a_id, :doc_b_id, :claim_a, :claim_b, :claim_a_location, :claim_b_location,
                     :contradiction_type, :severity, :status, :explanation, :confidence_score, :detected_by,
                     :analyst_notes, :chain_id, :related_contradictions, :tags, :metadata,
                     :confirmed_by, :confirmed_at, :created_at, :updated_at)
             """,
             {
+                "tenant": self._tenant(),
                 "id": contradiction.id,
                 "doc_a_id": contradiction.doc_a_id,
                 "doc_b_id": contradiction.doc_b_id,
@@ -165,8 +175,8 @@ class ContradictionStore:
             return self._contradictions.get(contradiction_id)
 
         row = await self._db.fetch_one(
-            "SELECT * FROM arkham_contradictions.contradictions WHERE id = :id",
-            {"id": contradiction_id}
+            "SELECT * FROM arkham_contradictions.contradictions WHERE tenant_id = :tenant AND id = :id",
+            {"tenant": self._tenant(), "id": contradiction_id}
         )
 
         if not row:
@@ -214,9 +224,10 @@ class ContradictionStore:
                 confirmed_by = :confirmed_by,
                 confirmed_at = :confirmed_at,
                 updated_at = :updated_at
-            WHERE id = :id
+            WHERE tenant_id = :tenant AND id = :id
             """,
             {
+                "tenant": self._tenant(),
                 "id": contradiction.id,
                 "doc_a_id": contradiction.doc_a_id,
                 "doc_b_id": contradiction.doc_b_id,
@@ -266,8 +277,8 @@ class ContradictionStore:
             return False
 
         await self._db.execute(
-            "DELETE FROM arkham_contradictions.contradictions WHERE id = :id",
-            {"id": contradiction_id}
+            "DELETE FROM arkham_contradictions.contradictions WHERE tenant_id = :tenant AND id = :id",
+            {"tenant": self._tenant(), "id": contradiction_id}
         )
         logger.info(f"Deleted contradiction: {contradiction_id}")
         return True
@@ -317,7 +328,7 @@ class ContradictionStore:
 
         # Build query with filters
         where_clauses = []
-        params: dict[str, Any] = {}
+        params: dict[str, Any] = {"tenant": self._tenant()}
 
         if status:
             where_clauses.append("status = :status")
@@ -331,7 +342,7 @@ class ContradictionStore:
 
         # Get total count
         count_row = await self._db.fetch_one(
-            f"SELECT COUNT(*) as cnt FROM arkham_contradictions.contradictions WHERE {where_sql}",
+            f"SELECT COUNT(*) as cnt FROM arkham_contradictions.contradictions WHERE tenant_id = :tenant AND {where_sql}",
             params
         )
         total = count_row["cnt"] if count_row else 0
@@ -344,7 +355,7 @@ class ContradictionStore:
         rows = await self._db.fetch_all(
             f"""
             SELECT * FROM arkham_contradictions.contradictions
-            WHERE {where_sql}
+            WHERE tenant_id = :tenant AND {where_sql}
             ORDER BY created_at DESC
             LIMIT :limit OFFSET :offset
             """,
@@ -399,10 +410,10 @@ class ContradictionStore:
         rows = await self._db.fetch_all(
             """
             SELECT * FROM arkham_contradictions.contradictions
-            WHERE doc_a_id = :doc_id OR doc_b_id = :doc_id
+            WHERE tenant_id = :tenant AND (doc_a_id = :doc_id OR doc_b_id = :doc_id)
             ORDER BY created_at DESC
             """,
-            {"doc_id": document_id}
+            {"tenant": self._tenant(), "doc_id": document_id}
         )
 
         contradictions = [self._row_to_contradiction(dict(row)) for row in rows]
@@ -415,9 +426,9 @@ class ContradictionStore:
                 chain_rows = await self._db.fetch_all(
                     """
                     SELECT * FROM arkham_contradictions.contradictions
-                    WHERE chain_id = :chain_id
+                    WHERE tenant_id = :tenant AND chain_id = :chain_id
                     """,
-                    {"chain_id": chain_id}
+                    {"tenant": self._tenant(), "chain_id": chain_id}
                 )
                 for row in chain_rows:
                     c = self._row_to_contradiction(dict(row))
@@ -440,8 +451,8 @@ class ContradictionStore:
             return [c for c in self._contradictions.values() if c.status == status]
 
         rows = await self._db.fetch_all(
-            "SELECT * FROM arkham_contradictions.contradictions WHERE status = :status ORDER BY created_at DESC",
-            {"status": status.value}
+            "SELECT * FROM arkham_contradictions.contradictions WHERE tenant_id = :tenant AND status = :status ORDER BY created_at DESC",
+            {"tenant": self._tenant(), "status": status.value}
         )
         return [self._row_to_contradiction(dict(row)) for row in rows]
 
@@ -459,8 +470,8 @@ class ContradictionStore:
             return [c for c in self._contradictions.values() if c.severity == severity]
 
         rows = await self._db.fetch_all(
-            "SELECT * FROM arkham_contradictions.contradictions WHERE severity = :severity ORDER BY created_at DESC",
-            {"severity": severity.value}
+            "SELECT * FROM arkham_contradictions.contradictions WHERE tenant_id = :tenant AND severity = :severity ORDER BY created_at DESC",
+            {"tenant": self._tenant(), "severity": severity.value}
         )
         return [self._row_to_contradiction(dict(row)) for row in rows]
 
@@ -518,7 +529,7 @@ class ContradictionStore:
 
         # Build query with filters
         where_clauses = []
-        params: dict[str, Any] = {}
+        params: dict[str, Any] = {"tenant": self._tenant()}
 
         if query:
             where_clauses.append(
@@ -543,7 +554,7 @@ class ContradictionStore:
         rows = await self._db.fetch_all(
             f"""
             SELECT * FROM arkham_contradictions.contradictions
-            WHERE {where_sql}
+            WHERE tenant_id = :tenant AND {where_sql}
             ORDER BY created_at DESC
             """,
             params
@@ -608,7 +619,7 @@ class ContradictionStore:
 
         # Database statistics
         total_row = await self._db.fetch_one(
-            "SELECT COUNT(*) as cnt FROM arkham_contradictions.contradictions"
+            "SELECT COUNT(*) as cnt FROM arkham_contradictions.contradictions WHERE tenant_id = :tenant", {"tenant": self._tenant()}
         )
         total = total_row["cnt"] if total_row else 0
 
@@ -616,8 +627,8 @@ class ContradictionStore:
         by_status = {}
         for status in ContradictionStatus:
             row = await self._db.fetch_one(
-                "SELECT COUNT(*) as cnt FROM arkham_contradictions.contradictions WHERE status = :status",
-                {"status": status.value}
+                "SELECT COUNT(*) as cnt FROM arkham_contradictions.contradictions WHERE tenant_id = :tenant AND status = :status",
+                {"tenant": self._tenant(), "status": status.value}
             )
             by_status[status.value] = row["cnt"] if row else 0
 
@@ -625,8 +636,8 @@ class ContradictionStore:
         by_severity = {}
         for severity in Severity:
             row = await self._db.fetch_one(
-                "SELECT COUNT(*) as cnt FROM arkham_contradictions.contradictions WHERE severity = :severity",
-                {"severity": severity.value}
+                "SELECT COUNT(*) as cnt FROM arkham_contradictions.contradictions WHERE tenant_id = :tenant AND severity = :severity",
+                {"tenant": self._tenant(), "severity": severity.value}
             )
             by_severity[severity.value] = row["cnt"] if row else 0
 
@@ -634,22 +645,22 @@ class ContradictionStore:
         by_type = {}
         for ctype in ContradictionType:
             row = await self._db.fetch_one(
-                "SELECT COUNT(*) as cnt FROM arkham_contradictions.contradictions WHERE contradiction_type = :ctype",
-                {"ctype": ctype.value}
+                "SELECT COUNT(*) as cnt FROM arkham_contradictions.contradictions WHERE tenant_id = :tenant AND contradiction_type = :ctype",
+                {"tenant": self._tenant(), "ctype": ctype.value}
             )
             by_type[ctype.value] = row["cnt"] if row else 0
 
         # Count chains
         chain_row = await self._db.fetch_one(
-            "SELECT COUNT(DISTINCT chain_id) as cnt FROM arkham_contradictions.contradictions WHERE chain_id IS NOT NULL"
+            "SELECT COUNT(DISTINCT chain_id) as cnt FROM arkham_contradictions.contradictions WHERE tenant_id = :tenant AND chain_id IS NOT NULL", {"tenant": self._tenant()}
         )
         chains_count = chain_row["cnt"] if chain_row else 0
 
         # Recent contradictions (last 24 hours)
         cutoff = (datetime.utcnow() - timedelta(hours=24)).isoformat()
         recent_row = await self._db.fetch_one(
-            "SELECT COUNT(*) as cnt FROM arkham_contradictions.contradictions WHERE created_at >= :cutoff",
-            {"cutoff": cutoff}
+            "SELECT COUNT(*) as cnt FROM arkham_contradictions.contradictions WHERE tenant_id = :tenant AND created_at >= :cutoff",
+            {"tenant": self._tenant(), "cutoff": cutoff}
         )
         recent_count = recent_row["cnt"] if recent_row else 0
 
@@ -691,10 +702,11 @@ class ContradictionStore:
         await self._db.execute(
             """
             INSERT INTO arkham_contradictions.chains
-            (id, contradiction_ids, description, severity, created_at, updated_at)
-            VALUES (:id, :contradiction_ids, :description, :severity, :created_at, :updated_at)
+            (tenant_id, id, contradiction_ids, description, severity, created_at, updated_at)
+            VALUES (:tenant, :id, :contradiction_ids, :description, :severity, :created_at, :updated_at)
             """,
             {
+                "tenant": self._tenant(),
                 "id": chain.id,
                 "contradiction_ids": json.dumps(chain.contradiction_ids),
                 "description": chain.description,
@@ -710,9 +722,9 @@ class ContradictionStore:
                 """
                 UPDATE arkham_contradictions.contradictions
                 SET chain_id = :chain_id, updated_at = :updated_at
-                WHERE id = :id
+                WHERE tenant_id = :tenant AND id = :id
                 """,
-                {"chain_id": chain.id, "id": contradiction_id, "updated_at": now}
+                {"tenant": self._tenant(), "chain_id": chain.id, "id": contradiction_id, "updated_at": now}
             )
 
         logger.info(f"Created chain: {chain.id} with {len(chain.contradiction_ids)} contradictions")
@@ -732,8 +744,8 @@ class ContradictionStore:
             return self._chains.get(chain_id)
 
         row = await self._db.fetch_one(
-            "SELECT * FROM arkham_contradictions.chains WHERE id = :id",
-            {"id": chain_id}
+            "SELECT * FROM arkham_contradictions.chains WHERE tenant_id = :tenant AND id = :id",
+            {"tenant": self._tenant(), "id": chain_id}
         )
 
         if not row:
@@ -758,8 +770,8 @@ class ContradictionStore:
             ]
 
         rows = await self._db.fetch_all(
-            "SELECT * FROM arkham_contradictions.contradictions WHERE chain_id = :chain_id ORDER BY created_at DESC",
-            {"chain_id": chain_id}
+            "SELECT * FROM arkham_contradictions.contradictions WHERE tenant_id = :tenant AND chain_id = :chain_id ORDER BY created_at DESC",
+            {"tenant": self._tenant(), "chain_id": chain_id}
         )
         return [self._row_to_contradiction(dict(row)) for row in rows]
 
@@ -774,7 +786,7 @@ class ContradictionStore:
             return list(self._chains.values())
 
         rows = await self._db.fetch_all(
-            "SELECT * FROM arkham_contradictions.chains ORDER BY created_at DESC"
+            "SELECT * FROM arkham_contradictions.chains WHERE tenant_id = :tenant ORDER BY created_at DESC", {"tenant": self._tenant()}
         )
         return [self._row_to_chain(dict(row)) for row in rows]
 
@@ -814,9 +826,10 @@ class ContradictionStore:
             """
             UPDATE arkham_contradictions.contradictions
             SET analyst_notes = :analyst_notes, updated_at = :updated_at
-            WHERE id = :id
+            WHERE tenant_id = :tenant AND id = :id
             """,
             {
+                "tenant": self._tenant(),
                 "id": contradiction_id,
                 "analyst_notes": json.dumps(contradiction.analyst_notes),
                 "updated_at": contradiction.updated_at.isoformat(),
@@ -865,9 +878,10 @@ class ContradictionStore:
             """
             UPDATE arkham_contradictions.contradictions
             SET status = :status, confirmed_by = :confirmed_by, confirmed_at = :confirmed_at, updated_at = :updated_at
-            WHERE id = :id
+            WHERE tenant_id = :tenant AND id = :id
             """,
             {
+                "tenant": self._tenant(),
                 "id": contradiction_id,
                 "status": status.value,
                 "confirmed_by": contradiction.confirmed_by,
