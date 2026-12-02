@@ -97,6 +97,7 @@ jobs:
           docker compose exec -T -e ARKHAM_TEST_OWNER_PASSWORD app python - restart < .github/tests/casework_smoke.py
 
           npm ci --ignore-scripts --prefix .github/tests/browser
+          export CHROME_PATH=$(command -v google-chrome || command -v chromium || command -v chromium-browser)
           node .github/tests/browser/local_sessions.cjs http://127.0.0.1:8100
 
       - name: Run all backend suites against the installed release candidate

@@ -2,7 +2,7 @@
 
 **Only a single investigator using the [standard launcher](../STARTUP.md) on a trusted computer is supported.** Remote connections are unsafe and unsupported. The launcher requires Docker Engine 28 or newer. Only the browser relay publishes a port, on IPv4 loopback. Retire old proxies, tunnels and forwarding. [Network checks and outbound provider option](local-network.md)
 
-Sign in again after upgrading. Browser sign-ins expire after 15 minutes without user activity and one hour overall by default. Save your work before expiry. API clients must request a new sign-in on expiry. Passive polling does not renew it.
+Sign in again after upgrading. Existing passwords continue to work. New and changed passwords need at least 12 characters. Use **Change password** in the account menu to rotate yours. This requires the current password and ends all sign-ins for that account. New secondary accounts default to Viewer. Browser sign-ins expire after 15 minutes without user activity and one hour overall by default. Save your work before expiry. API clients must request a new sign-in on expiry. Passive polling does not renew it. API clients can signal deliberate user activity with `POST /api/auth/session/activity` until the absolute deadline.
 
 ## Existing accounts and case files
 

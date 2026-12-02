@@ -1,7 +1,9 @@
 # Worker for the candidate only. Use separate volumes for each disposable run.
 start_worker() {
     local prefix=$1 image=$2
-    docker volume create "$prefix-socket" >/dev/null
+    docker volume create --opt type=tmpfs --opt device=tmpfs \
+        --opt o=size=1m,uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec \
+        "$prefix-socket" >/dev/null
     docker run -d --name "$prefix-worker" --network none --read-only --init \
         --cap-drop ALL --security-opt no-new-privileges:true \
         --tmpfs /tmp:rw,nosuid,nodev,noexec,size=512m,mode=1777 \
