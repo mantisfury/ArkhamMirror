@@ -97,7 +97,7 @@ def verify(client, phase):
     created = request(client, "POST", "letters/", 201, json={**LETTER, "title": "Candidate " + phase}).json()
     assert request(client, "GET", "letters/" + created["id"]).json()["title"] == "Candidate " + phase
     asyncio.run(verify_files(state, phase))
-    print("Passed account, retained JWT, case record, quarantined legacy row and writable data volume:", phase)
+    print(f"Passed {phase} with fresh sign-in, prior sign-in rejected, case recovery and writable storage.")
 
 
 def verify_case_workflow(client):
