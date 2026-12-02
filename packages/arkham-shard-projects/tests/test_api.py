@@ -48,7 +48,13 @@ def mock_shard():
 @pytest.fixture
 def client(mock_shard):
     """Mount the router with the same app-state lookup used by Frame."""
-    app = FastAPI()
+    from fastapi import Depends, Request
+    from types import SimpleNamespace
+
+    async def identity(request: Request):
+        request.state.user = SimpleNamespace(id="user-1")
+
+    app = FastAPI(dependencies=[Depends(identity)])
     app.state.projects_shard = mock_shard
     app.include_router(router)
     with TestClient(app) as client:

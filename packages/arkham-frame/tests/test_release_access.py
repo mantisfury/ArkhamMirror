@@ -1,16 +1,13 @@
 """Release regressions for default API policy, operative setup and static serving."""
 
 import asyncio
-import os
 import secrets
 import uuid
 
 import httpx
-import psycopg2
 import pytest
 from fastapi import APIRouter, Depends, FastAPI
-from sqlalchemy import select
-from sqlalchemy.engine import make_url
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from starlette.routing import Route
 
@@ -62,29 +59,6 @@ async def test_reload_uses_the_same_guard_and_keeps_ui_fallback_last(tmp_path):
     router.routes.append(Route("/raw", endpoint=lambda request: None))
     with pytest.raises(ValueError, match="Unsupported API route"):
         mount_shard_router(app, "fixture", router)
-
-
-@pytest.fixture
-def release_db_url():
-    source = os.environ.get("ARKHAM_TEST_DATABASE_URL")
-    if not source:
-        pytest.skip("Set ARKHAM_TEST_DATABASE_URL to run PostgreSQL release checks")
-    db = make_url(source)
-    name = "arkham_access_test_" + uuid.uuid4().hex
-    # A generated empty database keeps each test independent of all casework
-    # and permits us to exercise the real, schema-qualified upgrade SQL.
-    conn = psycopg2.connect(db.set(drivername="postgresql").render_as_string(hide_password=False))
-    conn.autocommit = True
-    try:
-        with conn.cursor() as cur:
-            cur.execute("CREATE DATABASE " + name)
-        try:
-            yield db.set(drivername="postgresql+asyncpg", database=name)
-        finally:
-            with conn.cursor() as cur:
-                cur.execute("DROP DATABASE " + name)
-    finally:
-        conn.close()
 
 
 @pytest.mark.asyncio
@@ -245,6 +219,13 @@ async def test_project_assignment_survives_restart_and_is_scoped(release_db_url,
             assert (await api.get("list?search=case")).json()["items"][0]["document_count"] == 1
             assert (await api.get("options")).json()["total"] == 1
             assert (await api.get(case + "/members")).json() == []
+            await db.execute("CREATE SCHEMA arkham_auth")
+            await db.execute("CREATE TABLE arkham_auth.users (id UUID, tenant_id UUID)")
+            await db.execute("INSERT INTO arkham_auth.users VALUES (?, ?)", [owner, tenant])
+            member = await api.post(case + "/members", json={"user_id": str(owner)})
+            assert member.is_success, member.text
+            assert (await api.get(case)).json()["member_count"] == 1
+            assert (await api.delete(case + "/members/" + str(owner))).is_success
             assert (await api.delete(case + "/documents/" + doc.id)).is_success
             assert (await api.get(case + "/stats")).json()["document_count"] == 0
             assert (await api.post(case + "/documents", json={"document_id": doc.id})).is_success
@@ -264,6 +245,36 @@ async def test_project_assignment_survives_restart_and_is_scoped(release_db_url,
             assert (await api.post(case + "/restore")).is_success
             assert (await api.delete(case)).is_success
             assert (await frame.documents.get_document(doc.id)).project_id is None
+
+            # Existing ownerless cases require an explicit recovery decision.
+            from pathlib import Path
+            from sqlalchemy.exc import DBAPIError
+
+            await db.execute("CREATE TABLE arkham_auth.tenants (id UUID, is_active BOOLEAN)")
+            await db.execute("INSERT INTO arkham_auth.tenants VALUES (?, true)", [tenant])
+            await db.execute("INSERT INTO arkham_frame.projects (id, name) VALUES (?, 'Legacy')", [case])
+            assert (await api.get(case)).status_code == 404
+            script = Path(__file__).resolve().parents[3] / "scripts/recover_project_owner.sql"
+            sql = script.read_text(encoding="utf8")
+            block = sql[sql.index("DO $recover$"):sql.index("COMMIT;")]
+
+            def recover():
+                with db._engine.begin() as conn:
+                    conn.execute(text("SELECT set_config('arkham.recovery_tenant', :v, true)"),
+                                 {"v": str(tenant)})
+                    conn.execute(text("SELECT set_config('arkham.recovery_id', :v, true)"),
+                                 {"v": case})
+                    conn.execute(text(block))
+
+            await db.execute("UPDATE arkham_frame.documents SET project_id=?, tenant_id=? WHERE id=?",
+                             [case, uuid.uuid4(), doc.id])
+            with pytest.raises(DBAPIError, match="document ownership"):
+                recover()
+            assert (await api.get(case)).status_code == 404
+            await db.execute("UPDATE arkham_frame.documents SET tenant_id=? WHERE id=?", [tenant, doc.id])
+            recover()
+            assert (await api.get(case)).json()["document_count"] == 1
+            assert restarted.active_project_id is None
     finally:
         set_current_tenant_id(previous_tenant)
         await db.shutdown()

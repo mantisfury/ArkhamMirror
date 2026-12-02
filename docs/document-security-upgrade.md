@@ -48,3 +48,43 @@ psql -v kind=letter -v record_id=RECORD_ID -v tenant_id=TENANT_UUID -f scripts/r
 Recover a linked local template before its letter or report schedule. The script stops on conflicting ownership or an unresolved local template. For a packet it checks its constituent rows and assigns its unowned contents, shares and versions in the same transaction. Repeating an assignment to the verified owner is safe. A recovered report still requires a newly generated export. Shared Templates and their revisions have a [separate recovery procedure](../packages/arkham-shard-templates/README.md#recover-templates-after-upgrading).
 
 If a letter's original local template was deleted, independently verify the letter and its complete text from another authoritative record. Add `-v reviewed_missing_letter_template=true` for that letter. This preserves the historical template ID. A template that exists with an unknown or conflicting owner still blocks recovery.
+
+## Projects created before organization ownership was recorded
+
+The Projects page, upload pipeline and project selector now share
+`arkham_frame.projects`. A project without a verified organization stays in
+the database and does not appear in the app. The upgrade does not infer
+ownership from names, the active login or the number of organizations.
+Legacy records in separate `public.arkham_projects` and related shard tables,
+if present, remain untouched. Those tables are no longer the source for the
+Projects page.
+
+Back up the database and stop the application and workers. With an operator
+account connected to that database, identify any unassigned Frame projects.
+
+```sql
+SELECT id, name FROM arkham_frame.projects WHERE tenant_id IS NULL;
+SELECT id, name FROM arkham_auth.tenants WHERE is_active;
+```
+
+Independently verify the organization for each project and its associated
+casework, including documents and vector collections. If ownership is unclear,
+leave the records unassigned. To recover one reviewed Frame project, run
+this command from the repository root with the database connection parameters
+you normally use for psql.
+
+```sh
+psql -v record_id=PROJECT_ID -v tenant_id=TENANT_UUID -f scripts/recover_project_owner.sql
+```
+
+This operation assigns one Frame project. It refuses an existing assignment,
+an inactive or missing organization, a conflicting project name, or linked
+documents with missing or different ownership. It never reassigns documents.
+If a project exists only in the old shard tables, create a new project in the
+app and attach only the documents you have independently verified.
+
+After restarting, check the Projects page and explicitly select the case.
+The selection is shared across sessions within the organization. New uploads
+capture that selection at intake. Clearing it leaves future uploads unassigned.
+Existing documents keep their assignments. Projects organize casework within
+the local workspace. They do not restrict access between people.

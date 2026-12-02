@@ -274,7 +274,7 @@ async def create_project(req: Request, request: ProjectCreate):
     project = await shard.create_project(
         name=request.name,
         description=request.description,
-        owner_id=request.owner_id,
+        owner_id=str(req.state.user.id),
         status=request.status,
         settings=request.settings,
         metadata=request.metadata,
@@ -390,7 +390,7 @@ async def add_project_document(req: Request, project_id: str, request: DocumentA
         doc = await shard.add_document(
             project_id=project_id,
             document_id=request.document_id,
-            added_by=request.added_by,
+            added_by=str(req.state.user.id),
         )
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error
@@ -440,6 +440,7 @@ async def add_project_member(req: Request, project_id: str, request: MemberAdd):
             project_id=project_id,
             user_id=request.user_id,
             role=request.role,
+            added_by=str(req.state.user.id),
         )
     except ValueError as error:
         raise HTTPException(status_code=400, detail=str(error)) from error

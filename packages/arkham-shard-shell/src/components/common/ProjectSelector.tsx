@@ -14,6 +14,8 @@ export function ProjectSelector() {
     activeProjectId,
     projects,
     loading,
+    error,
+    projectsError,
     setActiveProject,
   } = useProject();
 
@@ -35,8 +37,7 @@ export function ProjectSelector() {
   }, [isOpen]);
 
   const handleSelect = async (projectId: string | null) => {
-    await setActiveProject(projectId);
-    setIsOpen(false);
+    if (await setActiveProject(projectId)) setIsOpen(false);
   };
 
   return (
@@ -57,10 +58,13 @@ export function ProjectSelector() {
       {isOpen && (
         <div className="project-selector-dropdown">
           <div className="dropdown-header">
-            <span>Select Project</span>
+            <span>Shared project for new uploads</span>
           </div>
 
           <div className="dropdown-options">
+            {(error || projectsError) && (
+              <div role="alert">{(error || projectsError)?.message}</div>
+            )}
             {/* Global option */}
             <button
               className={`dropdown-option ${!activeProjectId ? 'selected' : ''}`}
@@ -69,7 +73,7 @@ export function ProjectSelector() {
               <Icon name="Globe" size={16} />
               <div className="option-content">
                 <span className="option-name">Global (No Project)</span>
-                <span className="option-desc">Use global collections</span>
+                <span className="option-desc">Leave new uploads unassigned</span>
               </div>
               {!activeProjectId && <Icon name="Check" size={16} className="check-icon" />}
             </button>

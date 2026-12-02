@@ -22,6 +22,7 @@ Usage:
 """
 
 import asyncio
+import pytest
 import json
 import os
 import sys
@@ -63,13 +64,13 @@ async def wait_for_job_completion(pool, job_id: str, timeout: float = 30.0) -> d
     while elapsed < timeout:
         async with pool.acquire() as conn:
             row = await conn.fetchrow(
-                "SELECT status, result, error FROM arkham_jobs.jobs WHERE id = $1",
+                "SELECT status, result, last_error AS error FROM arkham_jobs.jobs WHERE id = $1",
                 job_id
             )
-            if row and row["status"] in ["completed", "failed"]:
+            if row and row["status"] in ["completed", "failed", "dead"]:
                 return {
                     "status": row["status"],
-                    "result": json.dumps(row["result"]) if row["result"] else "{}",
+                    "result": row["result"] or "{}",
                     "error": row["error"],
                 }
         await asyncio.sleep(interval)
@@ -97,7 +98,7 @@ async def enqueue_job(pool, pool_name: str, job_id: str, payload: dict, priority
 # Test: LightWorker
 # =============================================================================
 
-async def test_light_worker(pool) -> bool:
+async def probe_light_worker(pool) -> bool:
     """Test LightWorker text processing."""
     print("\n--- Testing LightWorker (cpu-light) ---")
 
@@ -138,7 +139,7 @@ async def test_light_worker(pool) -> bool:
 # Test: NERWorker
 # =============================================================================
 
-async def test_ner_worker(pool) -> bool:
+async def probe_ner_worker(pool) -> bool:
     """Test NERWorker entity extraction."""
     print("\n--- Testing NERWorker (cpu-ner) ---")
 
@@ -186,7 +187,7 @@ async def test_ner_worker(pool) -> bool:
 # Test: EmbedWorker
 # =============================================================================
 
-async def test_embed_worker(pool) -> bool:
+async def probe_embed_worker(pool) -> bool:
     """Test EmbedWorker embedding generation."""
     print("\n--- Testing EmbedWorker (gpu-embed) ---")
 
@@ -225,7 +226,7 @@ async def test_embed_worker(pool) -> bool:
 # Test: ExtractWorker
 # =============================================================================
 
-async def test_extract_worker(pool) -> bool:
+async def probe_extract_worker(pool) -> bool:
     """Test ExtractWorker text extraction."""
     print("\n--- Testing ExtractWorker (cpu-extract) ---")
 
@@ -274,6 +275,15 @@ async def test_extract_worker(pool) -> bool:
 # Main
 # =============================================================================
 
+def get_worker_classes():
+    from arkham_frame.workers import LightWorker
+    from arkham_shard_parse.workers.ner_worker import NERWorker
+    from arkham_shard_embed.workers.embed_worker import EmbedWorker
+    from arkham_shard_ingest.workers.extract_worker import ExtractWorker
+
+    return {"light": LightWorker, "ner": NERWorker, "embed": EmbedWorker, "extract": ExtractWorker}
+
+
 async def run_tests(workers: list[str] = None, with_workers: bool = False):
     """Run integration tests."""
     print("=" * 60)
@@ -293,16 +303,7 @@ async def run_tests(workers: list[str] = None, with_workers: bool = False):
     worker_tasks = []
     if with_workers:
         print("\nSpawning workers...")
-        from arkham_frame.workers import (
-            LightWorker, NERWorker, EmbedWorker, ExtractWorker
-        )
-
-        worker_classes = {
-            "light": LightWorker,
-            "ner": NERWorker,
-            "embed": EmbedWorker,
-            "extract": ExtractWorker,
-        }
+        worker_classes = get_worker_classes()
 
         for name, cls in worker_classes.items():
             if workers and name not in workers:
@@ -320,10 +321,10 @@ async def run_tests(workers: list[str] = None, with_workers: bool = False):
     results = {}
 
     test_map = {
-        "light": test_light_worker,
-        "ner": test_ner_worker,
-        "embed": test_embed_worker,
-        "extract": test_extract_worker,
+        "light": probe_light_worker,
+        "ner": probe_ner_worker,
+        "embed": probe_embed_worker,
+        "extract": probe_extract_worker,
     }
 
     for name, test_fn in test_map.items():
@@ -364,6 +365,41 @@ async def run_tests(workers: list[str] = None, with_workers: bool = False):
     print("=" * 60)
 
     return passed == total
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("name,probe", [
+    ("light", probe_light_worker), ("ner", probe_ner_worker),
+    ("embed", probe_embed_worker), ("extract", probe_extract_worker),
+])
+async def test_worker_queue_roundtrip(name, probe, db_pool, worker_database_url, monkeypatch):
+    """Use the real worker and queue without model downloads in automated tests."""
+    from types import SimpleNamespace
+
+    cls = get_worker_classes()[name]
+    if name == "ner":
+        def nlp(text):
+            entities = [
+                SimpleNamespace(text=t, label_="PERSON", start_char=text.index(t),
+                                end_char=text.index(t) + len(t))
+                for t in ("John Smith", "Tim Cook")
+            ]
+            return SimpleNamespace(ents=entities)
+        monkeypatch.setattr(cls, "_get_nlp", staticmethod(lambda: nlp))
+    elif name == "embed":
+        def encode(text, **kwargs):
+            return SimpleNamespace(tolist=lambda: [float(len(text)), 1.0])
+        monkeypatch.setattr(cls, "_get_model", staticmethod(
+            lambda: (SimpleNamespace(encode=encode), "test-model", 2)
+        ))
+
+    worker = cls(database_url=worker_database_url, worker_id=f"test-{name}")
+    task = asyncio.create_task(worker.run())
+    try:
+        assert await probe(db_pool)
+    finally:
+        worker._shutdown_event.set()
+        await asyncio.wait_for(task, timeout=15)
 
 
 def main():

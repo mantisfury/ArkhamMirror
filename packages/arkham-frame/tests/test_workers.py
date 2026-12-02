@@ -2,7 +2,7 @@
 Integration tests for worker infrastructure.
 
 Requirements:
-    - PostgreSQL running (or DATABASE_URL env var)
+    - PostgreSQL with ARKHAM_TEST_DATABASE_URL and permission to create temporary databases
 
 Run with:
     cd packages/arkham-frame
@@ -20,31 +20,6 @@ from datetime import datetime, timedelta
 # Test configuration
 DATABASE_URL = os.environ.get("DATABASE_URL", "postgresql://postgres:postgres@localhost:5432/arkham")
 TEST_TIMEOUT = 30  # Max seconds for any test
-
-
-@pytest_asyncio.fixture
-async def db_pool():
-    """Get async PostgreSQL connection pool."""
-    import asyncpg
-
-    try:
-        pool = await asyncpg.create_pool(DATABASE_URL, min_size=1, max_size=5)
-    except Exception as e:
-        pytest.skip(f"PostgreSQL not available: {e}")
-        return
-
-    yield pool
-
-    # Cleanup test jobs
-    async with pool.acquire() as conn:
-        await conn.execute(
-            "DELETE FROM arkham_jobs.jobs WHERE id LIKE 'test-%'"
-        )
-        await conn.execute(
-            "DELETE FROM arkham_jobs.workers WHERE id LIKE 'test-%'"
-        )
-
-    await pool.close()
 
 
 async def wait_for_worker_registration(pool, worker_id: str, timeout: float = 2.0) -> bool:
@@ -83,13 +58,13 @@ class TestWorkerLifecycle:
     """Test worker start/stop/register/deregister."""
 
     @pytest.mark.asyncio
-    async def test_worker_registers_on_start(self, db_pool):
+    async def test_worker_registers_on_start(self, db_pool, worker_database_url):
         """Worker should register in database when started."""
         await cleanup_test_queues(db_pool)
 
         from arkham_frame.workers import EchoWorker
 
-        worker = EchoWorker(database_url=DATABASE_URL, worker_id="test-lifecycle-1")
+        worker = EchoWorker(database_url=worker_database_url, worker_id="test-lifecycle-1")
         worker.idle_timeout = 5.0  # Short timeout for test
 
         # Start worker in background
@@ -115,13 +90,13 @@ class TestWorkerLifecycle:
         await cleanup_test_queues(db_pool)
 
     @pytest.mark.asyncio
-    async def test_worker_heartbeat(self, db_pool):
+    async def test_worker_heartbeat(self, db_pool, worker_database_url):
         """Worker should send heartbeats."""
         await cleanup_test_queues(db_pool)
 
         from arkham_frame.workers import EchoWorker
 
-        worker = EchoWorker(database_url=DATABASE_URL, worker_id="test-heartbeat-1")
+        worker = EchoWorker(database_url=worker_database_url, worker_id="test-heartbeat-1")
         worker.idle_timeout = 10.0
         worker.heartbeat_interval = 0.5  # Fast heartbeat for test
 
@@ -159,13 +134,13 @@ class TestWorkerLifecycle:
         await cleanup_test_queues(db_pool)
 
     @pytest.mark.asyncio
-    async def test_worker_deregisters_on_stop(self, db_pool):
+    async def test_worker_deregisters_on_stop(self, db_pool, worker_database_url):
         """Worker should deregister when stopped."""
         await cleanup_test_queues(db_pool)
 
         from arkham_frame.workers import EchoWorker
 
-        worker = EchoWorker(database_url=DATABASE_URL, worker_id="test-dereg-1")
+        worker = EchoWorker(database_url=worker_database_url, worker_id="test-dereg-1")
         worker.idle_timeout = 10.0
 
         task = asyncio.create_task(worker.run())
@@ -205,7 +180,7 @@ class TestJobProcessing:
     """Test job processing with EchoWorker."""
 
     @pytest.mark.asyncio
-    async def test_worker_processes_job(self, db_pool):
+    async def test_worker_processes_job(self, db_pool, worker_database_url):
         """Worker should pick up and complete a job."""
         await cleanup_test_queues(db_pool)
 
@@ -221,7 +196,7 @@ class TestJobProcessing:
             """, job_id, "cpu-light", json.dumps({"message": "Hello!", "delay": 0.1}), 1)
 
         # Start worker
-        worker = EchoWorker(database_url=DATABASE_URL, worker_id="test-process-1")
+        worker = EchoWorker(database_url=worker_database_url, worker_id="test-process-1")
         worker.idle_timeout = 3.0
         worker.poll_interval = 0.2
 
@@ -259,7 +234,7 @@ class TestJobProcessing:
         await cleanup_test_queues(db_pool)
 
     @pytest.mark.asyncio
-    async def test_worker_processes_multiple_jobs(self, db_pool):
+    async def test_worker_processes_multiple_jobs(self, db_pool, worker_database_url):
         """Worker should process multiple jobs sequentially."""
         await cleanup_test_queues(db_pool)
 
@@ -276,7 +251,7 @@ class TestJobProcessing:
                 """, job_id, "cpu-light", json.dumps({"message": f"Job {job_id}", "delay": 0.05}), 1)
 
         # Start worker
-        worker = EchoWorker(database_url=DATABASE_URL, worker_id="test-multi-1")
+        worker = EchoWorker(database_url=worker_database_url, worker_id="test-multi-1")
         worker.idle_timeout = 5.0
         worker.poll_interval = 0.1
 
@@ -323,7 +298,7 @@ class TestFailureHandling:
     """Test job failure and retry logic."""
 
     @pytest.mark.asyncio
-    async def test_failed_job_retries(self, db_pool):
+    async def test_failed_job_retries(self, db_pool, worker_database_url):
         """Failed job should be retried up to max_retries."""
         await cleanup_test_queues(db_pool)
 
@@ -339,7 +314,7 @@ class TestFailureHandling:
             """, job_id, "cpu-light", json.dumps({"fail_after": 0.05}), 1)
 
         # Start worker (max_retries=2)
-        worker = FailWorker(database_url=DATABASE_URL, worker_id="test-fail-worker-1")
+        worker = FailWorker(database_url=worker_database_url, worker_id="test-fail-worker-1")
         worker.idle_timeout = 5.0
         worker.poll_interval = 0.1
         worker.max_retries = 2
@@ -353,7 +328,7 @@ class TestFailureHandling:
                     "SELECT status FROM arkham_jobs.jobs WHERE id = $1",
                     job_id
                 )
-                if row and row["status"] == "failed":
+                if row and row["status"] == "dead":
                     break
             await asyncio.sleep(0.2)
 
@@ -363,7 +338,10 @@ class TestFailureHandling:
                 "SELECT status FROM arkham_jobs.jobs WHERE id = $1",
                 job_id
             )
-            assert row["status"] == "failed", "Job should be marked as failed after retries"
+            assert row["status"] == "dead", "Job should be dead-lettered after retries"
+            assert await conn.fetchval(
+                "SELECT retry_count FROM arkham_jobs.dead_letters WHERE job_id=$1", job_id
+            ) == 3
 
         # Worker should still be alive
         assert worker._metrics.jobs_failed >= 1
@@ -374,7 +352,7 @@ class TestFailureHandling:
         await cleanup_test_queues(db_pool)
 
     @pytest.mark.asyncio
-    async def test_worker_survives_job_failure(self, db_pool):
+    async def test_worker_survives_job_failure(self, db_pool, worker_database_url):
         """Worker should continue processing after a job fails."""
         await cleanup_test_queues(db_pool)
 
@@ -399,11 +377,11 @@ class TestFailureHandling:
         async with db_pool.acquire() as conn:
             for i, job_id in enumerate(["test-failonce-1", "test-failonce-2"]):
                 await conn.execute("""
-                    INSERT INTO arkham_jobs.jobs (id, pool, payload, priority, status)
-                    VALUES ($1, $2, $3, $4, 'pending')
+                    INSERT INTO arkham_jobs.jobs (id, pool, payload, priority, status, max_retries)
+                    VALUES ($1, $2, $3, $4, 'pending', 0)
                 """, job_id, "cpu-light", json.dumps({"num": i}), i + 1)
 
-        worker = FailOnceWorker(database_url=DATABASE_URL, worker_id="test-failonce-worker")
+        worker = FailOnceWorker(database_url=worker_database_url, worker_id="test-failonce-worker")
         worker.idle_timeout = 10.0
         worker.poll_interval = 0.1
         worker.max_retries = 0  # Don't retry for this test
@@ -449,7 +427,7 @@ class TestStuckDetection:
     """Test stuck worker detection and handling."""
 
     @pytest.mark.asyncio
-    async def test_job_timeout(self, db_pool):
+    async def test_job_timeout(self, db_pool, worker_database_url):
         """Job exceeding timeout should fail and be requeued."""
         await cleanup_test_queues(db_pool)
 
@@ -465,7 +443,7 @@ class TestStuckDetection:
             """, job_id, "cpu-heavy", json.dumps({"sleep": 30}), 1)
 
         # Worker with short timeout
-        worker = SlowWorker(database_url=DATABASE_URL, worker_id="test-slow-worker-1")
+        worker = SlowWorker(database_url=worker_database_url, worker_id="test-slow-worker-1")
         worker.job_timeout = 0.5  # 0.5 second timeout
         worker.idle_timeout = 10.0
         worker.poll_interval = 0.1
@@ -483,17 +461,17 @@ class TestStuckDetection:
                     "SELECT status FROM arkham_jobs.jobs WHERE id = $1",
                     job_id
                 )
-                if row and row["status"] in ["pending", "failed"]:
+                if row and row["status"] == "dead":
                     break
             await asyncio.sleep(0.1)
 
-        # Job should be requeued or failed
+        # Job should reach the dead-letter queue
         async with db_pool.acquire() as conn:
             row = await conn.fetchrow(
                 "SELECT status FROM arkham_jobs.jobs WHERE id = $1",
                 job_id
             )
-            assert row["status"] in ["pending", "failed"], f"Job should be requeued or failed, got {row['status']}"
+            assert row["status"] == "dead", f"Job should reach the dead-letter queue, got {row['status']}"
 
         # Worker should have recorded the failure
         assert worker._metrics.jobs_failed >= 1
@@ -512,7 +490,7 @@ class TestWorkerRegistry:
     """Test WorkerRegistry functionality."""
 
     @pytest.mark.asyncio
-    async def test_registry_discovers_workers(self, db_pool):
+    async def test_registry_discovers_workers(self, db_pool, worker_database_url):
         """Registry should discover running workers."""
         await cleanup_test_queues(db_pool)
 
@@ -522,7 +500,7 @@ class TestWorkerRegistry:
         workers = []
         tasks = []
         for i in range(3):
-            worker = EchoWorker(database_url=DATABASE_URL, worker_id=f"test-reg-{i}")
+            worker = EchoWorker(database_url=worker_database_url, worker_id=f"test-reg-{i}")
             worker.idle_timeout = 10.0
             workers.append(worker)
             tasks.append(asyncio.create_task(worker.run()))
@@ -533,7 +511,7 @@ class TestWorkerRegistry:
             assert registered, f"Worker {worker.worker_id} should register"
 
         # Query registry
-        registry = WorkerRegistry(database_url=DATABASE_URL)
+        registry = WorkerRegistry(database_url=worker_database_url)
         await registry.connect(db_pool)
 
         all_workers = await registry.get_all_workers()
@@ -554,7 +532,7 @@ class TestWorkerRegistry:
         await cleanup_test_queues(db_pool)
 
     @pytest.mark.asyncio
-    async def test_registry_detects_dead_workers(self, db_pool):
+    async def test_registry_detects_dead_workers(self, db_pool, worker_database_url):
         """Registry should detect workers that stopped heartbeating."""
         await cleanup_test_queues(db_pool)
 
@@ -570,7 +548,7 @@ class TestWorkerRegistry:
                 VALUES ($1, $2, $3, $4, $5, $6, $7)
             """, worker_id, "cpu-light", "DeadWorker", "processing", 99999, old_time, old_time)
 
-        registry = WorkerRegistry(database_url=DATABASE_URL)
+        registry = WorkerRegistry(database_url=worker_database_url)
         await registry.connect(db_pool)
 
         # Check stuck detection

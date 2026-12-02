@@ -6,7 +6,7 @@ import { authenticatedFetch } from '../utils/api';
  * The current selection is shared by the organization.
  */
 
-import { createContext, useContext, useState, useCallback, ReactNode } from 'react';
+import { createContext, useContext, useState, useEffect, useCallback, ReactNode } from 'react';
 import { useAuth } from './AuthContext';
 import { useShell } from './ShellContext';
 import { useFetch } from '../hooks/useFetch';
@@ -88,6 +88,17 @@ function UserProjects({ children }: { children: ReactNode }) {
     error: projectsError,
     refetch: refreshProjects,
   } = useFetch<ProjectsListResponse>(enabled ? '/api/projects/options' : null);
+
+  // A different tab can change the installation-wide selection.
+  useEffect(() => {
+    if (!enabled) return;
+    const refresh = () => {
+      refreshActiveProject();
+      refreshProjects();
+    };
+    window.addEventListener('focus', refresh);
+    return () => window.removeEventListener('focus', refresh);
+  }, [enabled, refreshActiveProject, refreshProjects]);
 
   // Set active project
   const setActiveProject = useCallback(async (projectId: string | null): Promise<boolean> => {
