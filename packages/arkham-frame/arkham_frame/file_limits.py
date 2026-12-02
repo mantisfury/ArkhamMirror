@@ -22,6 +22,10 @@ def copy_limited(source: BinaryIO, destination: BinaryIO, limit: int) -> int:
 
 def open_raster(source):
     """Open one supported raster and check dimensions before a decoder allocates pixels."""
+    from .file_worker import required
+    if required():
+        raise ValueError("Raster decoding is restricted to the isolated file worker")
+
     from PIL import Image
 
     image = Image.open(source, formats=("PNG", "JPEG", "TIFF", "BMP", "WEBP", "GIF", "PPM"))

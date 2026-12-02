@@ -27,6 +27,12 @@ def executable():
 
 
 def recognize(image_source, language="en", *, detection_only=False):
+    from arkham_frame.file_worker import required, process_file
+    if required():
+        from arkham_frame.file_results import OCRPage
+        data = process_file("ocr-page", image_source, language=language, det_only=detection_only)
+        return OCRPage.model_validate(data).model_dump()
+
     binary = executable()
     if binary is None:
         raise RuntimeError("Install Tesseract OCR and the required local language data")

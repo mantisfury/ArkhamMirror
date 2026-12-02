@@ -1,5 +1,6 @@
 """File intake and job management."""
 
+import asyncio
 import hashlib
 import logging
 import os
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 import aiofiles
+from arkham_frame.file_worker import required
 from arkham_frame.file_limits import open_raster, CHUNK_SIZE, SizeLimitExceeded
 from arkham_frame.middleware.tenant import get_current_tenant_id
 
@@ -216,13 +218,25 @@ class IntakeManager:
         # Early validation: reject corrupt/invalid files before processing
         try:
             self._validate_file(temp_file, extension)
+            if required():
+                try:
+                    file_info = await asyncio.to_thread(self.file_classifier.classify, temp_file)
+                except ValueError as exc:
+                    raise ValidationError(str(exc)) from exc
+                if file_info.category == FileCategory.ARCHIVE:
+                    raise ValidationError("Archives are disabled. Submit individual files.")
+                if file_info.category == FileCategory.IMAGE and effective_ocr_mode == "qwen_only":
+                    raise ValidationError("Docker image intake supports local Tesseract OCR only")
+            else:
+                file_info = self.file_classifier.classify(temp_file)
         except ValidationError as e:
             temp_file.unlink(missing_ok=True)
             logger.warning(f"Validation failed for {filename}: {e}")
             raise
+        except BaseException:
+            temp_file.unlink(missing_ok=True)
+            raise
 
-        # Classify file
-        file_info = self.file_classifier.classify(temp_file)
         file_info.original_name = filename
         file_info.checksum = file_hash
 
@@ -239,7 +253,11 @@ class IntakeManager:
         )
 
         # Quality classification for images
-        if file_info.category == FileCategory.IMAGE:
+        if file_info.category == FileCategory.IMAGE and required():
+            # The OCR queue uses isolated Tesseract. No native image quality
+            # classifier, resizer or cloud escalation in the app container.
+            job.worker_route = ["gpu-paddle"]
+        elif file_info.category == FileCategory.IMAGE:
             job.quality_score = self.image_classifier.classify(temp_file)
             if effective_ocr_mode == "auto" and not os.environ.get("VLM_ENDPOINT"):
                 effective_ocr_mode = "paddle_only"
@@ -520,6 +538,10 @@ class IntakeManager:
             raise ValidationError(
                 f"File too large ({size / (1024*1024):.1f}MB). Maximum is {max_mb:.0f}MB."
             )
+
+        # Format validation happens with classification in the file worker.
+        if required():
+            return
 
         # Format-specific validation
         ext = extension.lower()

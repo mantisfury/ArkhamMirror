@@ -169,11 +169,13 @@ COPY migrations/*.sql /app/migrations/
 
 # Copy entrypoint script and fix line endings (Windows CRLF -> Unix LF)
 COPY docker/entrypoint.sh /entrypoint.sh
+COPY docker/loopback.py /app/loopback.py
 RUN sed -i 's/\r$//' /entrypoint.sh && chmod +x /entrypoint.sh
 
 RUN groupadd --gid 10001 arkham && useradd --uid 10001 --gid 10001 --create-home arkham \
+    && install -d -m 0700 -o arkham -g arkham /run/arkham-worker \
     && chown -R arkham:arkham /app/data_silo
-ENV HOME=/home/arkham DATA_SILO_PATH=/app/data_silo
+ENV HOME=/home/arkham DATA_SILO_PATH=/app/data_silo ARKHAM_FILE_WORKER=required
 USER 10001:10001
 
 # Environment configuration

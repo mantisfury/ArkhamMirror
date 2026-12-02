@@ -132,6 +132,10 @@ class ArchiveWorker(BaseWorker):
             FileNotFoundError: If file doesn't exist
             Exception: For other processing errors
         """
+        from arkham_frame.file_worker import required
+
+        if required():
+            raise ValueError("Archives are disabled. Submit individual files.")
         operation = payload.get("operation")
 
         if not operation:

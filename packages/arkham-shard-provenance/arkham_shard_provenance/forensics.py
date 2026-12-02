@@ -100,6 +100,13 @@ class MetadataForensicAnalyzer:
         Returns:
             ExifData with extracted fields
         """
+        from pydantic import TypeAdapter
+        from arkham_frame.file_worker import required, process_file
+
+        if required():
+            data = process_file("provenance", file_path, kind="exif")
+            return TypeAdapter(ExifData).validate_python(data)
+
         exif = ExifData()
 
         try:
@@ -239,6 +246,13 @@ class MetadataForensicAnalyzer:
         Returns:
             PdfMetadata with extracted fields
         """
+        from pydantic import TypeAdapter
+        from arkham_frame.file_worker import required, process_file
+
+        if required():
+            data = process_file("provenance", file_path, kind="pdf")
+            return TypeAdapter(PdfMetadata).validate_python(data)
+
         pdf = PdfMetadata()
 
         try:
@@ -308,6 +322,13 @@ class MetadataForensicAnalyzer:
         Returns:
             OfficeMetadata with extracted fields
         """
+        from pydantic import TypeAdapter
+        from arkham_frame.file_worker import required, process_file
+
+        if required():
+            data = process_file("provenance", file_path, kind="office")
+            return TypeAdapter(OfficeMetadata).validate_python(data)
+
         office = OfficeMetadata()
 
         # Try python-docx for Word documents

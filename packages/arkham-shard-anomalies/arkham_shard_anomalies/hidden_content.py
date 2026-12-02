@@ -152,6 +152,14 @@ class HiddenContentDetector:
         Returns:
             LSB analysis results with suspicion flag, or None if analysis fails
         """
+        from dataclasses import asdict
+        from pydantic import TypeAdapter
+        from arkham_frame.file_worker import required, process_file
+
+        if required():
+            data = process_file("hidden", image_path, kind="lsb", config=asdict(self.config))
+            return TypeAdapter(LSBAnalysisResult).validate_python(data) if data else None
+
         try:
             from PIL import Image
         except ImportError:
@@ -233,6 +241,13 @@ class HiddenContentDetector:
         Returns:
             Tuple of (is_mismatch, expected_mime, actual_mime)
         """
+        from pydantic import TypeAdapter
+        from arkham_frame.file_worker import required, process_file
+
+        if required():
+            data = process_file("hidden", file_path, kind="mismatch", extension=claimed_extension)
+            return TypeAdapter(tuple[bool, str, str]).validate_python(data["result"])
+
         magic = self._get_magic()
         if not magic:
             return False, "unknown", "unknown"
@@ -314,6 +329,13 @@ class HiddenContentDetector:
         Returns:
             Dict with histogram analysis results, or None if fails
         """
+        from arkham_frame.file_results import Histogram
+        from arkham_frame.file_worker import required, process_file
+
+        if required():
+            data = process_file("hidden", image_path, kind="histogram")
+            return Histogram.model_validate(data).model_dump() if data else None
+
         try:
             from PIL import Image
         except ImportError:

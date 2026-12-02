@@ -57,6 +57,16 @@ class ELAAnalyzer:
         Returns:
             Dict with ELA image, interpretation, and caveats
         """
+        import asyncio
+        from arkham_frame.file_results import ELA
+        from arkham_frame.file_worker import required, process_file
+
+        if required():
+            reply = await asyncio.to_thread(process_file, "ela", file_path, quality=quality, scale=scale)
+            if not reply.get("success"):
+                return {"success": False, "error": "The worker could not analyze this image"}
+            return ELA.model_validate(reply).model_dump()
+
         try:
             # Load original image
             with open_raster(file_path) as original:

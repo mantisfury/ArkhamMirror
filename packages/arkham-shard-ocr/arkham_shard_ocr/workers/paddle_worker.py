@@ -141,7 +141,8 @@ class PaddleWorker(BaseWorker):
 
         # Get engine
         ocr_engine = None
-        if payload.get("engine") != "tesseract":
+        from arkham_frame.file_worker import required
+        if not required() and payload.get("engine") != "tesseract":
             try:
                 ocr_engine = self._get_engine(lang=lang, use_angle_cls=use_angle_cls)
             except ImportError:

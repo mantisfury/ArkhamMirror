@@ -1241,13 +1241,16 @@ async def scan_hidden_content(
     mime_type = doc_row.get("mime_type", "")
 
     # Configure detector if custom config provided
-    if body.config:
-        config = HiddenContentConfig(**body.config)
-        shard.hidden_detector.config = config
+    import asyncio
+    from .hidden_content import HiddenContentDetector
+
+    detector = (HiddenContentDetector(HiddenContentConfig(**body.config))
+                if body.config else shard.hidden_detector)
 
     # Perform scan (use storage_path for file path reference)
     file_path = storage_path or storage_id
-    scan_result = shard.hidden_detector.full_scan(
+    scan_result = await asyncio.to_thread(
+        detector.full_scan,
         doc_id=body.doc_id,
         file_path=file_path,
         file_data=file_data,

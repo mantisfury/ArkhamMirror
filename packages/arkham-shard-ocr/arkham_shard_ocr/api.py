@@ -92,7 +92,8 @@ async def health():
     paddle_available = False
     qwen_available = False
 
-    if _shard and _shard._frame:
+    from arkham_frame.file_worker import required
+    if not required() and _shard and _shard._frame:
         worker_service = _shard._frame.get_service("workers")
         if worker_service:
             # Check if workers are registered for each pool

@@ -80,6 +80,19 @@ class FileTypeClassifier:
         stat = path.stat()
         extension = path.suffix.lower()
 
+        from arkham_frame.file_results import Classification
+        from arkham_frame.file_worker import required, process_file, WorkerError
+
+        if required():
+            reply = process_file("classify", path)
+            try:
+                details = Classification.model_validate(reply)
+            except ValueError:
+                raise WorkerError("Invalid classification result") from None
+            return FileInfo(path=path, original_name=path.name, size_bytes=stat.st_size,
+                            category=self._get_category(extension, details.mime_type),
+                            extension=extension, **details.model_dump())
+
         # MIME type detection
         mime_type = self._detect_mime(path)
 

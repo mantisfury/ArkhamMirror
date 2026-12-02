@@ -203,6 +203,11 @@ class OCRShard(ArkhamShard):
 
     def _select_engine(self, requested):
         engine = requested or self._default_engine
+        from arkham_frame.file_worker import required
+        if required() and engine == "qwen":
+            raise ValueError("Docker supports isolated Tesseract OCR only")
+        if required() and engine == "paddle":
+            return "tesseract"
         if engine == "paddle" and find_spec("paddleocr") is None:
             return "tesseract"
         if engine not in {"tesseract", "paddle", "qwen"}:
@@ -476,6 +481,33 @@ class OCRShard(ArkhamShard):
             OCR results dict
         """
         import tempfile
+        from arkham_frame.file_worker import required, process_file
+        if required():
+            from arkham_frame.file_results import Scans
+            if self._select_engine(engine) != "tesseract":
+                raise ValueError("Docker supports isolated Tesseract OCR only")
+            count = None if native_pages is None else len(native_pages)
+            scans = [i for i, page in enumerate(native_pages or []) if not page.strip()]
+            if len(scans) > 100:
+                raise ValueError("PDF OCR supports up to 100 scanned pages per document")
+            async with self._pdf_render_slots:
+                reply = await asyncio.to_thread(
+                    process_file, "ocr-pdf", pdf_path, count=count, scans=scans, language=language
+                )
+            pages = Scans.model_validate(reply).model_dump(exclude_none=True)["pages"]
+            if (count is None and len(pages) > 100) or (count is not None and len(pages) != count):
+                raise ValueError("PDF page counts disagree")
+            for i, page in enumerate(pages):
+                if page["page"] != i + 1:
+                    raise ValueError("Invalid OCR page order")
+                if native_pages and native_pages[i].strip():
+                    pages[i] = {"page": i + 1, "text": native_pages[i]}
+            return {
+                "document_id": document_id, "engine": "tesseract", "status": "completed",
+                "pages_processed": len(pages), "total_pages": len(pages),
+                "total_text": "\n\n".join(p["text"] for p in pages), "page_results": pages,
+            }
+
         from pdf2image import convert_from_path, pdfinfo_from_path
 
         # Render at most one bounded page at a time. Private paths are generated

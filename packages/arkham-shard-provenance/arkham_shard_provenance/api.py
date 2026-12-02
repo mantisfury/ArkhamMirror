@@ -1166,7 +1166,9 @@ async def scan_forensics(
 
     # Perform forensic scan (use storage_path for file path reference)
     file_path = storage_path or storage_id
-    scan_result = shard.forensic_analyzer.full_scan(
+    import asyncio
+    scan_result = await asyncio.to_thread(
+        shard.forensic_analyzer.full_scan,
         doc_id=body.doc_id,
         file_path=file_path,
         file_data=file_data,
