@@ -171,6 +171,8 @@ async def ocr_document(request: OCRRequest):
             char_count=len(text),
             word_count=len(text.split()) if text else 0,
         )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Document unavailable") from exc
     except Exception as e:
         logger.error(f"OCR document failed: {e}")
         return OCRResponse(success=False, error=str(e))

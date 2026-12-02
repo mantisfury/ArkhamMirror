@@ -576,16 +576,6 @@ class OCRShard(ArkhamShard):
         Returns:
             Combined OCR results for all pages
         """
-        # Emit start event
-        event_bus = self._frame.get_service("events")
-        if event_bus:
-            await event_bus.emit(
-                "ocr.document.started",
-                {"document_id": document_id, "engine": engine or self._default_engine},
-                source="ocr-shard",
-            )
-
-        # Get document pages from documents service
         doc_service = self._frame.get_service("documents")
         if not doc_service:
             raise RuntimeError("Documents service not available")
@@ -596,6 +586,15 @@ class OCRShard(ArkhamShard):
             {"id": document_id, "owner": str(self.get_tenant_id())},
         ):
             raise FileNotFoundError("Document unavailable")
+
+        # Only publish an OCR job after verifying ownership of the document.
+        event_bus = self._frame.get_service("events")
+        if event_bus:
+            await event_bus.emit(
+                "ocr.document.started",
+                {"document_id": document_id, "engine": engine or self._default_engine},
+                source="ocr-shard",
+            )
 
         # Get pages for document (returns Page objects with image_path)
         pages = await doc_service.get_document_pages(document_id)
