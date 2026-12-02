@@ -83,14 +83,14 @@ def test_tenants_are_isolated_across_templates_versions_and_statistics(client, u
 
 @pytest.mark.parametrize("content", [
     "{{ items.append('extra') }}",
-    "{% for item in items %}{{ loop._length }}{% endfor %}",
+    "{% for item in items %}{{ loop|attr(field) }}{% endfor %}",
 ])
 def test_sandbox_for_saved_preview_render_and_restore(client, shard, content):
     assert isinstance(shard._jinja_env, ImmutableSandboxedEnvironment)
     template = new_template(client, content)
     path = BASE + "/" + template
     version = client.get(path + "/versions").json()[0]["id"]
-    data = {"name": "Ada", "items": ["one"]}
+    data = {"name": "Ada", "items": ["one"], "field": "_length"}
     compatible = "{% if items %}{% for item in items %}{{ item|upper }}{% endfor %}{% endif %}"
     assert client.put(path, json={"content": compatible}).status_code == 200
     assert client.post(path + "/render", json={"data": data}).json()["rendered_content"] == "ONE"
@@ -99,6 +99,58 @@ def test_sandbox_for_saved_preview_render_and_restore(client, shard, content):
         response = client.post(path + action, json=body)
         assert response.status_code == 400
         assert response.json()["detail"] == "This template uses a restricted operation."
+
+
+@pytest.mark.parametrize("content", [
+    "{% for item in items %}{{ loop._length }}{% endfor %}",
+    "{% if show %}{{ item|attr('_note') }}{% endif %}",
+])
+def test_rejected_source_does_not_create_or_change_any_version(client, content):
+    path = BASE + "/" + new_template(client)
+    before = client.get(path).json()
+    versions = client.get(path + "/versions").json()
+    body = {"name": "Changed", "template_type": "LETTER", "content": content}
+    for response in (client.post(BASE + "/", json=body), client.put(path, json=body)):
+        assert response.status_code == 400
+        assert response.json()["detail"] == "This template uses a restricted operation."
+    assert client.get(BASE + "/count").json()["count"] == 1
+    assert client.get(path).json() == before
+    assert client.get(path + "/versions").json() == versions
+
+
+def test_legacy_restricted_source_is_preserved_and_can_be_repaired(client, shard):
+    template = new_template(client)
+    path = BASE + "/" + template
+    version = client.get(path + "/versions").json()[0]["id"]
+    content = "{% for item in items %}{{ loop._length }}{% endfor %}"
+    # Simulate rows written before source validation was introduced.
+    asyncio.run(shard._db.execute(
+        "UPDATE arkham_templates SET content = :content WHERE id = :id",
+        {"content": content, "id": template},
+    ))
+    asyncio.run(shard._db.execute(
+        "UPDATE arkham_template_versions SET content = :content WHERE id = :id",
+        {"content": content, "id": version},
+    ))
+    assert client.post(path + "/deactivate").status_code == 200
+    before = client.get(path).json()
+    for action, body in [("/activate", {}), ("/versions", {}), ("/render", {"data": {}}), ("/preview", {})]:
+        response = client.post(path + action, json=body)
+        assert response.status_code == 400
+        assert response.json()["detail"] == "This template uses a restricted operation."
+    assert client.put(path, json={"is_active": True}).status_code == 400
+    assert client.get(path).json() == before
+    assert len(client.get(path + "/versions").json()) == 1
+
+    repaired = client.put(path, json={"content": "{{ item['_label']|upper }}", "is_active": True})
+    assert repaired.status_code == 200
+    versions = client.get(path + "/versions").json()
+    assert client.post(path + "/restore/" + version).status_code == 400
+    assert client.get(path).json() == repaired.json()
+    assert client.get(path + "/versions").json() == versions
+    assert client.get(path + "/versions/" + version).json()["content"] == content
+    rendered = client.post(path + "/render", json={"data": {"item": {"_label": "case"}}})
+    assert rendered.json()["rendered_content"] == "CASE"
 
 
 def test_non_json_values_stay_outside_the_renderer(client, shard):

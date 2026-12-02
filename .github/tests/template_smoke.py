@@ -55,12 +55,17 @@ def check_install(port):
 
     call("GET", templates, expected=401)
     call("POST", templates, sample, token=tokens["viewer"], expected=403)
+    blocked_source = "{% for item in items %}{{ loop._length }}{% endfor %}"
+    error = call("POST", templates, {**sample, "content": blocked_source}, token=admin, expected=400)
+    assert error["detail"] == "This template uses a restricted operation."
     values = {"recipient": "Casework Team"}
     for kind, consumer in (("REPORT", "reports"), ("LETTER", "letters")):
         template = call("POST", templates, {**sample, "template_type": kind}, token=tokens["analyst"], expected=201)
         path = templates + template["id"]
-        call("GET", path, token=tokens["viewer"])
-        assert call("GET", path + "/versions", token=admin)
+        error = call("PUT", path, {"content": blocked_source}, token=tokens["analyst"], expected=400)
+        assert error["detail"] == "This template uses a restricted operation."
+        assert call("GET", path, token=tokens["viewer"])["content"] == sample["content"]
+        assert len(call("GET", path + "/versions", token=admin)) == 1
         call("POST", path + "/render", {"data": values}, expected=401)
         call("POST", path + "/preview", values, token=tokens["viewer"], expected=403)
         preview = call("POST", path + "/preview", values, token=tokens["analyst"])
@@ -83,7 +88,7 @@ def check_install(port):
     for action, body in (("render", {"data": {"items": []}}), ("preview", {"items": []})):
         error = call("POST", templates + restricted["id"] + "/" + action, body, token=admin, expected=400)
         assert error["detail"] == "This template uses a restricted operation."
-    print("Passed fresh setup, local logins, template permissions, sandbox, preview, report and letter generation.")
+    print("Passed fresh setup, local logins, template permissions, source validation, sandbox, preview, report and letter generation.")
 
 
 if __name__ == "__main__":

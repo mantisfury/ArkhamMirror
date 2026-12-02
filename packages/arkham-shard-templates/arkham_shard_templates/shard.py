@@ -13,8 +13,9 @@ from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
 from jinja2 import TemplateError, TemplateSyntaxError, meta
-from jinja2.sandbox import ImmutableSandboxedEnvironment, SecurityError
+from jinja2.sandbox import SecurityError
 from arkham_frame import ArkhamShard
+from arkham_frame.template_sandbox import TemplateEnvironment
 
 from .models import (
     OutputFormat,
@@ -51,10 +52,8 @@ def _parse_json_field(value: Any, default: Any = None) -> Any:
     return default if default is not None else []
 
 
-class _TemplateEnvironment(ImmutableSandboxedEnvironment):
-    def unsafe_undefined(self, obj, attribute):
-        # Denied attributes should produce a clear error, even when printed directly.
-        raise SecurityError("This template uses a restricted operation.")
+class TemplateSourceError(ValueError):
+    """A template source validation error that can be shown to its author."""
 
 
 class TemplatesShard(ArkhamShard):
@@ -110,7 +109,7 @@ class TemplatesShard(ArkhamShard):
             logger.info("Storage service not available - export features limited")
 
         # Initialize Jinja2 environment
-        self._jinja_env = _TemplateEnvironment(
+        self._jinja_env = TemplateEnvironment(
             autoescape=True,  # Security: auto-escape by default
             trim_blocks=True,
             lstrip_blocks=True,
@@ -142,6 +141,17 @@ class TemplatesShard(ArkhamShard):
 
     # === Template CRUD ===
 
+    def _validate_content(self, content: str) -> None:
+        """Check source before writing the template or its version history."""
+        if not content:
+            raise TemplateSourceError("Template content is required.")
+        try:
+            self._jinja_env.validate_source(content)
+        except SecurityError as exc:
+            raise TemplateSourceError("This template uses a restricted operation.") from exc
+        except TemplateSyntaxError as exc:
+            raise TemplateSourceError(f"Invalid template syntax: {exc}") from exc
+
     async def create_template(
         self,
         template_data: TemplateCreate,
@@ -160,11 +170,7 @@ class TemplatesShard(ArkhamShard):
         if not self._db:
             raise RuntimeError("Shard not initialized")
 
-        # Validate template syntax
-        try:
-            self._jinja_env.from_string(template_data.content)
-        except TemplateSyntaxError as e:
-            raise ValueError(f"Invalid template syntax: {e}")
+        self._validate_content(template_data.content)
 
         # Auto-detect placeholders if not provided
         if not template_data.placeholders:
@@ -336,6 +342,8 @@ class TemplatesShard(ArkhamShard):
 
         # Apply updates
         update_dict = update_data.model_dump(exclude_unset=True)
+        if "content" in update_dict or update_dict.get("is_active"):
+            self._validate_content(update_dict.get("content", template.content))
         for key, value in update_dict.items():
             if key == "content" and value != template.content:
                 content_changed = True
@@ -343,13 +351,6 @@ class TemplatesShard(ArkhamShard):
 
         template.updated_at = datetime.utcnow()
         template.updated_by = updated_by
-
-        # Validate new content if changed
-        if "content" in update_dict:
-            try:
-                self._jinja_env.from_string(template.content)
-            except TemplateSyntaxError as e:
-                raise ValueError(f"Invalid template syntax: {e}")
 
         # Create new version if content changed
         if content_changed and create_version:
@@ -437,6 +438,7 @@ class TemplatesShard(ArkhamShard):
         if not template:
             return None
 
+        self._validate_content(template.content)
         template.is_active = True
         template.updated_at = datetime.utcnow()
         template.updated_by = activated_by
@@ -517,6 +519,7 @@ class TemplatesShard(ArkhamShard):
         if not template:
             return None
 
+        self._validate_content(template.content)
         template.version += 1
         await self._save_template(template)
 
@@ -624,6 +627,7 @@ class TemplatesShard(ArkhamShard):
             return None
 
         # Restore content and placeholders
+        self._validate_content(version.content)
         template.content = version.content
         template.placeholders = version.placeholders
         template.version += 1
@@ -693,7 +697,8 @@ class TemplatesShard(ArkhamShard):
 
         # Render with Jinja2
         try:
-            jinja_template = self._jinja_env.from_string(template.content)
+            # Stored templates may predate the current source checks.
+            jinja_template = self._jinja_env.validate_source(template.content)
             rendered = jinja_template.render(**data)
         except SecurityError as exc:
             raise ValueError("This template uses a restricted operation.") from exc
