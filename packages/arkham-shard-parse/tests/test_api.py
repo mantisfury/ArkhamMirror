@@ -584,3 +584,22 @@ class TestGetStatsEndpoint:
         assert "total_chunks" in data
         assert "total_documents_parsed" in data
         assert "entity_types" in data
+
+
+@pytest.mark.parametrize("settings", [{"chunk_size": 0}, {"overlap": -1}])
+def test_invalid_chunk_settings(client, settings):
+    response = client.post("/api/parse/chunk", json={"text": "example", **settings})
+    assert response.status_code == 422
+
+
+def test_invalid_chunk_config_preserves_current_settings(client, mock_chunker):
+    mock_chunker.method = "sentence"
+    mock_chunker.chunk_size = 500
+    mock_chunker.overlap = 50
+    for settings in ({"chunk_size": 50}, {"chunk_size": 90, "chunk_overlap": 100}):
+        response = client.put("/api/parse/config/chunking", json=settings)
+        assert response.status_code == 400
+        assert mock_chunker.chunk_size == 500 and mock_chunker.overlap == 50
+    response = client.put("/api/parse/config/chunking",
+                          json={"chunk_size": 50, "chunk_overlap": 5})
+    assert response.status_code == 200 and response.json()["chunk_size"] == 50

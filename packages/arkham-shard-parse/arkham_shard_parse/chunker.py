@@ -1,6 +1,9 @@
 """Text chunking for embeddings."""
 
 import logging
+import re
+from collections.abc import Iterator
+from itertools import chain
 from typing import List
 from uuid import uuid4
 
@@ -30,9 +33,11 @@ class TextChunker:
 
         Args:
             chunk_size: Target chunk size in characters
-            overlap: Overlap between chunks
+            overlap: Overlap for the fixed-size strategy
             method: Chunking method (fixed, sentence, semantic)
         """
+        if chunk_size <= 0 or overlap < 0:
+            raise ValueError("Chunk size must be positive and overlap nonnegative")
         self.chunk_size = chunk_size
         self.overlap = overlap
         self.method = method
@@ -109,92 +114,72 @@ class TextChunker:
         logger.debug(f"Created {len(chunks)} fixed chunks")
         return chunks
 
+    def _sentence_spans(self, text: str) -> Iterator[tuple[int, int]]:
+        """Yield bounded, half-open intervals in the original page.
+
+        Keep sentence punctuation. Where a sentence exceeds the character
+        limit (common with OCR), break at whitespace, splitting a token
+        only if the token itself is too long.
+        """
+        separators = re.finditer(r"(?<=[.!?])\s+(?=[A-Z])|(?<=[.!?])\s*(?=\n)", text)
+        bounds = ((match.start(), match.end()) for match in separators)
+        start = 0
+        for stop, next_start in chain(bounds, [(len(text), len(text))]):
+            while start < stop:
+                while start < stop and text[start].isspace():
+                    start += 1
+                if start == stop:
+                    break
+                end = min(start + self.chunk_size, stop)
+                if end < stop and not text[end].isspace():
+                    split = end
+                    while split > start and not text[split].isspace():
+                        split -= 1
+                    if split > start:
+                        end = split
+                while text[end - 1].isspace():
+                    end -= 1
+                yield start, end
+                start = end
+            start = next_start
+
+    def _pack_spans(
+        self,
+        text: str,
+        document_id: str,
+        page_number: int | None,
+        spans: list[tuple[int, int]],
+        topic_breaks: set[int] | None = None,
+    ) -> List[TextChunk]:
+        """Join adjacent spans by slicing the page, preserving internal whitespace."""
+        chunks = []
+        if not spans:
+            return chunks
+        first = 0
+        for i, (_, end) in enumerate(spans):
+            start = spans[first][0]
+            topic_end = (topic_breaks is not None and i in topic_breaks
+                         and end - start >= self.chunk_size // 3)
+            if (not topic_end and i + 1 < len(spans)
+                    and spans[i + 1][1] - start <= self.chunk_size):
+                continue
+            body = text[start:end]
+            chunks.append(TextChunk(
+                id=str(uuid4()), text=body, chunk_index=len(chunks),
+                document_id=document_id, page_number=page_number,
+                chunk_method="semantic" if topic_breaks is not None else "sentence",
+                char_start=start, char_end=end, token_count=len(body.split()),
+            ))
+            first = i + 1
+        return chunks
+
     def _chunk_by_sentences(
         self,
         text: str,
         document_id: str,
         page_number: int | None = None,
     ) -> List[TextChunk]:
-        """
-        Chunk text at sentence boundaries.
-
-        Args:
-            text: Text to chunk
-            document_id: Source document ID
-            page_number: Source page number
-
-        Returns:
-            List of text chunks
-        """
-        # Sentence splitting that preserves emails, URLs, and abbreviations
-        # Only splits on punctuation that looks like a sentence boundary:
-        # - Period/!/? followed by whitespace and then an uppercase letter
-        # - Period/!/? followed by newline
-        # Does NOT split on periods in emails, URLs, abbreviations, or decimals
-        import re
-
-        # Split on sentence-ending punctuation followed by whitespace and capital letter,
-        # or followed by newline/end of text
-        # This preserves: emails (agent.smith@cia.gov), URLs, abbreviations, decimals
-        sentence_pattern = r'(?<=[.!?])\s+(?=[A-Z])|(?<=[.!?])\s*(?=\n)'
-
-        sentences = re.split(sentence_pattern, text)
-
-        chunks = []
-        chunk_index = 0
-        current_chunk = []
-        current_size = 0
-        char_start = 0
-
-        for sentence in sentences:
-            sentence = sentence.strip()
-            if not sentence:
-                continue
-
-            sentence_len = len(sentence)
-
-            if current_size + sentence_len > self.chunk_size and current_chunk:
-                # Create chunk
-                chunk_text = ' '.join(current_chunk)
-                chunk = TextChunk(
-                    id=str(uuid4()),
-                    text=chunk_text,
-                    chunk_index=chunk_index,
-                    document_id=document_id,
-                    page_number=page_number,
-                    chunk_method="sentence",
-                    char_start=char_start,
-                    char_end=char_start + len(chunk_text),
-                    token_count=len(chunk_text.split()),
-                )
-                chunks.append(chunk)
-
-                chunk_index += 1
-                char_start += len(chunk_text)
-                current_chunk = []
-                current_size = 0
-
-            current_chunk.append(sentence)
-            current_size += sentence_len
-
-        # Add final chunk
-        if current_chunk:
-            chunk_text = ' '.join(current_chunk)
-            chunk = TextChunk(
-                id=str(uuid4()),
-                text=chunk_text,
-                chunk_index=chunk_index,
-                document_id=document_id,
-                page_number=page_number,
-                chunk_method="sentence",
-                char_start=char_start,
-                char_end=char_start + len(chunk_text),
-                token_count=len(chunk_text.split()),
-            )
-            chunks.append(chunk)
-
-        logger.debug(f"Created {len(chunks)} sentence chunks")
-        return chunks
+        return self._pack_spans(text, document_id, page_number, list(self._sentence_spans(text)))
 
     def _chunk_semantic(
         self,
@@ -217,26 +202,16 @@ class TextChunker:
         Returns:
             List of text chunks
         """
-        import re
-        import numpy as np
+        spans = list(self._sentence_spans(text))
+        if len(spans) < 3:
+            return self._pack_spans(text, document_id, page_number, spans)
 
-        # Split into sentences - preserve emails, URLs, abbreviations
-        # Only split on punctuation followed by whitespace and capital letter
-        sentence_pattern = r'(?<=[.!?])\s+(?=[A-Z])|(?<=[.!?])\s*(?=\n)'
-        sentences = re.split(sentence_pattern, text)
-        sentences = [s.strip() for s in sentences if s.strip()]
-
-        if len(sentences) < 3:
-            # Too few sentences, fall back to sentence chunking
-            return self._chunk_by_sentences(text, document_id, page_number)
-
-        # Try to get embeddings for semantic similarity
+        sentences = [text[start:end] for start, end in spans]
         embeddings = self._get_sentence_embeddings(sentences)
-
         if embeddings is None:
-            # No embedding model available, fall back to sentence chunking
-            logger.debug("No embedding model available, using sentence chunking")
-            return self._chunk_by_sentences(text, document_id, page_number)
+            return self._pack_spans(text, document_id, page_number, spans)
+
+        import numpy as np
 
         # Calculate similarity between adjacent sentence windows
         # Use a sliding window of 2 sentences for comparison
@@ -268,70 +243,8 @@ class TextChunker:
         else:
             threshold = 0.7
 
-        # Build chunks based on breakpoints
-        chunks = []
-        chunk_index = 0
-        current_sentences = []
-        current_size = 0
-        char_start = 0
-
-        for i, sentence in enumerate(sentences):
-            current_sentences.append(sentence)
-            current_size += len(sentence)
-
-            # Check if we should break here
-            should_break = False
-
-            # Break on semantic boundary (low similarity to next)
-            if i < len(similarities) and similarities[i] < threshold:
-                should_break = True
-
-            # Also break if chunk is getting too large
-            if current_size >= self.chunk_size:
-                should_break = True
-
-            # Minimum chunk size check
-            if should_break and current_size < self.chunk_size // 3:
-                should_break = False  # Don't create tiny chunks
-
-            if should_break and current_sentences:
-                chunk_text = ' '.join(current_sentences)
-                chunk = TextChunk(
-                    id=str(uuid4()),
-                    text=chunk_text,
-                    chunk_index=chunk_index,
-                    document_id=document_id,
-                    page_number=page_number,
-                    chunk_method="semantic",
-                    char_start=char_start,
-                    char_end=char_start + len(chunk_text),
-                    token_count=len(chunk_text.split()),
-                )
-                chunks.append(chunk)
-
-                chunk_index += 1
-                char_start += len(chunk_text) + 1
-                current_sentences = []
-                current_size = 0
-
-        # Add final chunk
-        if current_sentences:
-            chunk_text = ' '.join(current_sentences)
-            chunk = TextChunk(
-                id=str(uuid4()),
-                text=chunk_text,
-                chunk_index=chunk_index,
-                document_id=document_id,
-                page_number=page_number,
-                chunk_method="semantic",
-                char_start=char_start,
-                char_end=char_start + len(chunk_text),
-                token_count=len(chunk_text.split()),
-            )
-            chunks.append(chunk)
-
-        logger.debug(f"Created {len(chunks)} semantic chunks (threshold={threshold:.3f})")
-        return chunks
+        breaks = {i for i, similarity in enumerate(similarities) if similarity < threshold}
+        return self._pack_spans(text, document_id, page_number, spans, breaks)
 
     def _get_sentence_embeddings(self, sentences: List[str]) -> "np.ndarray | None":
         """

@@ -107,7 +107,7 @@ async def test_reparse_case_and_search(database, monkeypatch):
 
         parser = ParseShard()
         parser._frame = frame
-        parser.chunker = TextChunker()
+        parser.chunker = TextChunker(method="sentence")
         parser.ner_extractor = Mock()
         parser.ner_extractor.extract.side_effect = lambda *_: [
             EntityMention("Ada", EntityType.PERSON, 0, 3, 0.95)]
@@ -202,6 +202,27 @@ async def test_reparse_case_and_search(database, monkeypatch):
         cursor.execute("SELECT 1 FROM arkham_vectors.embeddings WHERE id=%s", (chunks[0].vector_id,))
         assert cursor.fetchone() is None
         assert (await kw.search(SearchQuery("Coast")))[0].doc_id == "report"
+
+        # A scan without sentence punctuation still needs searchable passages
+        # near the end. Source positions refer to this page, not the document.
+        scan = "Ada  \n" + ("recorded words\tand more words\n" * 111) + "tailmarker"
+        await documents.set_document_page_text("report", {2: scan})
+        await parser.parse_document("report")
+        pages = {p.page_number: p.text for p in await documents.get_document_pages("report")}
+        assert pages[2] == scan
+        indexed = await documents.get_document_chunks("report")
+        assert len(indexed) > 2 and [c.chunk_index for c in indexed] == list(range(len(indexed)))
+        for chunk in indexed:
+            assert chunk.text == pages[chunk.page_number][chunk.start_char:chunk.end_char]
+            assert 0 < len(chunk.text) <= 500 and chunk.vector_id
+        assert indexed[-1].start_char > 2500 and indexed[-1].end_char == len(scan)
+        found = await kw.search(SearchQuery("tailmarker"))
+        assert found.total == 1
+        assert found[0].chunk_id == indexed[-1].id and found[0].page_number == 2
+        assert found[0].excerpt == indexed[-1].text and found[0].excerpt.endswith("tailmarker")
+        # Check actual inputs to the encoder. Fixed vectors cannot establish
+        # whether a model ranks the query as semantically similar.
+        assert embed.embedding_manager.embed_batch.call_args.args[0][-1] == found[0].excerpt
 
         store = VectorStore(vectors)
         name = "test_adapter"

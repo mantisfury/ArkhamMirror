@@ -5,7 +5,7 @@ import uuid
 from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
 
@@ -88,8 +88,8 @@ class ParseDocumentResponse(BaseModel):
 
 class ChunkTextRequest(BaseModel):
     text: str
-    chunk_size: int = 500
-    overlap: int = 50
+    chunk_size: int = Field(default=500, ge=1)
+    overlap: int = Field(default=50, ge=0)
     method: str = "sentence"
 
 
@@ -464,28 +464,18 @@ async def update_chunking_config(request: UpdateChunkingConfigRequest):
     if not _chunker:
         raise HTTPException(status_code=503, detail="Chunker not initialized")
 
-    # Validate method if provided
-    if request.chunk_method and request.chunk_method not in ["fixed", "sentence", "semantic"]:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid chunk_method. Must be one of: fixed, sentence, semantic"
-        )
+    method = _chunker.method if request.chunk_method is None else request.chunk_method
+    size = _chunker.chunk_size if request.chunk_size is None else request.chunk_size
+    overlap = _chunker.overlap if request.chunk_overlap is None else request.chunk_overlap
+    if method not in ("fixed", "sentence", "semantic"):
+        raise HTTPException(status_code=400, detail="Invalid chunk method")
+    if size < 50:
+        raise HTTPException(status_code=400, detail="chunk_size must be at least 50")
+    if not 0 <= overlap < size:
+        raise HTTPException(status_code=400, detail="chunk_overlap must be nonnegative and less than chunk_size")
 
-    # Update settings
-    if request.chunk_size is not None:
-        if request.chunk_size < 50:
-            raise HTTPException(status_code=400, detail="chunk_size must be at least 50")
-        _chunker.chunk_size = request.chunk_size
-
-    if request.chunk_overlap is not None:
-        if request.chunk_overlap < 0:
-            raise HTTPException(status_code=400, detail="chunk_overlap cannot be negative")
-        if request.chunk_overlap >= (_chunker.chunk_size if request.chunk_size is None else request.chunk_size):
-            raise HTTPException(status_code=400, detail="chunk_overlap must be less than chunk_size")
-        _chunker.overlap = request.chunk_overlap
-
-    if request.chunk_method is not None:
-        _chunker.method = request.chunk_method
+    # A rejected update must leave all current settings intact.
+    _chunker.method, _chunker.chunk_size, _chunker.overlap = method, size, overlap
 
     logger.info(f"Updated chunking config: size={_chunker.chunk_size}, overlap={_chunker.overlap}, method={_chunker.method}")
 
