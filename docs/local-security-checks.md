@@ -6,12 +6,12 @@ This table connects the 13 topics in an earlier review of revision `369325d` to 
 | --- | --- | --- |
 | Installation reset | Require the owner and preserve installation and account records. | Frame `test_operator_maintenance.py` |
 | AI provider credentials and case text | No provider environment or outbound route in the default stack. Bind keys to approved destinations when explicitly enabled. | `scripts/test_local.py`, Frame `test_provider_security.py` |
-| Media and OCR file paths | Check evidence ownership. Send only selected bytes to the worker. | Media `test_security_evidence_paths.py`, `ocr_smoke.py` and `file_worker_smoke.py` |
+| Media and OCR file paths | Check evidence ownership. Send only selected bytes to the worker. | Media `test_security_evidence_paths.py`, OCR `test_evidence_access.py`, `ocr_smoke.py` and `file_worker_smoke.py` |
 | Simultaneous setup | Require a local one-time token and one durable owner claim. | Frame `test_release_access.py` |
 | Hypothesis matrices | Restrict legacy analysis to the owner. Scope supported report sources by organization. | `document_smoke.py` |
 | Upload size | Limit request and file sizes, including streamed input. Bound worker input and results. | Frame `test_request_limits.py` and `test_file_worker.py`, Ingest `test_security_file_limits.py` |
-| Project and document ownership | Filter by verified ownership. Keep ambiguous records private. Confirm upload destination. | Frame `test_release_access.py`, `test_browser_cases.py` and `upgrade_casework.sh` |
-| Background jobs | Restrict the legacy queue and maintenance controls to the owner. | Frame route policy tests and `document_smoke.py` |
+| Project and document ownership | Filter by verified ownership. Keep ambiguous records private. Confirm upload destination. | Frame `test_release_access.py`, `test_browser_cases.py`, `test_original_ownership.py`, `test_document_scans.py`, Search `test_casework_pipeline.py` and `upgrade_casework.sh` |
+| Background jobs | Restrict the legacy queue and maintenance controls to the owner. | Frame `test_operator_maintenance.py` covers job inputs, results and cancellation. See also `document_smoke.py`. |
 | Original images | Tie access to the original owned evidence and disable caching. | Media `test_security_evidence_paths.py` |
 | Login and upload limits | Use shared PostgreSQL counters and cap concurrent uploads. | Frame `test_request_limits.py` and `document_smoke.py` |
 | Inactive organizations | Require a live, active organization and account, including for administrators. | Frame `test_release_access.py` |
@@ -19,6 +19,14 @@ This table connects the 13 topics in an earlier review of revision `369325d` to 
 | Image search credentials | Use fixed destinations and credential headers. Disable redirects. | Media `test_provider_privacy.py` with simulated providers |
 
 The separate template report is covered by the Templates, Reports and Letters suites and `template_smoke.py`. The packaged browser, login sessions, network configuration and worker receive additional checks on an installed stack.
+
+## What changes for existing cases
+
+New uploads and originals go into folders for the verified organization. Older files stay in place. To open an original, storage checks the organization's current document record and the exact file reference. Anomalies and Provenance require this verified original. They cannot open a file using a path saved in document metadata alone. Keep a backup of both the file volume and the database.
+
+Search excludes vectors that cannot be tied to the current organization's document and text chunk. Older case-specific indexes also require a matching owned project. If an older document stops appearing in semantic search, verify ownership first, then rebuild its embeddings. Do not relabel ambiguous data to make it visible.
+
+The Dashboard queue remains shared internally. Only the installation owner can view job data and cancel work on a supported single-organization installation. These restrictions do not establish separate queues for team members.
 
 ## Interpreting the results
 
