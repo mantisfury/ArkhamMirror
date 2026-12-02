@@ -32,6 +32,11 @@ case "$name" in
         sed -i 's#\./configure --host=#./configure --without-curl --host=#' debian/rules
         ;;
     poppler)
+        # Debian ignores test failures because it lacks these files.
+        # The Docker builder supplies the matching tree from upstream.
+        test -f ../test/unittestcases/xr01.pdf
+        test "$(grep -c '^[[:space:]]*-dh_auto_test$' debian/rules)" = 1
+        sed -i 's#-dh_auto_test$#dh_auto_test || sh /check-poppler.sh#' debian/rules
         printf '\nCONFIGURE_ARGS += -DENABLE_LIBCURL=OFF\n' >> debian/rules
         ;;
 esac

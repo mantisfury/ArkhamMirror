@@ -68,7 +68,13 @@ The two former curl libraries were required by the packaged OCR and PDF tools. E
 - 8.22.0 — [CVE-2026-18924](https://curl.se/docs/CVE-2026-18924.html), [CVE-2026-19931](https://curl.se/docs/CVE-2026-19931.html)
 - 8.23.0 — [CVE-2026-86414](https://curl.se/docs/CVE-2026-86414.html), [CVE-2026-92388](https://curl.se/docs/CVE-2026-92388.html)
 
-Only the installed libraries in the final containers are covered by these dispositions. Build tools and older image layers can include additional files. Local builds take longer because they compile the two import tools from signed Debian repositories. The app image includes the source archives and build script in `/usr/share/doc/arkhammirror`. The custom packages carry a `+arkham1` suffix. Rebuild the image to update them. The main release workflow refreshes native package stages. Check the inventories, library versions and installed import tests whenever these packages change.
+Only the installed libraries in the final containers are covered by these dispositions. Build tools and older image layers can include additional files. Local builds take longer because they compile the two import tools from signed Debian repositories. The app image includes the source archives and build scripts in `/usr/share/doc/arkhammirror`. The custom packages carry a `+arkham1` suffix. Rebuild the image to update them. The main release workflow refreshes native package stages. Check the inventories, library versions and installed import tests whenever these packages change.
+
+### Limits on PDF signature verification
+
+The Poppler builder downloads [pinned upstream test files](https://gitlab.freedesktop.org/poppler/test/-/tree/91ee031c882634c36f2f0f2f14eb6646dd542fb9) during the build and runs the suite offline. The test files and the reference binary stay out of the final image. Building from source requires access to Debian and the upstream test repository.
+
+One OpenPGP sample returned an empty signer name with both Debian's standard library and the local build. Debian's package recipe normally ignores upstream test failures. This build requires the other suites to pass. It accepts that one failure only if the same-version Debian library produces the same test results. The check leaves the sample and signature validation unchanged. An empty signer field is inconclusive. Verify signatures independently before relying on them as evidence.
 
 Keep the default offline mode, use trusted OCR models, and back up both the database and the file volume. The separate worker reduces the consequences of parser failures. Imported files can still interrupt processing. These checks cover specific advisories and ordinary workflows. Remote and team use remain unsupported.
 

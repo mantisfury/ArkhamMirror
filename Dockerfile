@@ -116,7 +116,18 @@ RUN --network=none sh /build-tools.sh tesseract
 FROM native-builder AS poppler
 RUN apt-get update && apt-get -y --no-install-recommends --arch-only build-dep poppler \
     && apt-get source --only-source poppler
+# Debian omits the upstream fixtures. Pin the test tree from the 25.03.0
+# release period. It is used only in the disconnected native build.
+RUN apt-get install -y --no-install-recommends git \
+    && apt-get download "libpoppler147=$(dpkg-parsechangelog -l poppler-*/debian/changelog -S Version)" \
+    && dpkg-deb -x libpoppler147_*.deb /reference \
+    && rm libpoppler147_*.deb \
+    && git init -q test \
+    && git -C test fetch --depth=1 https://gitlab.freedesktop.org/poppler/test.git \
+        91ee031c882634c36f2f0f2f14eb6646dd542fb9 \
+    && git -C test checkout --detach 91ee031c882634c36f2f0f2f14eb6646dd542fb9
 COPY docker/local-import-tools.sh /build-tools.sh
+COPY docker/check-poppler.sh /check-poppler.sh
 RUN --network=none sh /build-tools.sh poppler
 
 FROM python:3.11-slim-trixie AS runtime
@@ -137,7 +148,7 @@ RUN --mount=type=bind,from=tesseract,source=/packages,target=/ocr \
 
 COPY --from=tesseract /sources /usr/share/doc/arkhammirror/tesseract/
 COPY --from=poppler /sources /usr/share/doc/arkhammirror/poppler/
-COPY docker/local-import-tools.sh /usr/share/doc/arkhammirror/
+COPY docker/local-import-tools.sh docker/check-poppler.sh /usr/share/doc/arkhammirror/
 
 RUN /usr/local/bin/python -m pip uninstall -y setuptools pip
 
