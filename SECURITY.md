@@ -72,6 +72,8 @@ This is a one-time setup. After completion, the setup endpoint is disabled.
 
 ### Role Hierarchy
 
+The table below describes the default with teams off. With [project teams](docs/project-teams.md) enabled, the owner retains account administration. Other administrators can see all active projects. Analysts and supervised viewers must have explicit grants. The server restricts non-owner accounts to team casework and personal account functions.
+
 | Role | Description | Capabilities |
 |------|-------------|--------------|
 | **Admin** | Organization administrator | Organization account management and the reviewed shared features |

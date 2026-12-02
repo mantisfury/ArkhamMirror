@@ -4,6 +4,8 @@
 
 ## Existing accounts and case files
 
+The table describes the default with project teams off. The owner of an eligible installation can permanently opt in to [project teams](project-teams.md). That pilot replaces the other accounts' organization-wide features with a limited project workspace and read-only viewers. Review all administrators and back up before enabling.
+
 | Installation or account | Access after upgrading |
 | --- | --- |
 | Installation owner, original single-organization database | All 26 shipped shards, including legacy investigation and installation maintenance. |

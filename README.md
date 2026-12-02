@@ -441,6 +441,8 @@ docker compose exec app python -m arkham_frame.auth.bootstrap
 open http://localhost:8100
 ```
 
+The optional [project team pilot](docs/project-teams.md) lets an owner share selected cases with analysts and supervised read-only viewers. Enabling it changes access for all other accounts and has no reversal switch. Shared production hosting remains unsupported.
+
 Docker publishes the app on 127.0.0.1 and keeps the database inside the Compose network. Open http://localhost:8100, enter the locally issued setup token, and create your owner account. Existing installations follow the [upgrade and backup instructions](STARTUP.md#upgrading-existing-docker-installations).
 
 **Upgrading saved templates:** Back up PostgreSQL before upgrading. Templates and
