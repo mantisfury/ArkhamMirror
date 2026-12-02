@@ -226,6 +226,8 @@ def indexing_outage(client, phase):
         if phase == "create":
             assert job_id == failed_job
         else:
+            before = call(client, "search/", "POST", json={"query": marker, "mode": "keyword"})
+            assert before["total"] == 0 and before.get("warning"), before
             result = call(client, f"documents/items/{doc_id}/retry-index", "POST")
             assert result["chunks_saved"] == 1, result
             job = call(client, f"ingest/job/{job_id}")
