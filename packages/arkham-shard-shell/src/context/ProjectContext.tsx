@@ -1,12 +1,12 @@
-import { authenticatedFetch } from '../utils/api';
+import { authenticatedFetch, initializeCaseSelection, currentCaseSelection, rememberCaseSelection } from '../utils/api';
 /**
  * ProjectContext - Active project management
  *
  * Tracks the currently active project and provides methods to change it.
- * The current selection is shared by the organization.
+ * Each tab maintains its own case selection.
  */
 
-import { createContext, useContext, useState, useEffect, useCallback, ReactNode } from 'react';
+import { createContext, useContext, useState, useEffect, useLayoutEffect, useCallback, ReactNode } from 'react';
 import { useAuth } from './AuthContext';
 import { useShell } from './ShellContext';
 import { useFetch } from '../hooks/useFetch';
@@ -50,6 +50,7 @@ interface ProjectContextValue {
   projectsError: Error | null;
 
   // Loading state
+  ready: boolean;
   loading: boolean;
   error: Error | null;
 
@@ -67,7 +68,8 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
 }
 
 function UserProjects({ children }: { children: ReactNode }) {
-  const { isAuthenticated } = useAuth();
+  const { isAuthenticated, user } = useAuth();
+  useLayoutEffect(() => initializeCaseSelection(user?.id ?? null), [user?.id]);
   const { shards } = useShell();
   const enabled = isAuthenticated && shards.some(s => s.name === 'projects');
   const [settingProject, setSettingProject] = useState(false);
@@ -89,7 +91,14 @@ function UserProjects({ children }: { children: ReactNode }) {
     refetch: refreshProjects,
   } = useFetch<ProjectsListResponse>(enabled ? '/api/projects/options' : null);
 
-  // A different tab can change the installation-wide selection.
+  // On first use after upgrading, retain the installation's old default.
+  useLayoutEffect(() => {
+    if (enabled && user && activeData && currentCaseSelection() === null) {
+      rememberCaseSelection(user.id, activeData.project_id);
+    }
+  }, [activeData, enabled, user]);
+
+  // Cases can still be renamed, archived, or deleted elsewhere.
   useEffect(() => {
     if (!enabled) return;
     const refresh = () => {
@@ -102,13 +111,17 @@ function UserProjects({ children }: { children: ReactNode }) {
 
   // Set active project
   const setActiveProject = useCallback(async (projectId: string | null): Promise<boolean> => {
+    if (!user) return false;
     setSettingProject(true);
     setSetError(null);
 
     try {
       const response = await authenticatedFetch('/api/projects/active', {
         method: 'PUT',
-        headers: { 'Content-Type': 'application/json' },
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Arkham-Project': currentCaseSelection() ?? 'global',
+        },
         body: JSON.stringify({ project_id: projectId }),
       });
 
@@ -117,6 +130,9 @@ function UserProjects({ children }: { children: ReactNode }) {
         throw new Error(errorData.detail || `Failed to set active project: ${response.status}`);
       }
 
+      const selected: ActiveProjectResponse = await response.json();
+      if (selected.project_id !== projectId) throw new Error("Could not confirm the selected case.");
+      rememberCaseSelection(user.id, selected.project_id);
       // Refresh active project state
       refreshActiveProject();
       return true;
@@ -128,7 +144,7 @@ function UserProjects({ children }: { children: ReactNode }) {
     } finally {
       setSettingProject(false);
     }
-  }, [refreshActiveProject]);
+  }, [refreshActiveProject, user]);
 
   return (
     <ProjectContext.Provider
@@ -145,6 +161,7 @@ function UserProjects({ children }: { children: ReactNode }) {
         projectsError,
 
         // Combined loading/error
+        ready: enabled && !!activeData && !activeError && !settingProject && !setError,
         loading: activeLoading || settingProject,
         error: activeError || setError,
 

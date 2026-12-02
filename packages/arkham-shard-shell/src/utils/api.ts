@@ -7,6 +7,28 @@
 
 const TOKEN_KEY = 'arkham_token';
 
+// New tabs inherit the most recent selection for this browser profile.
+// Once open, each tab has its own copy, including duplicated tabs.
+let caseKey: string | null = null;
+
+export function initializeCaseSelection(userId: string | null) {
+  caseKey = userId && 'arkham_case_' + userId;
+  if (!caseKey || sessionStorage.getItem(caseKey) !== null) return;
+  const previous = localStorage.getItem(caseKey);
+  if (previous !== null) sessionStorage.setItem(caseKey, previous);
+}
+
+export function currentCaseSelection() {
+  return caseKey ? sessionStorage.getItem(caseKey) : null;
+}
+
+export function rememberCaseSelection(userId: string, projectId: string | null) {
+  if (caseKey !== 'arkham_case_' + userId) return;
+  const selection = projectId ?? 'global';
+  sessionStorage.setItem(caseKey, selection);
+  localStorage.setItem(caseKey, selection);
+}
+
 /** Send a session token only to this installation's API. */
 export function authenticatedFetch(url: string, options: RequestInit = {}): Promise<Response> {
   const target = new URL(url, window.location.href);
@@ -14,6 +36,8 @@ export function authenticatedFetch(url: string, options: RequestInit = {}): Prom
     throw new Error('This request must use the local application API.');
   }
   const headers = new Headers(options.headers);
+  const selection = currentCaseSelection();
+  if (selection !== null) headers.set('X-Arkham-Project', selection);
   const token = localStorage.getItem(TOKEN_KEY);
   if (token) headers.set('Authorization', `Bearer ${token}`);
   return fetch(target, { ...options, headers, mode: 'same-origin' });

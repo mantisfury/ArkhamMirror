@@ -103,11 +103,14 @@ def run(api, phase):
             call(api, f"projects/{project}/documents", "POST", json={"document_id": doc})
         indexing_outage(api, "create")
     elif phase == "restart":
+        # The browser's selection is tab-local. The API default stayed Global.
+        assert not call(api, "projects/active")["active"]
+        api.headers["X-Arkham-Project"] = project
         assert call(api, "projects/active")["project_id"] == project
         assert call(api, f"projects/{project}/stats")["document_count"] == 2
         assert call(api, f"documents/{scan}/content")["content"].lower().count("marigold") == 1
         assert search(api) == {scan, note}
-        call(api, "projects/active", "PUT", json={"project_id": None})
+        del api.headers["X-Arkham-Project"]
         rows = call(api, "documents/items?q=index-retry.txt")["items"]
         assert len(rows) == 1 and not rows[0]["processing_error"]
         hits = call(api, "search/", "POST", json={"query": "cloverfield", "mode": "keyword"})

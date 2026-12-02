@@ -316,7 +316,8 @@ class DocumentService:
                 if project_id:
                     project = conn.execute(text("""
                         SELECT id FROM arkham_frame.projects
-                        WHERE id=:project AND tenant_id=:tenant FOR KEY SHARE
+                        WHERE id=:project AND tenant_id=:tenant
+                          AND coalesce(settings->>'status', 'active') <> 'archived' FOR SHARE
                     """), {"project": project_id, "tenant": str(owner)}).first()
                     if not project:
                         raise DocumentError("The selected project is no longer available")

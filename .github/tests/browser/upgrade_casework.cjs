@@ -18,7 +18,7 @@ async function verify(page, origin) {
       issues.push(`HTTP ${response.status()} ${new URL(response.url()).pathname}`);
     }
   });
-  await page.route(/^https?:/, route => {
+  await page.context().route(/^https?:/, route => {
     if (new URL(route.request().url()).origin !== origin) {
       issues.push('Unexpected external HTTP request');
       return route.abort();
@@ -71,12 +71,32 @@ async function verify(page, origin) {
   await action('POST', '/api/projects/', () => button('Create Project').last().click());
   await select(newCase);
   await visit('/ingest', newCase);
+  await page.locator('.upload-section strong').filter({ hasText: newCase }).waitFor();
   await page.locator('input[type=file]').first().setInputFiles({
     name: 'browser.txt', mimeType: 'text/plain',
     buffer: Buffer.from('A separate marigold shipment was inspected yesterday. ' +
       'The delivery included three additional crates of flowers and a list of the recipients.'),
   });
+  await select(oldCase);
+  await button('Use ' + oldCase).waitFor();
+  assert.ok(await button('Upload 1 File').isDisabled());
+  await select(newCase);
+
+  // Both tabs use the same account. Switching one must leave the first
+  // tab's staged files and subsequent search in their original case.
+  const second = await page.context().newPage();
+  second.on('pageerror', error => issues.push(error.message));
+  await second.goto(origin + '/search');
+  const otherToolbar = second.locator('.project-selector-button');
+  await otherToolbar.filter({ hasText: newCase }).click();
+  await second.locator('.project-selector .dropdown-option').filter({ hasText: oldCase }).click();
+  await otherToolbar.filter({ hasText: oldCase }).waitFor();
+  await page.bringToFront();
+  await toolbar.filter({ hasText: newCase }).waitFor();
   const uploaded = await action('POST', '/api/ingest/upload/batch', () => button('Upload 1 File').click());
+  const headers = uploaded.request().headers();
+  assert.ok(headers["x-arkham-project"] && headers["x-arkham-project"] !== "global");
+  assert.equal(headers["x-arkham-project"], headers["x-arkham-destination"]);
   const batch = await uploaded.json();
   assert.equal(batch.failed, 0, JSON.stringify(batch));
 
@@ -122,6 +142,19 @@ async function verify(page, origin) {
   }
   await hits(() => page.locator('.search-submit-button').click(), ['scan.pdf', 'notes.txt']);
   await hits(() => select(newCase), ['browser.txt']);
+  await second.reload();
+  await otherToolbar.filter({ hasText: oldCase }).waitFor();
+  await second.getByRole('button', { name: 'Keyword', exact: true }).click();
+  await second.getByPlaceholder('Search documents, entities, and content...').fill('marigold');
+  const [otherSearch] = await Promise.all([
+    second.waitForResponse(r => new URL(r.url()).pathname === '/api/search/' && r.request().method() === 'POST'),
+    second.locator('.search-submit-button').click(),
+  ]);
+  assert.ok(otherSearch.ok());
+  assert.deepEqual((await otherSearch.json()).items.map(hit => hit.doc_id).sort(),
+                   [ids['scan.pdf'], ids['notes.txt']].sort());
+  await second.close();
+  console.log('Independent browser tabs retained different cases for uploads and search.');
   await hits(() => select(null), ['scan.pdf', 'notes.txt', 'browser.txt']);
   await button('Ask AI').first().click();
   await chatPicker.waitFor();
@@ -151,7 +184,8 @@ async function main() {
   try {
     const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH, headless: true });
     try {
-      const page = await browser.newPage({ viewport: { width: 1480, height: 950 } });
+      const context = await browser.newContext({ viewport: { width: 1480, height: 950 } });
+      const page = await context.newPage();
       await verify(page, `http://127.0.0.1:${server.address().port}`);
     } finally {
       await browser.close();
