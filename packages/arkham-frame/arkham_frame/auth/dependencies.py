@@ -42,6 +42,10 @@ async def create_db_and_tables():
         # Create schema if not exists
         await conn.execute(text("CREATE SCHEMA IF NOT EXISTS arkham_auth"))
         await conn.run_sync(Base.metadata.create_all)
+        await conn.execute(text("""
+            ALTER TABLE arkham_auth.installation
+            ADD COLUMN IF NOT EXISTS team_enabled BOOLEAN NOT NULL DEFAULT FALSE
+        """))
         # Existing installations retain their owner and never re-enter bootstrap.
         # An already-shared database cannot be treated as a single tenant later.
         await conn.execute(text("""

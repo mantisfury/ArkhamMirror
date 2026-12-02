@@ -55,6 +55,20 @@ docker run -d --name "$pg" --network "$net" --network-alias database \
     --health-cmd='pg_isready -q -h 127.0.0.1 -U arkham -d arkhamdb' --health-interval=2s \
     "$postgres" >/dev/null
 healthy "$pg"
+if [[ ${3:-} == team ]]; then
+    start_app "$candidate"
+    export ARKHAM_TEST_PASSWORD="$ARKHAM_TEST_OWNER_PASSWORD"
+    ARKHAM_TEST_SETUP_TOKEN=$(docker exec "$app" python -m arkham_frame.auth.bootstrap)
+    export ARKHAM_TEST_SETUP_TOKEN
+    docker exec -i -e ARKHAM_TEST_SETUP_TOKEN -e ARKHAM_TEST_PASSWORD "$app" python - seed < .github/tests/team_smoke.py
+    unset ARKHAM_TEST_SETUP_TOKEN
+    ip=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$app")
+    node .github/tests/browser/team.cjs "$ip"
+    docker restart "$app" >/dev/null
+    healthy "$app"
+    docker exec -i -e ARKHAM_TEST_PASSWORD "$app" python - verify < .github/tests/team_smoke.py
+    exit 0
+fi
 start_app "$previous"
 ARKHAM_TEST_SETUP_TOKEN=$(docker exec "$app" python -m arkham_frame.auth.bootstrap)
 export ARKHAM_TEST_SETUP_TOKEN

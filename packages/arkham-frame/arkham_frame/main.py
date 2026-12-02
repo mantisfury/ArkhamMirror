@@ -220,6 +220,10 @@ from .api import export, notifications, scheduler
 # Authentication routes (must be before other protected routes)
 from .auth import auth_router
 app.include_router(auth_router)
+from .auth.team import router as team_router
+from .api.team_casework import router as team_casework_router
+app.include_router(team_router)
+app.include_router(team_casework_router)
 
 app.include_router(health.router, tags=["Health"])
 # NOTE: Frame's documents router removed - documents shard handles /api/documents routes

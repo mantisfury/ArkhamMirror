@@ -4,7 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    branches: [main]
+    branches: [main, fix/casework-and-tests]
   workflow_dispatch:
 
 permissions:
@@ -123,6 +123,9 @@ jobs:
         run: |
           npm ci --ignore-scripts --prefix .github/tests/browser
           bash .github/tests/upgrade_casework.sh shattered:local shattered-postgres:local
+
+      - name: Exercise project teams in four independent browser sessions
+        run: bash .github/tests/upgrade_casework.sh shattered:local shattered-postgres:local team
 
       - name: Install Syft
         id: syft
