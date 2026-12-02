@@ -19,9 +19,9 @@ from arkham_frame.provider_urls import embedding_credential
 logger = logging.getLogger(__name__)
 
 
-# Callers supply a CTE named selected containing authorized chunks (id,
-# document_id, project_id). Legacy indexes used doc_id and/or the chunk ID
-# itself as the vector ID. Multiple versions of a chunk count as one hit.
+# The selected chunks carry the live document's owner and project. Legacy
+# vectors may use doc_id and the chunk ID itself as the vector ID. Check every
+# recorded owner and document ID before choosing the most recent vector.
 DOCUMENT_VECTORS_CTE = """
     indexed AS (
         SELECT DISTINCT ON (c.id) c.id, c.document_id, e.embedding,
@@ -29,8 +29,16 @@ DOCUMENT_VECTORS_CTE = """
         FROM arkham_vectors.embeddings e
         CROSS JOIN LATERAL (SELECT arkham_vectors.object_payload(e.payload) AS p) meta
         JOIN selected c ON c.id=coalesce(p->>'chunk_id', e.id)
-                       AND c.document_id=coalesce(p->>'document_id',p->>'doc_id',c.document_id)
-        WHERE e.collection='arkham_documents' OR e.collection='project_' || c.project_id || '_documents'
+                       AND c.document_id=coalesce(p->>'document_id', p->>'doc_id')
+                       AND (p->>'doc_id' IS NULL OR p->>'doc_id'=c.document_id)
+                       AND (NOT (p ? 'tenant_id') OR p->>'tenant_id'=c.tenant_id::text)
+        WHERE c.tenant_id IS NOT NULL AND (
+            e.collection='arkham_documents'
+            OR (e.collection='project_' || c.project_id || '_documents' AND EXISTS (
+                SELECT FROM arkham_frame.projects pr
+                WHERE pr.id=c.project_id AND pr.tenant_id=c.tenant_id
+            ))
+        )
         ORDER BY c.id, e.updated_at DESC, e.id
     )
 """

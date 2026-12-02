@@ -111,7 +111,7 @@ async def ranked_page(db, query, project_id=None, keyword=None, vector=None, sim
     ctes = [f"""selected AS (
         SELECT c.id, c.document_id, c.text, c.page_number,
                coalesce(nullif(d.metadata->>'title',''), d.filename) AS filename, d.created_at,
-               d.mime_type, d.project_id
+               d.mime_type, d.project_id, d.tenant_id
         FROM arkham_frame.chunks c JOIN arkham_frame.documents d ON c.document_id=d.id
         WHERE {where} AND {READY}
     )"""]

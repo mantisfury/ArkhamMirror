@@ -312,7 +312,7 @@ def _index_scope(doc_id=None):
     return f"""
         WITH docs AS (SELECT * FROM arkham_frame.documents WHERE {where}),
         selected AS (
-            SELECT c.id, c.document_id, d.project_id FROM arkham_frame.chunks c
+            SELECT c.id, c.document_id, d.project_id, d.tenant_id FROM arkham_frame.chunks c
             JOIN docs d ON d.id=c.document_id
         ), {DOCUMENT_VECTORS_CTE}
     """, params

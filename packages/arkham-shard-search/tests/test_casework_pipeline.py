@@ -43,6 +43,133 @@ def database(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_index_ownership_survives_project_upgrade_and_restart(database, monkeypatch):
+    """Keep a case's stored vectors with their verified documents and organization."""
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock
+
+    from arkham_frame.frame import ArkhamFrame
+    from arkham_frame.middleware.tenant import get_current_tenant_id, set_current_tenant_id
+    from arkham_frame.services.database import DatabaseService
+    from arkham_frame.services.documents import DocumentService
+    from arkham_frame.services.projects import ProjectService
+    from arkham_shard_embed import api as embed_api
+    from arkham_shard_embed.storage import VectorStore
+    from arkham_shard_embed.workers.embed_worker import EmbedWorker
+    from arkham_shard_search.engines import SemanticSearchEngine
+    from arkham_shard_search.models import SearchQuery
+
+    dsn, cursor = database
+    config = SimpleNamespace(database_url=dsn)
+    orgs = (uuid4(), uuid4())
+    query = [1.0] + [0.0] * 383
+    passage = [0.8, 0.6] + [0.0] * 382
+    records = {}
+
+    # 2.2.0 projects had globally unique names and no owner.
+    cursor.execute("""
+        CREATE TABLE arkham_frame.projects (
+            id VARCHAR(36) PRIMARY KEY, name VARCHAR(255) NOT NULL UNIQUE,
+            description TEXT DEFAULT '', created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+            settings JSONB DEFAULT '{}', metadata JSONB DEFAULT '{}'
+        );
+        INSERT INTO arkham_frame.projects (id,name) VALUES ('legacy','Legacy');
+    """)
+
+    @asynccontextmanager
+    async def running():
+        before = get_current_tenant_id()
+        monkeypatch.setattr("arkham_frame.frame._frame_instance", None)
+        frame = ArkhamFrame()
+        frame.db = DatabaseService(config)
+        frame.documents = DocumentService(frame.db)
+        frame.projects = ProjectService(frame.db)
+        frame.vectors = VectorService(config)
+        try:
+            for service in (frame.db, frame.documents, frame.projects, frame.vectors):
+                await service.initialize()
+            monkeypatch.setattr(frame.vectors, "embed_text", AsyncMock(return_value=query))
+            monkeypatch.setattr(embed_api, "_frame", frame)
+            monkeypatch.setattr(embed_api, "_db_service", frame.db)
+            monkeypatch.setattr(embed_api, "_vector_store", VectorStore(frame.vectors))
+            monkeypatch.setattr(embed_api, "_embedding_manager", object())
+            yield frame
+        finally:
+            set_current_tenant_id(before)
+            await frame.vectors.shutdown()
+            await frame.db.shutdown()
+
+    async def verify(frame):
+        engine = SemanticSearchEngine(frame.vectors, database_service=frame.db, frame=frame)
+        for org, other in (orgs, orgs[::-1]):
+            set_current_tenant_id(org)
+            case, doc, _, point = records[org]
+            foreign_case, foreign_doc, _, _ = records[other]
+            assert frame.active_project_id == case
+            assert not await frame.set_active_project(foreign_case)
+            assert not await frame.set_active_project("legacy")
+            assert (await embed_api.get_document_embeddings(foreign_doc))["count"] == 0
+            for selection in (case, None):
+                assert await frame.set_active_project(selection)
+                hits = await engine.search(SearchQuery("Harbor"))
+                assert hits.total == 1 and hits[0].doc_id == doc
+                assert hits[0].score == pytest.approx(0.8)
+                assert not await engine.find_similar(foreign_doc)
+                nearest = await embed_api.find_nearest(embed_api.NearestRequestBody(query=query))
+                assert nearest.success and [n["id"] for n in nearest.neighbors] == [point]
+            assert await frame.set_active_project(case)
+        set_current_tenant_id(None)
+        assert not await engine.search(SearchQuery("Harbor"))
+
+    async with running() as frame:
+        worker = EmbedWorker(database_url=dsn)
+        worker._db_pool = frame.vectors._pool
+        for org in orgs:
+            set_current_tenant_id(org)
+            case = (await frame.projects.create_project("Witnesses")).id
+            assert await frame.set_active_project(case)
+            doc = (await frame.documents.create_document("report.txt", b"Harbor", project_id=case)).id
+            chunk = (await frame.documents.add_chunk(doc, 0, "Harbor", 0, 6)).id
+            point, = await worker._store_embeddings([passage], doc, [chunk], 384, "fixture")
+            cursor.execute("SELECT payload->>'tenant_id' FROM arkham_vectors.embeddings WHERE id=%s", (point,))
+            assert cursor.fetchone() == (str(org),)
+            records[org] = case, doc, chunk, point
+        await verify(frame)
+
+        # The original project index used doc_id and encoded JSON without a tenant.
+        case, doc, chunk, point = records[orgs[1]]
+        collection = await frame.vectors.create_collection("documents", 384, project_id=case)
+        cursor.execute("""
+            UPDATE arkham_vectors.embeddings SET collection=%s,
+                payload=to_jsonb(jsonb_build_object('doc_id',%s,'chunk_id',%s)::text)
+            WHERE id=%s
+        """, (collection.name, doc, chunk, point))
+        # A newer, conflicting record must never supersede the correct vector.
+        for metadata in ({"tenant_id": str(orgs[0])}, {"tenant_id": None}, {"doc_id": records[orgs[0]][1]}):
+            await frame.vectors.upsert_single("arkham_documents", str(uuid4()), query,
+                                             {"document_id": doc, "chunk_id": chunk, **metadata})
+        await frame.vectors.upsert_single("arkham_documents", chunk, query, {})
+        # Global cannot infer the owner of an old case index from a linked
+        # document, or of an unowned document from an index.
+        legacy = await frame.vectors.create_collection("documents", 384, project_id="legacy")
+        for name, owner, collection_name in (("old", str(orgs[1]), legacy.name),
+                                             ("unassigned", None, "arkham_documents")):
+            cursor.execute("""INSERT INTO arkham_frame.documents (id,filename,tenant_id,project_id)
+                              VALUES (%s,'old.txt',%s,'legacy')""", (name, owner))
+            old_chunk = str(uuid4())
+            cursor.execute("""INSERT INTO arkham_frame.chunks (id,document_id,chunk_index,text)
+                              VALUES (%s,%s,0,'Harbor')""", (old_chunk, name))
+            await frame.vectors.upsert_single(collection_name, name, query,
+                                             {"doc_id": name, "chunk_id": old_chunk})
+        await verify(frame)
+
+    cursor.execute(MIGRATION)
+    async with running() as frame:
+        await verify(frame)
+
+
+@pytest.mark.asyncio
 async def test_reparse_case_and_search(database, monkeypatch):
     """Use fixed vectors to test storage and retrieval independently of model downloads."""
     from datetime import datetime
@@ -52,6 +179,7 @@ async def test_reparse_case_and_search(database, monkeypatch):
     from arkham_frame.services.database import DatabaseService
     from arkham_frame.services.documents import DocumentService
     from arkham_frame.services.entities import EntityService
+    from arkham_frame.services.projects import ProjectService
     from arkham_shard_documents.shard import DocumentsShard
     from arkham_shard_embed import api as embed_api
     from arkham_shard_embed.shard import EmbedShard
@@ -75,6 +203,7 @@ async def test_reparse_case_and_search(database, monkeypatch):
         documents = DocumentService(db=db)
         entities = EntityService(db=db)
         await documents.initialize()
+        await ProjectService(db).initialize()
         await entities.initialize()
         services = {"database": db, "documents": documents, "entities": entities, "vectors": vectors}
         frame = SimpleNamespace(documents=documents, active_project_id="a", shards={},
