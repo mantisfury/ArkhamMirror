@@ -75,9 +75,13 @@ def verify(client, phase):
     assert os.getuid() == 10001
     assert request(client, "GET", "auth/setup-required").json() == {"setup_required": False}
     client.headers["Authorization"] = "Bearer " + state["token"]
+    # Old tokens have no server-side sign-in. Upgrade and restore must both
+    # reject them while retaining the original account and password.
+    request(client, "GET", "auth/me", 401)
+    client.headers.pop("Authorization")
+    client.headers["Authorization"] = "Bearer " + sign_in(client)
     me = request(client, "GET", "auth/me").json()
     assert me["id"] == state["user_id"] and me["tenant_id"] == state["tenant_id"] and me["is_superuser"]
-    client.headers["Authorization"] = "Bearer " + sign_in(client)
     old_letter = request(client, "GET", "letters/" + state["letter_id"]).json()
     assert old_letter["title"] == LETTER["title"] and old_letter["content"] == LETTER["content"]
     # A canonical document created by the previous release has no owner.
