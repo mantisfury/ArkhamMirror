@@ -112,8 +112,7 @@ async function exercise(browser) {
   await button(admin, 'Assign viewer').click();
   await admin.getByRole('listitem').filter({ hasText: 'viewer@example.org' }).waitFor();
 
-  const start = Date.now();
-  const analyst = await signIn(browser, 'analyst', '/documents', start);
+  const analyst = await signIn(browser, 'analyst', '/documents');
   assert.equal(await label(analyst, 'Open project').inputValue(), '');
   await chooseCase(analyst, 'Case A');
   await button(analyst, 'Upload').click();
@@ -139,8 +138,17 @@ async function exercise(browser) {
   await label(analyst, 'Project').selectOption({ label: 'Case A' });
   await button(analyst, 'Delegate project').click();
   await analyst.getByRole('listitem').filter({ hasText: 'Case A' }).waitFor();
-  await checkIdleLock(analyst, start);
+  await button(analyst, 'Sign out').click();
+  await button(analyst, 'Sign In').waitFor();
   await analyst.close();
+
+  // Casework refreshes need a moving clock. Simulate inactivity only in
+  // a fresh sign-in, after the real-time delegation check above.
+  const start = Date.now();
+  const idle = await signIn(browser, 'analyst', '/documents', start);
+  await button(idle, 'Manage access').waitFor();
+  await checkIdleLock(idle, start);
+  await idle.close();
 
   const viewer = await signIn(browser, 'viewer', '/reports');
   assert.equal(await label(viewer, 'Open project').inputValue(), '');
