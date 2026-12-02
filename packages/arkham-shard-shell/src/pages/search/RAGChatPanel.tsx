@@ -1,3 +1,4 @@
+import { useProject } from '../../context/ProjectContext';
 import { authenticatedFetch } from '../../utils/api';
 /**
  * RAGChatPanel - Conversational Q&A interface grounded in document corpus
@@ -32,11 +33,6 @@ interface Message {
   feedback?: 'up' | 'down' | null;
 }
 
-interface Project {
-  id: string;
-  name: string;
-}
-
 interface RAGChatPanelProps {
   isOpen: boolean;
   onClose: () => void;
@@ -53,27 +49,11 @@ export function RAGChatPanel({ isOpen, onClose, initialQuestion, projectId }: RA
   const [conversationId, setConversationId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [panelWidth, setPanelWidth] = useState(450);
-  const [projects, setProjects] = useState<Project[]>([]);
-  const [selectedProject, setSelectedProject] = useState<string | undefined>(projectId);
+  const { projects, activeProjectId } = useProject();
+  const [selectedProject, setSelectedProject] = useState<string | undefined>(activeProjectId ?? projectId);
   const messagesEndRef = useRef<HTMLDivElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const isResizing = useRef(false);
-
-  // Fetch projects on mount
-  useEffect(() => {
-    const fetchProjects = async () => {
-      try {
-        const response = await authenticatedFetch('/api/projects');
-        if (response.ok) {
-          const data = await response.json();
-          setProjects(data.items || []);
-        }
-      } catch (err) {
-        console.warn('Failed to fetch projects:', err);
-      }
-    };
-    fetchProjects();
-  }, []);
 
   // Auto-scroll to bottom
   const scrollToBottom = useCallback(() => {
@@ -322,7 +302,8 @@ export function RAGChatPanel({ isOpen, onClose, initialQuestion, projectId }: RA
           <select
             value={selectedProject || ''}
             onChange={(e) => setSelectedProject(e.target.value || undefined)}
-            disabled={isStreaming}
+            disabled={isStreaming || !!activeProjectId}
+            title={activeProjectId ? "Switch the active project in the header to change scope" : "Limit chat to one project"}
           >
             <option value="">All Projects</option>
             {projects.map((p) => (
