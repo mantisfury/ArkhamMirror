@@ -147,7 +147,7 @@ class TestSentenceChunking:
         chunks = chunker.chunk_text(text, "doc-123")
 
         assert len(chunks) == 1
-        assert chunks[0].text == "This is a single sentence"
+        assert chunks[0].text == text
 
     def test_chunk_multiple_sentences(self):
         """Test chunking multiple sentences."""
@@ -340,3 +340,53 @@ class TestChunkingEdgeCases:
 
         for chunk in chunks:
             assert chunk.document_id == "my-doc-id"
+
+
+def assert_source_spans(text, chunks, size):
+    """Every non-whitespace source character occurs exactly once, at its own offset."""
+    previous = 0
+    for index, chunk in enumerate(chunks):
+        start, end = chunk.char_start, chunk.char_end
+        assert previous <= start < end <= len(text)
+        assert not text[previous:start].strip()
+        assert chunk.text == text[start:end]
+        assert end - start <= size
+        assert chunk.token_count == len(chunk.text.split())
+        assert chunk.page_number == 7 and chunk.chunk_index == index
+        previous = end
+    assert not text[previous:].strip()
+
+
+@pytest.mark.parametrize("text,size", [
+    ("  Alpha.  \n  Beta?\t\tGamma.\nDelta.    Alpha.  Beta?  ", 18),
+    (" \n\t \r\n ", 1),
+    ("evidence", 1),
+    ("o" * 9001, 500),
+    ("Zoë\u2003李\n🌊 " * 311, 31),
+    ("  first\n\n" + " " * 3000 + "second!", 6),
+    ("abcd. Efgh.", 10),  # must count the space between sentences
+])
+def test_sentence_offsets_and_size(text, size):
+    chunks = TextChunker(chunk_size=size, method="sentence").chunk_text(text, "scan", 7)
+    assert_source_spans(text, chunks, size)
+
+
+def test_scan_preserves_word_boundaries_and_tail():
+    text = "some words\tand\nothers " * 145 + "lastmarker"
+    chunks = TextChunker(method="sentence").chunk_text(text, "scan", 7)
+    assert_source_spans(text, chunks, 500)
+    assert len(chunks) > 1
+    assert [word for chunk in chunks for word in chunk.text.split()] == text.split()
+    assert chunks[-1].text.endswith("lastmarker")
+
+
+def test_semantic_boundaries_use_original_page_offsets(monkeypatch):
+    import numpy as np
+
+    text = "  First point.\n  Second point.\tThird point.  " + "unpunctuated " * 50
+    chunker = TextChunker(chunk_size=42, method="semantic")
+    monkeypatch.setattr(chunker, "_get_sentence_embeddings",
+                        lambda spans: np.ones((len(spans), 2)))
+    chunks = chunker.chunk_text(text, "scan", 7)
+    assert_source_spans(text, chunks, 42)
+    assert all(c.chunk_method == "semantic" for c in chunks)

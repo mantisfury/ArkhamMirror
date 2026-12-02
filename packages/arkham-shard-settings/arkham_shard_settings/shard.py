@@ -6,6 +6,9 @@ Provides centralized settings management for ArkhamFrame.
 
 import json
 import logging
+import math
+import uuid
+from sqlalchemy import text
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -65,7 +68,7 @@ class SettingsShard(ArkhamShard):
         # Get optional services
         self._storage = frame.get_service("storage")
         if not self._storage:
-            logger.info("Storage service not available - backup features limited")
+            logger.info("Storage service not available")
 
         # Initialize database schema
         await self._create_schema()
@@ -123,10 +126,6 @@ class SettingsShard(ArkhamShard):
         if not self._db:
             raise RuntimeError("Shard not initialized")
 
-        # Check cache first
-        if key in self._settings_cache:
-            return self._settings_cache[key]
-
         # Query database - settings can be tenant-specific or global (NULL tenant_id)
         tenant_id = self.get_tenant_id_or_none()
         if tenant_id:
@@ -136,7 +135,7 @@ class SettingsShard(ArkhamShard):
             )
         else:
             row = await self._db.fetch_one(
-                "SELECT * FROM arkham_settings WHERE key = :key",
+                "SELECT * FROM arkham_settings WHERE key = :key AND tenant_id IS NULL",
                 {"key": key}
             )
 
@@ -345,6 +344,9 @@ class SettingsShard(ArkhamShard):
             query += " AND (tenant_id = :tenant_id OR tenant_id IS NULL)"
             params["tenant_id"] = str(tenant_id)
 
+        if not tenant_id:
+            query += " AND tenant_id IS NULL"
+
         if category:
             query += " AND category = :category"
             params["category"] = category
@@ -386,14 +388,12 @@ class SettingsShard(ArkhamShard):
         if not self._db:
             raise RuntimeError("Shard not initialized")
 
-        # Stub implementation
+        updated = await self.apply_settings(settings, category=category)
         if self._event_bus:
             await self._event_bus.emit("settings.category.updated", {
-                "category": category,
-                "count": len(settings),
+                "category": category, "count": len(updated),
             }, "settings")
-
-        return []
+        return updated
 
     async def validate_setting(self, key: str, value: Any) -> SettingsValidationResult:
         """
@@ -424,6 +424,8 @@ class SettingsShard(ArkhamShard):
 
         if data_type == SettingType.BOOLEAN:
             if isinstance(value, str):
+                if value.lower() not in ("true", "false", "1", "0", "yes", "no"):
+                    errors.append("Value must be a boolean")
                 coerced_value = value.lower() in ("true", "1", "yes")
             elif not isinstance(value, bool):
                 errors.append("Value must be a boolean")
@@ -431,13 +433,15 @@ class SettingsShard(ArkhamShard):
         elif data_type == SettingType.INTEGER:
             try:
                 coerced_value = int(value)
-            except (ValueError, TypeError):
+            except (ValueError, TypeError, OverflowError):
                 errors.append("Value must be an integer")
 
         elif data_type == SettingType.FLOAT:
             try:
                 coerced_value = float(value)
-            except (ValueError, TypeError):
+                if not math.isfinite(coerced_value):
+                    errors.append("Value must be finite")
+            except (ValueError, TypeError, OverflowError):
                 errors.append("Value must be a number")
 
         elif data_type == SettingType.STRING:
@@ -479,78 +483,189 @@ class SettingsShard(ArkhamShard):
             coerced_value=coerced_value
         )
 
-    # === Profiles ===
-
-    async def list_profiles(self) -> List[SettingsProfile]:
-        """Get all settings profiles."""
-        if not self._db:
-            raise RuntimeError("Shard not initialized")
-
-        return []
-
-    async def get_profile(self, profile_id: str) -> Optional[SettingsProfile]:
-        """Get a profile by ID."""
-        if not self._db:
-            raise RuntimeError("Shard not initialized")
-
-        return None
-
-    async def create_profile(
-        self,
-        name: str,
-        description: str = "",
-        settings: Optional[Dict[str, Any]] = None
-    ) -> SettingsProfile:
-        """
-        Create a new settings profile.
-
-        Args:
-            name: Profile name
-            description: Profile description
-            settings: Optional settings to include (uses current if None)
-
-        Returns:
-            Created profile
-        """
-        if not self._db:
-            raise RuntimeError("Shard not initialized")
-
-        import uuid
-        profile = SettingsProfile(
-            id=str(uuid.uuid4()),
-            name=name,
-            description=description,
-            settings=settings or {},
+    # Portable preferences exclude secrets, installation-specific endpoints and
+    # unrecognized keys. The database and the uploaded JSON are both rechecked.
+    @staticmethod
+    def _portable(setting: Setting) -> bool:
+        return (
+            setting.key != "llm.endpoint"
+            and not (setting.is_readonly or setting.is_hidden)
+            and setting.data_type != SettingType.SECRET
         )
+
+    async def portable_settings(self) -> Dict[str, Setting]:
+        allowed = {s.key for s in DEFAULT_SETTINGS if self._portable(s)}
+        return {s.key: s for s in await self.get_all_settings()
+                if s.key in allowed and self._portable(s)}
+
+    async def _validate_values(self, values, available):
+        if not isinstance(values, dict):
+            raise ValueError("Expected a settings object")
+        validated = {}
+        for key, value in values.items():
+            if key not in available:
+                raise ValueError(f"Setting cannot be imported: {key}")
+            result = await self.validate_setting(key, value)
+            if not result.is_valid:
+                raise ValueError(f"Invalid setting: {key}")
+            validated[key] = result.coerced_value
+        return validated
+
+    async def apply_settings(self, values, *, category=None, merge=True, profiles=None):
+        """Validate the whole batch, then persist it and its history together."""
+        available = await self.portable_settings()
+        if category is not None:
+            available = {k: s for k, s in available.items() if s.category.value == category}
+        checked = await self._validate_values(values, available)
+        if not merge:
+            checked = {**{k: s.default_value for k, s in available.items()}, **checked}
+        snapshots = []
+        for item in profiles or []:
+            snapshots.append(await self._new_profile(**item))
+        tenant = str(self.get_tenant_id())
+        changed = []
+        with self._db._engine.begin() as conn:
+            for key, value in sorted(checked.items()):
+                params = {"tenant": tenant, "key": key, "value": json.dumps(value, allow_nan=False)}
+                old = conn.execute(text("""
+                    SELECT value FROM arkham_settings WHERE key=:key
+                    AND (tenant_id=:tenant OR tenant_id IS NULL)
+                    AND NOT is_hidden AND NOT is_readonly AND data_type != 'secret'
+                    FOR UPDATE
+                """), params).first()
+                if old is None:
+                    raise ValueError(f"Setting unavailable: {key}")
+                if old[0] == value:
+                    continue
+                conn.execute(text("""
+                    UPDATE arkham_settings SET value=:value, modified_at=now() WHERE key=:key
+                """), params)
+                conn.execute(text("""
+                    INSERT INTO arkham_settings_changes (setting_key, tenant_id, old_value, new_value)
+                    VALUES (:key, :tenant, :old, :value)
+                """), {**params, "old": json.dumps(old[0])})
+                changed.append((key, old[0], value))
+            for profile in snapshots:
+                self._insert_profile(conn, profile, "profile")
+        self._settings_cache.clear()
+        for key, old, new in changed:
+            await self._event_bus.emit("settings.setting.updated", {
+                "key": key, "old_value": old, "new_value": new,
+                "requires_restart": available[key].requires_restart,
+            }, "settings")
+        return [await self.get_setting(key) for key in checked]
+
+    async def _snapshots(self, kind, snapshot_id=None):
+        query = """
+            SELECT id, name, description, settings, created_at, updated_at, is_default, is_builtin
+            FROM arkham_settings_profiles WHERE kind=:kind AND tenant_id=:tenant
+        """
+        params = {"tenant": str(self.get_tenant_id()), "kind": kind}
+        if snapshot_id is not None:
+            query += " AND id=:id"
+            params["id"] = snapshot_id
+        rows = await self._db.fetch_all(query + " ORDER BY created_at DESC, id", params)
+        return [SettingsProfile(**row) for row in rows]
+
+    async def _new_profile(self, name, description="", settings=None):
+        if not name.strip() or len(name) > 100:
+            raise ValueError("A name of 1 to 100 characters is required")
+        available = await self.portable_settings()
+        if settings is None:
+            settings = {k: s.value for k, s in available.items()}
+        return SettingsProfile(
+            id=str(uuid.uuid4()), name=name, description=description,
+            settings=await self._validate_values(settings, available),
+        )
+
+    def _insert_profile(self, conn, profile, kind):
+        conn.execute(text("""
+            INSERT INTO arkham_settings_profiles
+                (id, tenant_id, kind, name, description, settings, created_at, updated_at)
+            VALUES (:id, :tenant, :kind, :name, :description, :settings, :created, :updated)
+        """), {
+            "id": profile.id, "tenant": str(self.get_tenant_id()), "kind": kind,
+            "name": profile.name, "description": profile.description,
+            "settings": json.dumps(profile.settings, allow_nan=False),
+            "created": profile.created_at, "updated": profile.updated_at,
+        })
+
+    async def _delete_snapshot(self, snapshot_id, kind):
+        return bool(await self._db.execute_affected("""
+            DELETE FROM arkham_settings_profiles
+            WHERE id=:id AND tenant_id=:tenant AND kind=:kind AND NOT is_builtin
+        """, {"id": snapshot_id, "tenant": str(self.get_tenant_id()), "kind": kind}))
+
+    async def list_profiles(self):
+        return await self._snapshots("profile")
+
+    async def get_profile(self, profile_id):
+        return next(iter(await self._snapshots("profile", profile_id)), None)
+
+    async def create_profile(self, name, description="", settings=None):
+        profile = await self._new_profile(name, description, settings)
+        with self._db._engine.begin() as conn:
+            self._insert_profile(conn, profile, "profile")
         return profile
 
-    async def apply_profile(self, profile_id: str) -> bool:
-        """
-        Apply a settings profile.
+    async def update_profile(self, profile_id, name, description="", settings=None):
+        profile = await self.get_profile(profile_id)
+        if not profile or profile.is_builtin:
+            return None
+        if settings is None:
+            settings = profile.settings
+        updated = await self._new_profile(name, description, settings)
+        await self._db.execute("""
+            UPDATE arkham_settings_profiles
+            SET name=:name, description=:description, settings=:settings, updated_at=now()
+            WHERE id=:id AND tenant_id=:tenant AND kind='profile' AND NOT is_builtin
+        """, {"id": profile_id, "tenant": str(self.get_tenant_id()), "name": name,
+              "description": description, "settings": json.dumps(updated.settings, allow_nan=False)})
+        return await self.get_profile(profile_id)
 
-        Args:
-            profile_id: Profile ID to apply
-
-        Returns:
-            True if successful
-        """
-        if not self._db:
-            raise RuntimeError("Shard not initialized")
-
-        # Stub implementation
-        if self._event_bus:
-            await self._event_bus.emit("settings.profile.applied", {
-                "profile_id": profile_id,
-            }, "settings")
-
+    async def apply_profile(self, profile_id):
+        profile = await self.get_profile(profile_id)
+        if not profile:
+            return False
+        await self.apply_settings(profile.settings)
+        await self._event_bus.emit("settings.profile.applied", {"profile_id": profile_id}, "settings")
         return True
 
-    async def delete_profile(self, profile_id: str) -> bool:
-        """Delete a settings profile."""
-        if not self._db:
-            raise RuntimeError("Shard not initialized")
+    async def delete_profile(self, profile_id):
+        return await self._delete_snapshot(profile_id, "profile")
 
+    @staticmethod
+    def _backup(profile):
+        return SettingsBackup(
+            id=profile.id, name=profile.name, description=profile.description,
+            settings_count=len(profile.settings), created_at=profile.created_at,
+            file_size=len(json.dumps(profile.settings).encode("utf8")), includes_shards=False,
+        )
+
+    async def create_backup(self, name="", description=""):
+        profile = await self._new_profile(name or datetime.utcnow().strftime("backup_%Y%m%d_%H%M%S"), description)
+        with self._db._engine.begin() as conn:
+            self._insert_profile(conn, profile, "backup")
+        await self._event_bus.emit("settings.backup.created", {"backup_id": profile.id}, "settings")
+        return self._backup(profile)
+
+    async def list_backups(self):
+        return [self._backup(p) for p in await self._snapshots("backup")]
+
+    async def get_backup(self, backup_id):
+        rows = await self._snapshots("backup", backup_id)
+        return self._backup(rows[0]) if rows else None
+
+    async def restore_backup(self, backup_id):
+        rows = await self._snapshots("backup", backup_id)
+        if not rows:
+            return False
+        await self.apply_settings(rows[0].settings)
+        await self._event_bus.emit("settings.backup.restored", {"backup_id": backup_id}, "settings")
         return True
+
+    async def delete_backup(self, backup_id):
+        return await self._delete_snapshot(backup_id, "backup")
 
     # === Shard Settings ===
 
@@ -577,74 +692,7 @@ class SettingsShard(ArkhamShard):
         if not self._db:
             raise RuntimeError("Shard not initialized")
 
-        return True
-
-    # === Backup/Restore ===
-
-    async def create_backup(
-        self,
-        name: str = "",
-        description: str = ""
-    ) -> Optional[SettingsBackup]:
-        """
-        Create a backup of all settings.
-
-        Args:
-            name: Backup name
-            description: Backup description
-
-        Returns:
-            Created backup or None if storage unavailable
-        """
-        if not self._db:
-            raise RuntimeError("Shard not initialized")
-
-        if not self._storage:
-            logger.warning("Cannot create backup: storage service unavailable")
-            return None
-
-        # Stub implementation
-        if self._event_bus:
-            await self._event_bus.emit("settings.backup.created", {"name": name}, "settings")
-
-        return None
-
-    async def list_backups(self) -> List[SettingsBackup]:
-        """List all available backups."""
-        if not self._db:
-            raise RuntimeError("Shard not initialized")
-
-        return []
-
-    async def restore_backup(self, backup_id: str) -> bool:
-        """
-        Restore settings from a backup.
-
-        Args:
-            backup_id: Backup ID to restore
-
-        Returns:
-            True if successful
-        """
-        if not self._db:
-            raise RuntimeError("Shard not initialized")
-
-        # Stub implementation
-        if self._event_bus:
-            await self._event_bus.emit("settings.backup.restored", {
-                "backup_id": backup_id,
-            }, "settings")
-
-        return True
-
-    async def delete_backup(self, backup_id: str) -> bool:
-        """Delete a backup."""
-        if not self._db:
-            raise RuntimeError("Shard not initialized")
-
-        return True
-
-    # === Private Methods ===
+        return False
 
     async def _create_schema(self) -> None:
         """Create database schema for settings."""
@@ -685,6 +733,10 @@ class SettingsShard(ArkhamShard):
                 metadata JSONB DEFAULT '{}'
             )
         """)
+
+        await self._db.execute(
+            "ALTER TABLE arkham_settings_profiles ADD COLUMN IF NOT EXISTS kind TEXT NOT NULL DEFAULT 'profile'"
+        )
 
         # Create change history table for auditing
         await self._db.execute("""
@@ -844,7 +896,6 @@ class SettingsShard(ArkhamShard):
         validation = self._parse_jsonb(row.get("validation"), {})
         options = self._parse_jsonb(row.get("options"), [])
 
-        logger.debug(f"Parsed value for {row.get('key')}: {value!r}")
 
         return Setting(
             key=row["key"],

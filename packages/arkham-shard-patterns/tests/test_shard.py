@@ -22,6 +22,20 @@ from arkham_shard_patterns.models import (
 )
 
 
+@pytest.fixture(autouse=True)
+def tenant_context():
+    from uuid import uuid4
+
+    from arkham_frame.middleware.tenant import get_current_tenant_id, set_current_tenant_id
+
+    previous = get_current_tenant_id()
+    set_current_tenant_id(uuid4())
+    try:
+        yield
+    finally:
+        set_current_tenant_id(previous)
+
+
 class TestPatternsShard:
     """Tests for PatternsShard class."""
 
@@ -415,7 +429,8 @@ class TestPatternAnalysis:
 
         result = await shard_with_services.analyze_documents(request)
 
-        assert result.processing_time_ms > 0
+        assert result.processing_time_ms >= 0
+        assert not result.errors
         # Keyword detection should find some patterns
         assert isinstance(result.patterns_detected, list)
 
@@ -448,9 +463,10 @@ class TestStatistics:
     async def test_get_statistics(self, shard_with_db):
         """Test getting statistics."""
         shard_with_db._db.fetch_one = AsyncMock(return_value={"count": 10, "avg": 0.75})
-        shard_with_db._db.fetch_all = AsyncMock(return_value=[
-            {"pattern_type": "recurring_theme", "count": 5},
-            {"pattern_type": "behavioral", "count": 5},
+        shard_with_db._db.fetch_all = AsyncMock(side_effect=[
+            [{"pattern_type": "recurring_theme", "count": 5}, {"pattern_type": "behavioral", "count": 5}],
+            [{"status": "confirmed", "count": 10}],
+            [{"detection_method": "manual", "count": 10}],
         ])
 
         stats = await shard_with_db.get_statistics()

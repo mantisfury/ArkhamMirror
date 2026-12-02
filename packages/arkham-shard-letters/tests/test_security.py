@@ -27,17 +27,18 @@ BASE = "/api/letters"
 @pytest.fixture
 def api():
     tenant = SimpleNamespace(id=uuid4(), is_active=True)
-    user = SimpleNamespace(id=uuid4(), tenant_id=tenant.id, role="analyst", is_active=True)
+    user = SimpleNamespace(id=uuid4(), tenant_id=tenant.id, role="analyst", is_active=True, session_revision=0)
     user_db = AsyncMock()
     user_db.get.return_value = user
     session = AsyncMock()
+    session.scalar.return_value = 1  # live sign-in
     session.get.return_value = tenant
     app = FastAPI()
     app.add_middleware(TenantContextMiddleware)
     app.dependency_overrides[get_user_manager] = lambda: UserManager(user_db)
     app.dependency_overrides[get_async_session] = lambda: session
     app.include_router(router)
-    token = asyncio.run(get_jwt_strategy().write_token(user))
+    token = asyncio.run(get_jwt_strategy(session).write_token(user))
     with TestClient(app) as client:
         yield app, client, user, tenant, {"Authorization": f"Bearer {token}"}
 

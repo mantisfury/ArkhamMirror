@@ -1,248 +1,57 @@
-# Air-Gap Deployment Guide
+# Using ArkhamMirror offline
 
-This guide explains how to deploy SHATTERED in an air-gapped (offline) environment without internet access.
+The [private Docker setup](local-network.md) blocks outgoing connections from the app by default. Keyword search and English Tesseract OCR need no extra models. Semantic search compares the meaning of passages using a separate embedding model. It works offline only when compatible weights are installed and the documents are indexed with that model. A language model server on the host is unreachable in this setup.
 
-## Overview
+## Prepare the installation
 
-SHATTERED is designed to be 100% air-gappable when properly configured. The application itself contains no telemetry, analytics, or phone-home mechanisms. However, some ML components require pre-caching before deployment.
+For a computer that stays disconnected, build on a trusted, connected computer with the same processor architecture and Linux containers. Use a clean copy of the exact revision you plan to install. Follow the [local setup steps](local-network.md#start-a-private-installation) through the build step and then save the two images.
 
-## What Requires Internet Access
-
-| Component | Purpose | Pre-Cache Required |
-|-----------|---------|-------------------|
-| Google Fonts | UI typography | No (bundled locally via @fontsource) |
-| Embedding Models | Semantic search | Yes |
-| OCR Models | Text extraction from images | Yes |
-| LLM Inference | AI analysis | No (use local LLM like Ollama/LM Studio) |
-
-## Quick Start
-
-### 1. Enable Offline Mode
-
-Set the environment variable to prevent any automatic model downloads:
-
-```bash
-export ARKHAM_OFFLINE_MODE=true
+```sh
+docker image save -o arkham-images.tar shattered:local shattered-postgres:local
 ```
 
-Or in Docker Compose:
+Transfer the images and a clean copy of that same source revision, including the Compose files, scripts, configuration and migrations. Keep the build computer's credentials, `.env`, database and uploads off the transfer media. Record the archive's SHA-256 checksum separately and check it after transfer.
 
-```yaml
-services:
-  arkham-frame:
-    environment:
-      - ARKHAM_OFFLINE_MODE=true
+On the disconnected computer, use a local Docker Engine 28 or newer with the Compose plugin. Load the images. For a **new installation only**, generate fresh settings. If upgrading, keep the old credentials and follow the [backup and upgrade guide](../STARTUP.md#upgrading-existing-docker-installations).
+
+```sh
+docker image load -i arkham-images.tar
+python scripts/configure_local.py
+python scripts/local.py up
+python scripts/local.py status
 ```
 
-### 2. Pre-Cache ML Models
+Complete first-time account setup as described in the [local guide](local-network.md#start-a-private-installation). The launcher starts the prebuilt images without pulling new ones. Leave provider mode off.
 
-Before going offline, download required models on a connected machine.
+## Optional embedding model
 
-**Option A: Use the UI**
+The app uses a separate Docker volume named `shattered_model_cache`. Private mode mounts it read-only. The file worker, database and browser relay have no access to it. The volume survives app recreation. Provider mode makes the cache writable and allows general outgoing connections. It is unnecessary for importing a model you already have.
 
-1. Navigate to Settings > ML Models
-2. Click "Download" for each model you need
-3. Models are cached in `~/.cache/huggingface/hub/` and `~/.paddleocr/`
+**Use only a trusted, reviewed model and revision.** Model files are loaded by the app, outside the document worker. The following procedure assumes a complete, vetted Hugging Face Hub cache for the default `sentence-transformers/all-MiniLM-L6-v2` model. Include the Safetensors weights, tokenizer, Sentence Transformers and pooling settings. Keep the `refs/main`, `snapshots` and `blobs` layout intact. Check that any symbolic links resolve within the model folder. Exclude executable code, pickle weights, tokens and unrelated models. If you cannot establish the model's source and integrity, use keyword search.
 
-**Option B: Use Python Scripts**
+1. In the trusted cache's `hub` directory, archive just the model folder. Record the approved revision and archive checksum. Transfer the archive and verify its checksum.
 
-```bash
-# Download embedding model
-python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')"
-
-# Download PaddleOCR models
-python -c "from paddleocr import PaddleOCR; PaddleOCR(use_angle_cls=True, lang='en')"
-```
-
-### 3. Transfer Cache to Air-Gapped System
-
-Copy the model cache directories to your air-gapped system:
-
-```bash
-# Embedding models
-~/.cache/huggingface/hub/
-
-# OCR models
-~/.paddleocr/
-```
-
-### 4. Configure Cache Path (Optional)
-
-If you need to use a custom cache location:
-
-```bash
-export ARKHAM_MODEL_CACHE=/path/to/custom/cache
-export HF_HOME=/path/to/custom/cache
-```
-
-## Environment Variables
-
-| Variable | Description | Default |
-|----------|-------------|---------|
-| `ARKHAM_OFFLINE_MODE` | Prevent automatic model downloads | `false` |
-| `ARKHAM_MODEL_CACHE` | Custom model cache path | `~/.cache/huggingface/hub` |
-| `HF_HOME` | HuggingFace cache path | `~/.cache/huggingface` |
-| `HF_HUB_OFFLINE` | Set automatically when offline mode enabled | - |
-| `TRANSFORMERS_OFFLINE` | Set automatically when offline mode enabled | - |
-
-## Docker Deployment
-
-### Building with Pre-Cached Models
-
-Create a Dockerfile that includes pre-cached models:
-
-```dockerfile
-FROM python:3.11-slim
-
-# Install dependencies
-COPY requirements.txt .
-RUN pip install -r requirements.txt
-
-# Pre-cache embedding model
-RUN python -c "from sentence_transformers import SentenceTransformer; SentenceTransformer('sentence-transformers/all-MiniLM-L6-v2')"
-
-# Pre-cache OCR model (optional)
-RUN python -c "from paddleocr import PaddleOCR; PaddleOCR(use_angle_cls=True, lang='en')"
-
-# Copy application
-COPY . /app
-WORKDIR /app
-
-# Enable offline mode
-ENV ARKHAM_OFFLINE_MODE=true
-
-CMD ["python", "-m", "uvicorn", "arkham_frame.main:app", "--host", "0.0.0.0", "--port", "8100"]
-```
-
-### Using Volume Mounts
-
-Mount pre-cached models from the host:
-
-```yaml
-services:
-  arkham-frame:
-    image: arkham-frame:latest
-    environment:
-      - ARKHAM_OFFLINE_MODE=true
-      - ARKHAM_MODEL_CACHE=/models
-    volumes:
-      - ./models/huggingface:/models
-      - ./models/paddleocr:/root/.paddleocr
-```
-
-## Available Models
-
-### Embedding Models (sentence-transformers)
-
-| Model | Size | Description |
-|-------|------|-------------|
-| `all-MiniLM-L6-v2` | ~90 MB | Default. Fast, good quality. |
-| `all-mpnet-base-v2` | ~420 MB | Higher quality, slower. |
-| `multi-qa-MiniLM-L6-cos-v1` | ~90 MB | Optimized for Q&A. |
-
-### OCR Models (PaddleOCR)
-
-| Model | Size | Description |
-|-------|------|-------------|
-| `paddleocr-en` | ~150 MB | English text recognition. |
-| `paddleocr-ch` | ~180 MB | Chinese (also supports English). |
-
-## Verifying Air-Gap Readiness
-
-Use the API to check if all required models are installed:
-
-```bash
-curl http://localhost:8100/api/settings/models/offline-status
-```
-
-Response:
-```json
-{
-  "offline_mode": true,
-  "ready_for_airgap": true,
-  "installed_count": 3,
-  "missing_models": []
-}
-```
-
-## Using Local LLM
-
-For AI analysis features without cloud access, use a local LLM:
-
-### Option 1: LM Studio (Recommended)
-
-1. Install [LM Studio](https://lmstudio.ai/)
-2. Download a model (e.g., Mistral, Llama)
-3. Start the local server (default: `http://localhost:1234/v1`)
-4. Configure SHATTERED:
-
-```bash
-export LLM_ENDPOINT=http://localhost:1234/v1
-```
-
-### Option 2: Ollama
-
-1. Install [Ollama](https://ollama.ai/)
-2. Pull a model: `ollama pull mistral`
-3. Ollama runs on `http://localhost:11434`
-4. Configure SHATTERED:
-
-```bash
-export LLM_ENDPOINT=http://localhost:11434/v1
-```
-
-## Troubleshooting
-
-### "Model not found" errors in offline mode
-
-The model is not cached locally. You need to:
-1. Temporarily disable offline mode
-2. Download the model via UI or script
-3. Re-enable offline mode
-
-### Models downloading on startup
-
-`ARKHAM_OFFLINE_MODE` may not be set correctly. Verify:
-
-```bash
-echo $ARKHAM_OFFLINE_MODE  # Should print "true"
-```
-
-### Docker container can't find models
-
-Ensure volume mounts are correct and the cache directories exist:
-
-```bash
-ls -la /models/models--sentence-transformers--all-MiniLM-L6-v2/
-```
-
-## Network Verification
-
-To verify no external connections are made, you can:
-
-1. **Use network monitoring**:
-   ```bash
-   # Linux
-   sudo tcpdump -i any 'not host localhost and not host 127.0.0.1'
+   ```sh
+   tar -cf minilm.tar models--sentence-transformers--all-MiniLM-L6-v2
    ```
 
-2. **Use Docker network isolation**:
-   ```yaml
-   services:
-     arkham-frame:
-       network_mode: none  # Complete network isolation
+2. On the destination, stop the app with `python scripts/local.py stop`. Run the import below from the folder containing the archive. Use a Unix shell or Windows Command Prompt for the input redirection. The temporary container has no network, host directory mounts, provider keys or case files. It writes as the app user to the model volume. This is a first import and it refuses to overwrite existing files.
+
+   ```sh
+   docker run --rm -i --pull never --network none --read-only --cap-drop ALL --mount type=volume,source=shattered_model_cache,target=/app/embedding_cache --entrypoint tar shattered:local -xf - -C /app/embedding_cache --keep-old-files < minilm.tar
    ```
 
-3. **Check firewall logs** for any blocked outbound connections
+3. In the repository folder, confirm `.env` uses the default `EMBED_MODEL` or leaves it unset. Start private mode and verify the installed model can turn a test phrase into a vector with 384 numbers.
 
-## Summary
+   ```sh
+   python scripts/local.py up
+   docker compose -f docker-compose.yml exec app python -c "from arkham_shard_embed.embedder import EmbedConfig, EmbeddingManager; print(len(EmbeddingManager(EmbedConfig(model='all-MiniLM-L6-v2', device='cpu')).embed_text('sample text')))"
+   ```
 
-For a fully air-gapped deployment:
+4. Test semantic search on a small, non-sensitive indexed document. If loading fails, check the cache layout, file permissions and approved revision. Changing the embedding model requires rebuilding the document vectors. Hybrid search may fall back to keywords.
 
-1. Set `ARKHAM_OFFLINE_MODE=true`
-2. Pre-cache embedding models (required for semantic search)
-3. Pre-cache OCR models (optional, only if using OCR)
-4. Use local LLM (LM Studio, Ollama, or vLLM)
-5. Verify via Settings > ML Models in the UI
+The automated offline check uses a tiny locally generated model. It verifies that a fresh container can load cached weights and calculate embeddings without a network. It does not validate the safety, completeness or search quality of imported models.
 
-The application will not make any external network requests when properly configured.
+## Backups and updates
+
+Back up the database, document volume and private configuration together. Preserve approved model archives and their checksums separately so you can restore the exact model. Updating the images requires another trusted transfer. The container settings cannot isolate the rest of the computer, your browser, removable media or backups.

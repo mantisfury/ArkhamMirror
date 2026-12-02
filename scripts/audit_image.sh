@@ -16,8 +16,10 @@ image_id=$(docker image inspect --format '{{.Id}}' "$image")
 "${GRYPE:-grype}" db status > "$output/advisory-db.txt"
 
 # Preserve all findings in the JSON; fail the release job for vendor-fixable High/Critical matches.
-python3 - "$output/advisories.grype.json" <<'PY'
+python3 - "$output/advisories.grype.json" "$image" <<'PY'
+from collections import Counter
 import json
+import os
 import sys
 
 with open(sys.argv[1], encoding="utf-8") as report:
@@ -30,6 +32,15 @@ for match in matches:
         blocking.add((vuln["severity"], vuln["id"], package["name"], package["version"]))
 for item in sorted(blocking):
     print(" ".join(item))
-print(f"{len(matches)} package/advisory matches; {len(blocking)} fixable High or Critical matches.")
+counts = Counter(m["vulnerability"]["severity"] for m in matches)
+summary = (
+    f"{sys.argv[2]} has {len(matches)} package/advisory matches, "
+    f"including {counts['Critical']} Critical and {counts['High']} High. "
+    f"{len(blocking)} fixable Critical or High matches block this build."
+)
+print(summary)
+if os.getenv("GITHUB_STEP_SUMMARY"):
+    with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as out:
+        print(summary + "\n", file=out)
 sys.exit(bool(blocking))
 PY

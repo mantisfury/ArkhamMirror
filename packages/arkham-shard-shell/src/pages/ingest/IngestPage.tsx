@@ -11,6 +11,7 @@
 import { useState, useRef, useCallback, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { Icon } from '../../components/common/Icon';
+import { useProject } from '../../context/ProjectContext';
 import { useToast } from '../../context/ToastContext';
 import { useUploadBatch, useQueue, usePending, useIngestSettings, useUpdateIngestSettings } from './api';
 import type { PendingJob, OcrMode, IngestSettings, IngestSettingsUpdate } from './api';
@@ -21,6 +22,11 @@ export function IngestPage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [isDragging, setIsDragging] = useState(false);
   const [selectedFiles, setSelectedFiles] = useState<File[]>([]);
+  const { activeProject, activeProjectId, ready, error: projectError } = useProject();
+  const destination = activeProjectId ?? 'global';
+  const destinationName = activeProject?.name ?? 'Global (unassigned)';
+  const [stagedCase, setStagedCase] = useState<string | null>(null);
+  const changed = selectedFiles.length > 0 && stagedCase !== destination;
   const [ocrMode, setOcrMode] = useState<OcrMode>('auto');
   const [showSettings, setShowSettings] = useState(false);
 
@@ -58,23 +64,30 @@ export function IngestPage() {
     e.stopPropagation();
   }, []);
 
+  const stageFiles = useCallback((files: File[]) => {
+    if (!files.length || uploading) return;
+    if (!ready || changed) {
+      toast.warning('Confirm the upload destination before adding files.');
+      return;
+    }
+    setStagedCase(destination);
+    setSelectedFiles(prev => [...prev, ...files]);
+  }, [changed, destination, ready, toast, uploading]);
+
   const handleDrop = useCallback((e: React.DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
     setIsDragging(false);
 
     const files = Array.from(e.dataTransfer.files);
-    if (files.length > 0) {
-      setSelectedFiles(prev => [...prev, ...files]);
-    }
-  }, []);
+    stageFiles(files);
+  }, [stageFiles]);
 
   const handleFileSelect = useCallback((e: React.ChangeEvent<HTMLInputElement>) => {
     const files = e.target.files ? Array.from(e.target.files) : [];
-    if (files.length > 0) {
-      setSelectedFiles(prev => [...prev, ...files]);
-    }
-  }, []);
+    e.target.value = '';
+    stageFiles(files);
+  }, [stageFiles]);
 
   const handleRemoveFile = useCallback((index: number) => {
     setSelectedFiles(prev => prev.filter((_, i) => i !== index));
@@ -86,12 +99,13 @@ export function IngestPage() {
       return;
     }
 
+    if (!ready || changed || !stagedCase) return;
     try {
-      const result = await uploadBatch(selectedFiles, 'user', ocrMode);
+      const result = await uploadBatch(selectedFiles, stagedCase, 'user', ocrMode);
       if (result.failed > 0) {
-        toast.warning(`Uploaded ${result.total_files} file(s), ${result.failed} failed`);
+        toast.warning(`${result.failed} file(s) failed. Check the ingest queue for details or retry indexing in Documents.`);
       } else {
-        toast.success(`Uploaded ${result.total_files} file(s)`);
+        toast.success(`Received ${result.total_files} file(s). Check the queue for completion.`);
       }
       setSelectedFiles([]);
       refetchQueue();
@@ -99,7 +113,7 @@ export function IngestPage() {
     } catch (error) {
       toast.error(error instanceof Error ? error.message : 'Upload failed');
     }
-  }, [selectedFiles, uploadBatch, toast, refetchQueue, refetchPending, ocrMode]);
+  }, [ready, changed, stagedCase, selectedFiles, uploadBatch, toast, refetchQueue, refetchPending, ocrMode]);
 
   const formatFileSize = (bytes: number): string => {
     if (bytes < 1024) return `${bytes} B`;
@@ -404,6 +418,17 @@ export function IngestPage() {
 
       {/* File Upload Dropzone */}
       <section className="upload-section">
+        <p role="status">
+          {projectError
+            ? 'Destination unavailable. Select a case or Global in the header.'
+            : ready ? <>Upload destination <strong>{destinationName}</strong></> : 'Checking upload destination…'}
+        </p>
+        {changed && ready && !uploading && (
+          <div role="alert">
+            The case changed after you selected these files. Switch back or confirm the new destination.
+            <button type="button" onClick={() => setStagedCase(destination)}>Use {destinationName}</button>
+          </div>
+        )}
         <div
           className={`dropzone ${isDragging ? 'dragging' : ''}`}
           onDragEnter={handleDragEnter}
@@ -488,7 +513,7 @@ export function IngestPage() {
               </div>
             </div>
             <div className="upload-actions">
-              <button className="button-primary" onClick={handleUpload} disabled={uploading}>
+              <button className="button-primary" onClick={handleUpload} disabled={uploading || !ready || changed}>
                 {uploading ? (
                   <>
                     <Icon name="Loader" size={18} className="spinner" />

@@ -4,8 +4,8 @@ import logging
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, HTTPException
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException, Query
+from pydantic import BaseModel, Field
 
 logger = logging.getLogger(__name__)
 
@@ -88,8 +88,8 @@ class ParseDocumentResponse(BaseModel):
 
 class ChunkTextRequest(BaseModel):
     text: str
-    chunk_size: int = 500
-    overlap: int = 50
+    chunk_size: int = Field(default=500, ge=1)
+    overlap: int = Field(default=50, ge=0)
     method: str = "sentence"
 
 
@@ -135,7 +135,7 @@ async def parse_text(request: ParseTextRequest):
     if not _ner_extractor:
         raise HTTPException(status_code=503, detail="Parse service not initialized")
 
-    from time import time
+    from time import perf_counter as time
     start_time = time()
 
     entities = []
@@ -185,95 +185,31 @@ async def parse_text(request: ParseTextRequest):
 
 @router.post("/document/{doc_id}", response_model=ParseDocumentResponse)
 async def parse_document(doc_id: str):
-    """
-    Parse a document and extract all entities, dates, and chunks.
-
-    This dispatches a job to the cpu-ner worker pool for heavy processing.
-    Returns immediately with job ID. Listen for parse.document.completed event.
-    """
-    if not _worker_service:
-        raise HTTPException(status_code=503, detail="Worker service not available")
-
-    # Dispatch to cpu-ner worker pool
-    job_id = str(uuid.uuid4())
-    job = await _worker_service.enqueue(
-        pool="cpu-ner",
-        job_id=job_id,
-        payload={
-            "document_id": doc_id,
-            "job_type": "parse_document",
-        },
-        priority=2,
-    )
-
-    logger.info(f"Dispatched parse job {job_id} for document {doc_id}")
-
-    # Emit event
-    if _event_bus:
-        await _event_bus.emit(
-            "parse.document.started",
-            {
-                "document_id": doc_id,
-                "job_id": job_id,
-            },
-            source="parse-shard",
-        )
-
-    return ParseDocumentResponse(
-        document_id=doc_id,
-        entities=[],
-        dates=[],
-        chunks=[],
-        total_entities=0,
-        total_chunks=0,
-        status="processing",
-        processing_time_ms=0.0,
-    )
+    """Parse the stored pages and return the completed result."""
+    result = await parse_document_sync(doc_id)
+    return ParseDocumentResponse(**result, status="completed")
 
 
 @router.post("/document/{doc_id}/sync")
 async def parse_document_sync(doc_id: str, save_chunks: bool = True):
-    """
-    Parse a document synchronously and return results.
-
-    This calls parse_document directly without going through the worker queue.
-    Useful for testing, debugging, and re-parsing existing documents.
-
-    Args:
-        doc_id: Document ID to parse
-        save_chunks: Whether to save chunks to database (default: True)
-
-    Returns:
-        Full parse result with entities, dates, chunks, and timing info
-    """
     if not _parse_shard:
         raise HTTPException(status_code=503, detail="Parse shard not initialized")
-
     try:
         result = await _parse_shard.parse_document(doc_id, save_chunks=save_chunks)
-
-        # Emit parse completion event so embed shard can auto-embed
-        if save_chunks and _event_bus:
-            await _event_bus.emit(
-                "parse.document.completed",
-                {
-                    "document_id": doc_id,
-                    "entities": result.get("total_entities", 0),
-                    "chunks": result.get("total_chunks", 0),
-                    "chunks_saved": result.get("chunks_saved", 0),
-                    "entities_saved": result.get("entities_saved", 0),
-                    "chunk_ids": result.get("chunk_ids", []),
-                    "entity_ids": result.get("entity_ids", []),
-                    "output_ids": result.get("chunk_ids", []),  # For provenance linking
-                    "output_table": "arkham_document_chunks",
-                },
-                source="parse-shard",
-            )
-
+        if not result.get("pages_processed"):
+            raise HTTPException(status_code=422, detail="Document has no extracted pages. Try OCR first.")
         return result
-    except Exception as e:
-        logger.error(f"Sync parse failed for {doc_id}: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Document unavailable") from None
+
+
+async def require_parsed_document(doc_id):
+    if not _parse_shard or not _parse_shard._frame:
+        raise HTTPException(status_code=503, detail="Parse shard not initialized")
+    try:
+        await _parse_shard.document_owner(doc_id)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="Document unavailable") from None
 
 
 @router.get("/entities/{doc_id}")
@@ -283,8 +219,7 @@ async def get_entities(doc_id: str):
 
     Returns entities that were previously extracted and stored in the entities shard.
     """
-    if not _parse_shard or not _parse_shard._frame:
-        raise HTTPException(status_code=503, detail="Parse shard not initialized")
+    await require_parsed_document(doc_id)
 
     # Try to get entities from the entities shard
     try:
@@ -315,8 +250,7 @@ async def get_chunks(doc_id: str):
 
     Returns chunks that were previously created and stored.
     """
-    if not _parse_shard or not _parse_shard._frame:
-        raise HTTPException(status_code=503, detail="Parse shard not initialized")
+    await require_parsed_document(doc_id)
 
     doc_service = _parse_shard._frame.get_service("documents")
     if not doc_service:
@@ -427,167 +361,70 @@ async def link_entities(request: EntityLinkRequest):
     )
 
 
+def _scope():
+    from arkham_frame.middleware.tenant import get_current_tenant_id
+
+    if not _parse_shard or not _parse_shard._frame:
+        raise HTTPException(status_code=503, detail="Parse service unavailable")
+    frame = _parse_shard._frame
+    tenant = get_current_tenant_id()
+    if tenant is None:
+        raise HTTPException(status_code=403, detail="Organization required")
+    params = {"tenant": str(tenant)}
+    where = "d.tenant_id = :tenant"
+    if frame.active_project_id:
+        params["project"] = frame.active_project_id
+        where += " AND d.project_id = :project"
+    return frame.get_service("database"), where, params
+
+
 @router.get("/stats")
 async def get_parse_stats():
-    """
-    Get parsing statistics.
-
-    Returns counts of entities, chunks, and documents with chunks.
-    """
-    if not _parse_shard or not _parse_shard._frame:
-        return {
-            "total_entities": 0,
-            "total_chunks": 0,
-            "total_documents_parsed": 0,
-            "entity_types": {},
-        }
-
-    db = _parse_shard._frame.get_service("database")
-    if not db or not db._engine:
-        return {
-            "total_entities": 0,
-            "total_chunks": 0,
-            "total_documents_parsed": 0,
-            "entity_types": {},
-        }
-
-    try:
-        from sqlalchemy import text
-
-        with db._engine.connect() as conn:
-            # Get total chunks
-            result = conn.execute(text("SELECT COUNT(*) FROM arkham_frame.chunks"))
-            total_chunks = result.scalar() or 0
-
-            # Get documents with chunks (parsed documents)
-            result = conn.execute(text(
-                "SELECT COUNT(DISTINCT document_id) FROM arkham_frame.chunks"
-            ))
-            total_documents_parsed = result.scalar() or 0
-
-            # Get total entities from entities shard table
-            total_entities = 0
-            entity_types = {}
-            try:
-                result = conn.execute(text(
-                    "SELECT COUNT(*) FROM arkham_entities WHERE canonical_id IS NULL"
-                ))
-                total_entities = result.scalar() or 0
-
-                # Get entity counts by type
-                result = conn.execute(text(
-                    "SELECT entity_type, COUNT(*) as count FROM arkham_entities WHERE canonical_id IS NULL GROUP BY entity_type"
-                ))
-                for row in result:
-                    entity_types[row[0]] = row[1]
-            except Exception:
-                # Table may not exist yet
-                pass
-
-        return {
-            "total_entities": total_entities,
-            "total_chunks": total_chunks,
-            "total_documents_parsed": total_documents_parsed,
-            "entity_types": entity_types,
-        }
-
-    except Exception as e:
-        logger.error(f"Failed to get parse stats: {e}")
-        return {
-            "total_entities": 0,
-            "total_chunks": 0,
-            "total_documents_parsed": 0,
-            "entity_types": {},
-        }
-
-
-# --- List Endpoints for Dashboard ---
+    db, where, params = _scope()
+    counts = await db.fetch_one(f"""
+        SELECT count(*) AS total_chunks, count(DISTINCT d.id) AS total_documents_parsed
+        FROM arkham_frame.chunks c JOIN arkham_frame.documents d ON d.id=c.document_id
+        WHERE {where}
+    """, params)
+    types = await db.fetch_all(f"""
+        SELECT e.entity_type, count(*) AS n FROM arkham_frame.entities e
+        JOIN arkham_frame.documents d ON d.id=e.document_id
+        WHERE {where} GROUP BY e.entity_type
+    """, params)
+    by_type = {r["entity_type"]: r["n"] for r in types}
+    return {**counts, "total_entities": sum(by_type.values()), "entity_types": by_type}
 
 
 @router.get("/chunks")
 async def list_all_chunks(
-    limit: int = 50,
-    offset: int = 0,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
     document_id: str | None = None,
 ):
+    db, where, params = _scope()
+    if document_id:
+        where += " AND d.id = :document"
+        params["document"] = document_id
+    source = f"""
+        FROM arkham_frame.chunks c JOIN arkham_frame.documents d ON d.id=c.document_id
+        WHERE {where}
     """
-    List all text chunks with pagination.
-
-    Args:
-        limit: Maximum number of chunks to return (default: 50)
-        offset: Number of chunks to skip (default: 0)
-        document_id: Optional filter by document ID
-    """
-    if not _parse_shard or not _parse_shard._frame:
-        raise HTTPException(status_code=503, detail="Parse shard not initialized")
-
-    db = _parse_shard._frame.get_service("database")
-    doc_service = _parse_shard._frame.get_service("documents")
-    if not db or not db._engine:
-        raise HTTPException(status_code=503, detail="Database not available")
-
-    try:
-        from sqlalchemy import text
-
-        with db._engine.connect() as conn:
-            # Build query
-            if document_id:
-                query = text("""
-                    SELECT c.id, c.document_id, c.chunk_index, c.text, c.page_number,
-                           c.start_char, c.end_char, c.token_count, c.vector_id,
-                           d.filename
-                    FROM arkham_frame.chunks c
-                    LEFT JOIN arkham_frame.documents d ON c.document_id = d.id
-                    WHERE c.document_id = :doc_id
-                    ORDER BY c.chunk_index
-                    LIMIT :limit OFFSET :offset
-                """)
-                result = conn.execute(query, {"doc_id": document_id, "limit": limit, "offset": offset})
-                
-                count_query = text("SELECT COUNT(*) FROM arkham_frame.chunks WHERE document_id = :doc_id")
-                total = conn.execute(count_query, {"doc_id": document_id}).scalar() or 0
-            else:
-                query = text("""
-                    SELECT c.id, c.document_id, c.chunk_index, c.text, c.page_number,
-                           c.start_char, c.end_char, c.token_count, c.vector_id,
-                           d.filename
-                    FROM arkham_frame.chunks c
-                    LEFT JOIN arkham_frame.documents d ON c.document_id = d.id
-                    ORDER BY c.document_id, c.chunk_index
-                    LIMIT :limit OFFSET :offset
-                """)
-                result = conn.execute(query, {"limit": limit, "offset": offset})
-                
-                count_query = text("SELECT COUNT(*) FROM arkham_frame.chunks")
-                total = conn.execute(count_query).scalar() or 0
-
-            chunks = []
-            for row in result:
-                chunks.append({
-                    "id": row.id,
-                    "document_id": row.document_id,
-                    "document_name": row.filename,
-                    "chunk_index": row.chunk_index,
-                    "text": row.text[:500] + "..." if len(row.text) > 500 else row.text,
-                    "full_text": row.text,
-                    "page_number": row.page_number,
-                    "start_char": row.start_char,
-                    "end_char": row.end_char,
-                    "token_count": row.token_count,
-                    "vector_id": row.vector_id,
-                })
-
-        return {
-            "chunks": chunks,
-            "total": total,
-            "limit": limit,
-            "offset": offset,
-            "has_more": offset + len(chunks) < total,
-        }
-
-    except Exception as e:
-        logger.error(f"Failed to list chunks: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+    total = (await db.fetch_one("SELECT count(*) AS n " + source, params))["n"]
+    rows = await db.fetch_all(f"""
+        SELECT c.id, c.document_id, c.chunk_index, c.text AS full_text, c.page_number,
+               c.start_char, c.end_char, c.token_count, c.vector_id,
+               d.filename AS document_name
+        {source}
+        ORDER BY c.document_id, c.chunk_index, c.id LIMIT :limit OFFSET :offset
+    """, {**params, "limit": limit, "offset": offset})
+    chunks = []
+    for row in rows:
+        body = row["full_text"]
+        chunks.append({**row, "text": body[:500] + "..." if len(body) > 500 else body})
+    return {
+        "chunks": chunks, "total": total, "limit": limit, "offset": offset,
+        "has_more": offset + len(chunks) < total,
+    }
 
 
 # --- Chunking Configuration Endpoints ---
@@ -627,28 +464,18 @@ async def update_chunking_config(request: UpdateChunkingConfigRequest):
     if not _chunker:
         raise HTTPException(status_code=503, detail="Chunker not initialized")
 
-    # Validate method if provided
-    if request.chunk_method and request.chunk_method not in ["fixed", "sentence", "semantic"]:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Invalid chunk_method. Must be one of: fixed, sentence, semantic"
-        )
+    method = _chunker.method if request.chunk_method is None else request.chunk_method
+    size = _chunker.chunk_size if request.chunk_size is None else request.chunk_size
+    overlap = _chunker.overlap if request.chunk_overlap is None else request.chunk_overlap
+    if method not in ("fixed", "sentence", "semantic"):
+        raise HTTPException(status_code=400, detail="Invalid chunk method")
+    if size < 50:
+        raise HTTPException(status_code=400, detail="chunk_size must be at least 50")
+    if not 0 <= overlap < size:
+        raise HTTPException(status_code=400, detail="chunk_overlap must be nonnegative and less than chunk_size")
 
-    # Update settings
-    if request.chunk_size is not None:
-        if request.chunk_size < 50:
-            raise HTTPException(status_code=400, detail="chunk_size must be at least 50")
-        _chunker.chunk_size = request.chunk_size
-
-    if request.chunk_overlap is not None:
-        if request.chunk_overlap < 0:
-            raise HTTPException(status_code=400, detail="chunk_overlap cannot be negative")
-        if request.chunk_overlap >= (_chunker.chunk_size if request.chunk_size is None else request.chunk_size):
-            raise HTTPException(status_code=400, detail="chunk_overlap must be less than chunk_size")
-        _chunker.overlap = request.chunk_overlap
-
-    if request.chunk_method is not None:
-        _chunker.method = request.chunk_method
+    # A rejected update must leave all current settings intact.
+    _chunker.method, _chunker.chunk_size, _chunker.overlap = method, size, overlap
 
     logger.info(f"Updated chunking config: size={_chunker.chunk_size}, overlap={_chunker.overlap}, method={_chunker.method}")
 

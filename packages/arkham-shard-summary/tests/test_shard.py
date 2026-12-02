@@ -1,6 +1,7 @@
 """Tests for Summary Shard implementation."""
 
 import pytest
+import pytest_asyncio
 from unittest.mock import AsyncMock, Mock, patch
 
 from arkham_shard_summary import SummaryShard
@@ -26,13 +27,13 @@ class MockFrame:
 
     def get_service(self, name: str):
         """Get a mock service."""
-        if name == "database" or name == "db":
-            return None  # Use in-memory storage for tests
+        if name in {"database", "db"}:
+            return self.services.get("database")
 
         if name == "events":
             mock_events = Mock()
-            mock_events.subscribe = Mock()
-            mock_events.unsubscribe = Mock()
+            mock_events.subscribe = AsyncMock()
+            mock_events.unsubscribe = AsyncMock()
             mock_events.emit = AsyncMock()
             return mock_events
 
@@ -52,20 +53,22 @@ class MockFrame:
         return None
 
 
-@pytest.fixture
-async def shard_with_llm():
+@pytest_asyncio.fixture
+async def shard_with_llm(database):
     """Create a shard instance with LLM available."""
     shard = SummaryShard()
     frame = MockFrame(llm_available=True, workers_available=True)
+    frame.services["database"] = database
     await shard.initialize(frame)
     return shard
 
 
-@pytest.fixture
-async def shard_without_llm():
+@pytest_asyncio.fixture
+async def shard_without_llm(database):
     """Create a shard instance without LLM."""
     shard = SummaryShard()
     frame = MockFrame(llm_available=False, workers_available=False)
+    frame.services["database"] = database
     await shard.initialize(frame)
     return shard
 
@@ -108,7 +111,7 @@ class TestShardInitialization:
         await shard.initialize(frame)
         await shard.shutdown()
 
-        assert len(shard._summaries) == 0
+        assert shard._events.unsubscribe.await_count == 2
 
     def test_get_routes(self):
         """Test getting API routes."""
@@ -509,3 +512,28 @@ class TestExtractiveSummarization:
         assert "First sentence" in content
         assert isinstance(key_points, list)
         assert title is not None
+
+
+
+@pytest.mark.asyncio
+async def test_partial_input_is_reported_and_stored_summaries_follow_owner(shard_with_llm):
+    from uuid import uuid4
+    from arkham_frame.middleware.tenant import get_current_tenant_id, set_current_tenant_id
+
+    shard = shard_with_llm
+    missing = await shard.generate_summary(SummaryRequest(
+        source_type=SourceType.DOCUMENTS, source_ids=["doc-1", "missing"],
+    ))
+    assert missing.status == SummaryStatus.FAILED
+    result = await shard.generate_summary(SummaryRequest(
+        source_type=SourceType.DOCUMENT, source_ids=["doc-1"],
+    ))
+    assert await shard.get_summary(result.summary_id)
+    previous = get_current_tenant_id()
+    set_current_tenant_id(uuid4())
+    try:
+        assert await shard.get_summary(result.summary_id) is None
+        assert not await shard.delete_summary(result.summary_id)
+    finally:
+        set_current_tenant_id(previous)
+    assert await shard.get_summary(result.summary_id)

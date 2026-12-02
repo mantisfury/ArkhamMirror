@@ -45,27 +45,13 @@ def mock_shard():
 
 
 @pytest.fixture
-def mock_frame(mock_shard):
-    """Create a mock Frame that returns the mock shard."""
-    frame = MagicMock()
-    frame.get_shard = MagicMock(return_value=mock_shard)
-    return frame
-
-
-@pytest.fixture
-def app(mock_frame):
-    """Create test FastAPI app with mocked dependencies."""
-    test_app = FastAPI()
-    test_app.include_router(router)
-    return test_app
-
-
-@pytest.fixture
-def client(app, mock_frame):
-    """Create test client with patched get_frame."""
-    with patch("arkham_shard_export.api.get_frame", return_value=mock_frame):
-        with TestClient(app) as c:
-            yield c
+def client(mock_shard):
+    """Mount the router with the same app-state lookup used by Frame."""
+    app = FastAPI()
+    app.state.export_shard = mock_shard
+    app.include_router(router)
+    with TestClient(app) as client:
+        yield client
 
 
 @pytest.fixture
@@ -100,8 +86,7 @@ class TestCountEndpoint:
         """Test getting export job count."""
         mock_shard.get_count.return_value = 5
 
-        with patch("arkham_shard_export.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/export/count")
+        response = client.get("/api/export/count")
 
         assert response.status_code == 200
         assert response.json()["count"] == 5
@@ -110,8 +95,7 @@ class TestCountEndpoint:
         """Test getting count with status filter."""
         mock_shard.get_count.return_value = 3
 
-        with patch("arkham_shard_export.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/export/count?status=pending")
+        response = client.get("/api/export/count?status=pending")
 
         assert response.status_code == 200
 
@@ -127,8 +111,7 @@ class TestListJobsEndpoint:
         mock_shard.list_jobs.return_value = []
         mock_shard.get_count.return_value = 0
 
-        with patch("arkham_shard_export.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/export/jobs")
+        response = client.get("/api/export/jobs")
 
         assert response.status_code == 200
         data = response.json()
@@ -140,8 +123,7 @@ class TestListJobsEndpoint:
         mock_shard.list_jobs.return_value = [sample_job]
         mock_shard.get_count.return_value = 1
 
-        with patch("arkham_shard_export.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/export/jobs")
+        response = client.get("/api/export/jobs")
 
         assert response.status_code == 200
         data = response.json()
@@ -153,10 +135,9 @@ class TestListJobsEndpoint:
         mock_shard.list_jobs.return_value = []
         mock_shard.get_count.return_value = 0
 
-        with patch("arkham_shard_export.api._get_shard", return_value=mock_shard):
-            response = client.get(
-                "/api/export/jobs?status=completed&format=json&target=documents"
-            )
+        response = client.get(
+            "/api/export/jobs?status=completed&format=json&target=documents"
+        )
 
         assert response.status_code == 200
         mock_shard.list_jobs.assert_called_once()
@@ -166,8 +147,7 @@ class TestListJobsEndpoint:
         mock_shard.list_jobs.return_value = []
         mock_shard.get_count.return_value = 100
 
-        with patch("arkham_shard_export.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/export/jobs?limit=20&offset=40")
+        response = client.get("/api/export/jobs?limit=20&offset=40")
 
         assert response.status_code == 200
         data = response.json()
@@ -185,14 +165,13 @@ class TestCreateJobEndpoint:
         """Test creating a job with minimal fields."""
         mock_shard.create_export_job.return_value = sample_job
 
-        with patch("arkham_shard_export.api._get_shard", return_value=mock_shard):
-            response = client.post(
-                "/api/export/jobs",
-                json={
-                    "format": "json",
-                    "target": "documents",
-                },
-            )
+        response = client.post(
+            "/api/export/jobs",
+            json={
+                "format": "json",
+                "target": "documents",
+            },
+        )
 
         assert response.status_code == 201
         data = response.json()
@@ -203,29 +182,27 @@ class TestCreateJobEndpoint:
         """Test creating a job with export options."""
         mock_shard.create_export_job.return_value = sample_job
 
-        with patch("arkham_shard_export.api._get_shard", return_value=mock_shard):
-            response = client.post(
-                "/api/export/jobs",
-                json={
-                    "format": "csv",
-                    "target": "entities",
-                    "options": {
-                        "include_metadata": False,
-                        "flatten": True,
-                        "max_records": 100,
-                    },
+        response = client.post(
+            "/api/export/jobs",
+            json={
+                "format": "csv",
+                "target": "entities",
+                "options": {
+                    "include_metadata": False,
+                    "flatten": True,
+                    "max_records": 100,
                 },
-            )
+            },
+        )
 
         assert response.status_code == 201
 
     def test_create_job_missing_format(self, client, mock_shard):
         """Test creating a job without format fails."""
-        with patch("arkham_shard_export.api._get_shard", return_value=mock_shard):
-            response = client.post(
-                "/api/export/jobs",
-                json={"target": "documents"},
-            )
+        response = client.post(
+            "/api/export/jobs",
+            json={"target": "documents"},
+        )
 
         assert response.status_code == 422  # Validation error
 
@@ -240,8 +217,7 @@ class TestGetJobEndpoint:
         """Test getting an existing job."""
         mock_shard.get_job_status.return_value = sample_job
 
-        with patch("arkham_shard_export.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/export/jobs/job-1")
+        response = client.get("/api/export/jobs/job-1")
 
         assert response.status_code == 200
         data = response.json()
@@ -252,8 +228,7 @@ class TestGetJobEndpoint:
         """Test getting a non-existent job."""
         mock_shard.get_job_status.return_value = None
 
-        with patch("arkham_shard_export.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/export/jobs/nonexistent")
+        response = client.get("/api/export/jobs/nonexistent")
 
         assert response.status_code == 404
 
@@ -275,8 +250,7 @@ class TestCancelJobEndpoint:
         )
         mock_shard.cancel_job.return_value = cancelled_job
 
-        with patch("arkham_shard_export.api._get_shard", return_value=mock_shard):
-            response = client.delete("/api/export/jobs/job-1")
+        response = client.delete("/api/export/jobs/job-1")
 
         assert response.status_code == 204
 
@@ -284,8 +258,7 @@ class TestCancelJobEndpoint:
         """Test cancelling non-existent job."""
         mock_shard.cancel_job.return_value = None
 
-        with patch("arkham_shard_export.api._get_shard", return_value=mock_shard):
-            response = client.delete("/api/export/jobs/nonexistent")
+        response = client.delete("/api/export/jobs/nonexistent")
 
         assert response.status_code == 404
 
@@ -311,8 +284,7 @@ class TestDownloadJobEndpoint:
             sample_job.expires_at = datetime.utcnow() + timedelta(hours=1)
             mock_shard.get_job_status.return_value = sample_job
 
-            with patch("arkham_shard_export.api._get_shard", return_value=mock_shard):
-                response = client.get("/api/export/jobs/job-1/download")
+            response = client.get("/api/export/jobs/job-1/download")
 
             assert response.status_code == 200
         finally:
@@ -324,8 +296,7 @@ class TestDownloadJobEndpoint:
         """Test downloading non-existent job."""
         mock_shard.get_job_status.return_value = None
 
-        with patch("arkham_shard_export.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/export/jobs/nonexistent/download")
+        response = client.get("/api/export/jobs/nonexistent/download")
 
         assert response.status_code == 404
 
@@ -334,8 +305,7 @@ class TestDownloadJobEndpoint:
         sample_job.status = ExportStatus.PENDING
         mock_shard.get_job_status.return_value = sample_job
 
-        with patch("arkham_shard_export.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/export/jobs/job-1/download")
+        response = client.get("/api/export/jobs/job-1/download")
 
         assert response.status_code == 400
 
@@ -344,8 +314,7 @@ class TestDownloadJobEndpoint:
         sample_job.expires_at = datetime.utcnow() - timedelta(hours=1)
         mock_shard.get_job_status.return_value = sample_job
 
-        with patch("arkham_shard_export.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/export/jobs/job-1/download")
+        response = client.get("/api/export/jobs/job-1/download")
 
         assert response.status_code == 410
 
@@ -371,8 +340,7 @@ class TestFormatsEndpoint:
             )
         ]
 
-        with patch("arkham_shard_export.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/export/formats")
+        response = client.get("/api/export/formats")
 
         assert response.status_code == 200
         data = response.json()
@@ -400,8 +368,7 @@ class TestTargetsEndpoint:
             )
         ]
 
-        with patch("arkham_shard_export.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/export/targets")
+        response = client.get("/api/export/targets")
 
         assert response.status_code == 200
         data = response.json()
@@ -419,15 +386,14 @@ class TestPreviewEndpoint:
 
     def test_preview_export(self, client, mock_shard):
         """Test previewing an export."""
-        with patch("arkham_shard_export.api._get_shard", return_value=mock_shard):
-            response = client.post(
-                "/api/export/preview",
-                json={
-                    "format": "json",
-                    "target": "documents",
-                    "max_preview_records": 5,
-                },
-            )
+        response = client.post(
+            "/api/export/preview",
+            json={
+                "format": "json",
+                "target": "documents",
+                "max_preview_records": 5,
+            },
+        )
 
         assert response.status_code == 200
         data = response.json()
@@ -457,8 +423,7 @@ class TestStatisticsEndpoint:
             avg_processing_time_ms=2500.0,
         )
 
-        with patch("arkham_shard_export.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/export/stats")
+        response = client.get("/api/export/stats")
 
         assert response.status_code == 200
         data = response.json()

@@ -74,7 +74,6 @@ class SummaryShard(ArkhamShard):
         self._llm = None
         self._workers = None
         self.llm_available = False
-        self._summaries: Dict[str, Summary] = {}  # In-memory storage
 
     async def initialize(self, frame) -> None:
         """
@@ -90,7 +89,7 @@ class SummaryShard(ArkhamShard):
         # Get required services
         self._db = frame.get_service("database") or frame.get_service("db")
         if not self._db:
-            logger.warning("Database service not available - using in-memory storage")
+            logger.warning("Database service unavailable. Summary persistence is disabled.")
 
         self._events = frame.get_service("events")
         if not self._events:
@@ -140,9 +139,6 @@ class SummaryShard(ArkhamShard):
         if self._events:
             await self._events.unsubscribe("document.processed", self._on_document_processed)
             await self._events.unsubscribe("documents.document.created", self._on_document_created)
-
-        # Clear in-memory storage
-        self._summaries.clear()
 
         logger.info("Summary Shard shutdown complete")
 
@@ -429,29 +425,11 @@ class SummaryShard(ArkhamShard):
         if not self._db:
             raise RuntimeError("Shard not initialized")
 
-        # Check memory cache first
-        if summary_id in self._summaries:
-            return self._summaries[summary_id]
-
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            row = await self._db.fetch_one(
-                "SELECT * FROM arkham_summaries WHERE id = :id AND tenant_id = :tenant_id",
-                {"id": summary_id, "tenant_id": str(tenant_id)}
-            )
-        else:
-            row = await self._db.fetch_one(
-                "SELECT * FROM arkham_summaries WHERE id = :id",
-                {"id": summary_id}
-            )
-
-        if row:
-            summary = self._row_to_summary(row)
-            self._summaries[summary_id] = summary
-            return summary
-
-        return None
+        row = await self._db.fetch_one(
+            "SELECT * FROM arkham_summaries WHERE id = :id AND tenant_id = :owner",
+            {"id": summary_id, "owner": str(self.get_tenant_id())},
+        )
+        return self._row_to_summary(row) if row else None
 
     async def list_summaries(
         self,
@@ -468,7 +446,7 @@ class SummaryShard(ArkhamShard):
         params: Dict[str, Any] = {}
 
         # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
+        tenant_id = self.get_tenant_id()
         if tenant_id:
             query += " AND tenant_id = :tenant_id"
             params["tenant_id"] = str(tenant_id)
@@ -497,10 +475,6 @@ class SummaryShard(ArkhamShard):
         rows = await self._db.fetch_all(query, params)
         summaries = [self._row_to_summary(row) for row in rows]
 
-        # Update cache
-        for summary in summaries:
-            self._summaries[summary.id] = summary
-
         return summaries
 
     async def delete_summary(self, summary_id: str) -> bool:
@@ -508,22 +482,12 @@ class SummaryShard(ArkhamShard):
         if not self._db:
             raise RuntimeError("Shard not initialized")
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            await self._db.execute(
-                "DELETE FROM arkham_summaries WHERE id = :id AND tenant_id = :tenant_id",
-                {"id": summary_id, "tenant_id": str(tenant_id)}
-            )
-        else:
-            await self._db.execute(
-                "DELETE FROM arkham_summaries WHERE id = :id",
-                {"id": summary_id}
-            )
-
-        # Remove from cache
-        if summary_id in self._summaries:
-            del self._summaries[summary_id]
+        deleted = await self._db.execute_affected(
+            "DELETE FROM arkham_summaries WHERE id = :id AND tenant_id = :owner",
+            {"id": summary_id, "owner": str(self.get_tenant_id())},
+        )
+        if not deleted:
+            return False
 
         if self._events:
             await self._events.emit(
@@ -539,15 +503,10 @@ class SummaryShard(ArkhamShard):
         if not self._db:
             raise RuntimeError("Shard not initialized")
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            row = await self._db.fetch_one(
-                "SELECT COUNT(*) as count FROM arkham_summaries WHERE tenant_id = :tenant_id",
-                {"tenant_id": str(tenant_id)}
-            )
-        else:
-            row = await self._db.fetch_one("SELECT COUNT(*) as count FROM arkham_summaries")
+        row = await self._db.fetch_one(
+            "SELECT COUNT(*) as count FROM arkham_summaries WHERE tenant_id = :owner",
+            {"owner": str(self.get_tenant_id())},
+        )
         return row["count"] if row else 0
 
     async def get_statistics(self) -> SummaryStatistics:
@@ -555,21 +514,10 @@ class SummaryShard(ArkhamShard):
         stats = SummaryStatistics()
 
         if not self._db:
-            # Fallback to in-memory if no database
-            summaries = list(self._summaries.values())
-            stats.total_summaries = len(summaries)
-            for summary in summaries:
-                stats.by_type[summary.summary_type.value] = stats.by_type.get(summary.summary_type.value, 0) + 1
-                stats.by_source_type[summary.source_type.value] = stats.by_source_type.get(summary.source_type.value, 0) + 1
-                stats.by_status[summary.status.value] = stats.by_status.get(summary.status.value, 0) + 1
-            if summaries:
-                stats.avg_confidence = sum(s.confidence for s in summaries) / len(summaries)
-                stats.avg_word_count = sum(s.word_count for s in summaries) / len(summaries)
-                stats.avg_processing_time_ms = sum(s.processing_time_ms for s in summaries) / len(summaries)
-            return stats
+            raise RuntimeError("Summary database unavailable")
 
         # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
+        tenant_id = self.get_tenant_id()
         tenant_filter = " WHERE tenant_id = :tenant_id" if tenant_id else ""
         tenant_filter_and = " AND tenant_id = :tenant_id" if tenant_id else ""
         params = {"tenant_id": str(tenant_id)} if tenant_id else {}
@@ -973,7 +921,7 @@ Length: {length_map.get(request.target_length, "medium-length")}
                         contents.append(content)
 
             elif source_type == SourceType.PROJECT:
-                # Projects from arkham_projects table
+                # Projects from arkham_frame.projects
                 for project_id in source_ids:
                     content = await self._fetch_project_content(project_id)
                     if content:
@@ -1004,6 +952,8 @@ Length: {length_map.get(request.target_length, "medium-length")}
                 logger.warning(f"No content found for {source_type.value} with IDs: {source_ids}")
                 return ""
 
+            if len(contents) != len(source_ids):
+                return ""
             return "\n\n---\n\n".join(contents)
 
         except Exception as e:
@@ -1031,9 +981,9 @@ Length: {length_map.get(request.target_length, "medium-length")}
                 """
                 SELECT id, filename, metadata
                 FROM arkham_frame.documents
-                WHERE id = :id
+                WHERE id = :id AND tenant_id = :owner
                 """,
-                {"id": doc_id}
+                {"id": doc_id, "owner": str(self.get_tenant_id())}
             )
             if row:
                 filename = row.get("filename", "Document")
@@ -1049,24 +999,6 @@ Length: {length_map.get(request.target_length, "medium-length")}
                 if chunk_content:
                     return f"# {filename}\n\n{chunk_content}"
 
-        except Exception as e:
-            logger.debug(f"Could not fetch from arkham_frame.documents: {e}")
-
-        # Try arkham_frame.documents table
-        try:
-            row = await self._db.fetch_one(
-                """
-                SELECT id, file_name, content
-                FROM arkham_frame.documents
-                WHERE id = :id
-                """,
-                {"id": doc_id}
-            )
-            if row:
-                filename = row.get("file_name") or "Document"
-                content = row.get("content", "")
-                if content:
-                    return f"# {filename}\n\n{content}"
         except Exception as e:
             logger.debug(f"Could not fetch from arkham_frame.documents: {e}")
 
@@ -1120,11 +1052,11 @@ Length: {length_map.get(request.target_length, "medium-length")}
         try:
             row = await self._db.fetch_one(
                 """
-                SELECT id, name, entity_type, description, aliases, document_ids, mention_count
+                SELECT id, name, entity_type, metadata->>'description' AS description, aliases, document_ids, mention_count
                 FROM arkham_entities
-                WHERE id = :id
+                WHERE id = :id AND tenant_id = :owner
                 """,
-                {"id": entity_id}
+                {"id": entity_id, "owner": str(self.get_tenant_id())}
             )
             if row:
                 name = row.get("name", "Unknown")
@@ -1170,23 +1102,23 @@ Length: {length_map.get(request.target_length, "medium-length")}
             # Fetch project metadata
             row = await self._db.fetch_one(
                 """
-                SELECT id, name, description, status, document_count, member_count, settings
-                FROM arkham_projects
-                WHERE id = :id
+                SELECT id, name, description, COALESCE(settings->>'status', 'active') AS status,
+                       (SELECT count(*) FROM arkham_frame.documents d
+                           WHERE d.project_id=p.id AND d.tenant_id=p.tenant_id) AS document_count
+                FROM arkham_frame.projects p
+                WHERE id = :id AND tenant_id = :owner
                 """,
-                {"id": project_id}
+                {"id": project_id, "owner": str(self.get_tenant_id())}
             )
             if row:
                 name = row.get("name", "Unknown Project")
                 description = row.get("description", "")
                 status = row.get("status", "active")
                 doc_count = row.get("document_count", 0)
-                member_count = row.get("member_count", 0)
 
                 content_parts = [f"# Project: {name}"]
                 content_parts.append(f"**Status:** {status}")
                 content_parts.append(f"**Documents:** {doc_count}")
-                content_parts.append(f"**Members:** {member_count}")
 
                 if description:
                     content_parts.append(f"\n**Description:**\n{description}")
@@ -1194,20 +1126,22 @@ Length: {length_map.get(request.target_length, "medium-length")}
                 # Fetch project documents and include their content
                 doc_rows = await self._db.fetch_all(
                     """
-                    SELECT document_id
-                    FROM arkham_project_documents
-                    WHERE project_id = :project_id
+                    SELECT id AS document_id
+                    FROM arkham_frame.documents
+                    WHERE project_id = :project_id AND tenant_id = :owner
+                    ORDER BY created_at, id
                     LIMIT 10
                     """,
-                    {"project_id": project_id}
+                    {"project_id": project_id, "owner": str(self.get_tenant_id())}
                 )
 
                 if doc_rows:
-                    content_parts.append("\n## Project Documents\n")
+                    content_parts.append(f"\n## Project Documents ({len(doc_rows)} of {doc_count})\n")
                     for doc_row in doc_rows:
                         doc_content = await self._fetch_document_content(doc_row["document_id"])
-                        if doc_content:
-                            content_parts.append(doc_content)
+                        if not doc_content:
+                            return None
+                        content_parts.append(doc_content)
 
                 return "\n".join(content_parts)
 
@@ -1235,9 +1169,9 @@ Length: {length_map.get(request.target_length, "medium-length")}
                 SELECT id, text, claim_type, status, confidence, source_context,
                        evidence_count, supporting_count, refuting_count
                 FROM arkham_claims
-                WHERE id = :id
+                WHERE id = :id AND tenant_id = :owner
                 """,
-                {"id": claim_id}
+                {"id": claim_id, "owner": str(self.get_tenant_id())}
             )
             if row:
                 claim_text = row.get("text", "")
@@ -1263,10 +1197,10 @@ Length: {length_map.get(request.target_length, "medium-length")}
                     """
                     SELECT evidence_type, relationship, strength, excerpt, notes
                     FROM arkham_claim_evidence
-                    WHERE claim_id = :claim_id
+                    WHERE claim_id = :claim_id AND tenant_id = :owner
                     LIMIT 10
                     """,
-                    {"claim_id": claim_id}
+                    {"claim_id": claim_id, "owner": str(self.get_tenant_id())}
                 )
 
                 if evidence_rows:
@@ -1306,9 +1240,9 @@ Length: {length_map.get(request.target_length, "medium-length")}
                 """
                 SELECT id, text, event_type, date_start, date_end, precision, confidence, entities
                 FROM arkham_timeline_events
-                WHERE id = :id
+                WHERE id = :id AND tenant_id = :owner
                 """,
-                {"id": event_id}
+                {"id": event_id, "owner": str(self.get_tenant_id())}
             )
             if row:
                 text = row.get("text", "")
@@ -1364,11 +1298,11 @@ Length: {length_map.get(request.target_length, "medium-length")}
         try:
             row = await self._db.fetch_one(
                 """
-                SELECT id, name, pattern_type, description, confidence, document_ids
+                SELECT id, name, pattern_type, description, confidence, document_count
                 FROM arkham_patterns
-                WHERE id = :id
+                WHERE id = :id AND tenant_id = :owner
                 """,
-                {"id": analysis_id}
+                {"id": analysis_id, "owner": str(self.get_tenant_id())}
             )
             if row:
                 name = row.get("name", "Pattern")
@@ -1393,9 +1327,9 @@ Length: {length_map.get(request.target_length, "medium-length")}
                 """
                 SELECT id, anomaly_type, description, severity, confidence
                 FROM arkham_anomalies
-                WHERE id = :id
+                WHERE id = :id AND tenant_id = :owner
                 """,
-                {"id": analysis_id}
+                {"id": analysis_id, "owner": str(self.get_tenant_id())}
             )
             if row:
                 anomaly_type = row.get("anomaly_type", "unknown")
@@ -1420,9 +1354,9 @@ Length: {length_map.get(request.target_length, "medium-length")}
                 """
                 SELECT id, contradiction_type, description, severity, resolution_status
                 FROM arkham_contradictions
-                WHERE id = :id
+                WHERE id = :id AND tenant_id = :owner
                 """,
-                {"id": analysis_id}
+                {"id": analysis_id, "owner": str(self.get_tenant_id())}
             )
             if row:
                 contradiction_type = row.get("contradiction_type", "unknown")
@@ -1445,63 +1379,63 @@ Length: {length_map.get(request.target_length, "medium-length")}
         return None
 
     async def _store_summary(self, summary: Summary) -> None:
-        """Store summary in database or memory."""
-        self._summaries[summary.id] = summary
+        """Persist the summary under the current organization."""
+        if not self._db:
+            raise RuntimeError("Summary database unavailable")
 
-        if self._db:
-            import json
-            # Include tenant_id for multi-tenancy
-            tenant_id = self.get_tenant_id_or_none()
-            await self._db.execute(
-                """
-                INSERT INTO arkham_summaries (
-                    id, summary_type, status, source_type, source_ids, source_titles,
-                    content, key_points, title, model_used, token_count, word_count,
-                    target_length, confidence, completeness, focus_areas, exclude_topics,
-                    processing_time_ms, error_message, created_at, updated_at,
-                    source_updated_at, metadata, tags, tenant_id
-                ) VALUES (
-                    :id, :summary_type, :status, :source_type, :source_ids, :source_titles,
-                    :content, :key_points, :title, :model_used, :token_count, :word_count,
-                    :target_length, :confidence, :completeness, :focus_areas, :exclude_topics,
-                    :processing_time_ms, :error_message, :created_at, :updated_at,
-                    :source_updated_at, :metadata, :tags, :tenant_id
-                )
-                ON CONFLICT (id) DO UPDATE SET
-                    content = EXCLUDED.content,
-                    key_points = EXCLUDED.key_points,
-                    title = EXCLUDED.title,
-                    updated_at = EXCLUDED.updated_at,
-                    tenant_id = EXCLUDED.tenant_id
-                """,
-                {
-                    "id": summary.id,
-                    "summary_type": summary.summary_type.value,
-                    "status": summary.status.value,
-                    "source_type": summary.source_type.value,
-                    "source_ids": json.dumps(summary.source_ids),
-                    "source_titles": json.dumps(summary.source_titles),
-                    "content": summary.content,
-                    "key_points": json.dumps(summary.key_points),
-                    "title": summary.title,
-                    "model_used": summary.model_used,
-                    "token_count": summary.token_count,
-                    "word_count": summary.word_count,
-                    "target_length": summary.target_length.value,
-                    "confidence": summary.confidence,
-                    "completeness": summary.completeness,
-                    "focus_areas": json.dumps(summary.focus_areas),
-                    "exclude_topics": json.dumps(summary.exclude_topics),
-                    "processing_time_ms": summary.processing_time_ms,
-                    "error_message": summary.error_message,
-                    "created_at": summary.created_at,
-                    "updated_at": summary.updated_at,
-                    "source_updated_at": summary.source_updated_at,
-                    "metadata": json.dumps(summary.metadata),
-                    "tags": json.dumps(summary.tags),
-                    "tenant_id": str(tenant_id) if tenant_id else None,
-                }
+        import json
+        # Include tenant_id for multi-tenancy
+        tenant_id = self.get_tenant_id()
+        await self._db.execute(
+            """
+            INSERT INTO arkham_summaries (
+                id, summary_type, status, source_type, source_ids, source_titles,
+                content, key_points, title, model_used, token_count, word_count,
+                target_length, confidence, completeness, focus_areas, exclude_topics,
+                processing_time_ms, error_message, created_at, updated_at,
+                source_updated_at, metadata, tags, tenant_id
+            ) VALUES (
+                :id, :summary_type, :status, :source_type, :source_ids, :source_titles,
+                :content, :key_points, :title, :model_used, :token_count, :word_count,
+                :target_length, :confidence, :completeness, :focus_areas, :exclude_topics,
+                :processing_time_ms, :error_message, :created_at, :updated_at,
+                :source_updated_at, :metadata, :tags, :tenant_id
             )
+            ON CONFLICT (id) DO UPDATE SET
+                content = EXCLUDED.content,
+                key_points = EXCLUDED.key_points,
+                title = EXCLUDED.title,
+                updated_at = EXCLUDED.updated_at,
+                tenant_id = EXCLUDED.tenant_id
+            """,
+            {
+                "id": summary.id,
+                "summary_type": summary.summary_type.value,
+                "status": summary.status.value,
+                "source_type": summary.source_type.value,
+                "source_ids": json.dumps(summary.source_ids),
+                "source_titles": json.dumps(summary.source_titles),
+                "content": summary.content,
+                "key_points": json.dumps(summary.key_points),
+                "title": summary.title,
+                "model_used": summary.model_used,
+                "token_count": summary.token_count,
+                "word_count": summary.word_count,
+                "target_length": summary.target_length.value,
+                "confidence": summary.confidence,
+                "completeness": summary.completeness,
+                "focus_areas": json.dumps(summary.focus_areas),
+                "exclude_topics": json.dumps(summary.exclude_topics),
+                "processing_time_ms": summary.processing_time_ms,
+                "error_message": summary.error_message,
+                "created_at": summary.created_at,
+                "updated_at": summary.updated_at,
+                "source_updated_at": summary.source_updated_at,
+                "metadata": json.dumps(summary.metadata),
+                "tags": json.dumps(summary.tags),
+                "tenant_id": str(tenant_id) if tenant_id else None,
+            }
+        )
 
     async def _create_schema(self) -> None:
         """Create database schema for summaries."""
@@ -1702,48 +1636,17 @@ Length: {length_map.get(request.target_length, "medium-length")}
             True if summary exists, False otherwise
         """
         if not self._db:
-            # Check in-memory cache
-            for summary in self._summaries.values():
-                if source_id in summary.source_ids and summary.source_type == source_type:
-                    return True
             return False
 
-        try:
-            import json
-            # Filter by tenant_id for multi-tenancy
-            tenant_id = self.get_tenant_id_or_none()
-            if tenant_id:
-                row = await self._db.fetch_one(
-                    """
-                    SELECT id FROM arkham_summaries
-                    WHERE source_type = :source_type
-                    AND source_ids @> :source_id
-                    AND tenant_id = :tenant_id
-                    LIMIT 1
-                    """,
-                    {
-                        "source_type": source_type.value,
-                        "source_id": json.dumps([source_id]),
-                        "tenant_id": str(tenant_id)
-                    }
-                )
-            else:
-                row = await self._db.fetch_one(
-                    """
-                    SELECT id FROM arkham_summaries
-                    WHERE source_type = :source_type
-                    AND source_ids @> :source_id
-                    LIMIT 1
-                    """,
-                    {
-                        "source_type": source_type.value,
-                        "source_id": json.dumps([source_id])
-                    }
-                )
-            return row is not None
-        except Exception as e:
-            logger.debug(f"Error checking existing summary: {e}")
-            return False
+        import json
+        row = await self._db.fetch_one(
+            """SELECT id FROM arkham_summaries
+               WHERE source_type = :source_type AND source_ids @> :source_id
+                 AND tenant_id = :owner LIMIT 1""",
+            {"source_type": source_type.value, "source_id": json.dumps([source_id]),
+             "owner": str(self.get_tenant_id())},
+        )
+        return row is not None
 
     async def _auto_generate_summary(
         self,

@@ -1,125 +1,149 @@
-# =============================================================================
-# SHATTERED KANDOR: Docker Compose
-# Local installation; shared hosting is not qualified
-#
-# Architecture: PostgreSQL-only (pgvector for vectors, SKIP LOCKED for jobs)
-# No Redis or Qdrant dependencies
-#
-# Usage:
-#   docker compose up -d              # Start all services
-#   docker compose logs -f app        # View app logs
-#   docker compose down                # Stop all services
-#   docker compose down -v             # Stop and remove volumes (DELETES DATA)
-# =============================================================================
-
+# Supported startup: python scripts/local.py build, then python scripts/local.py up
+# Keep the legacy volume names for upgrades. Never use "down -v" on real data.
 name: shattered
 
+x-local-process: &local-process
+  image: shattered:local
+  pull_policy: never
+  restart: unless-stopped
+  user: "10001:10001"
+  init: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  labels:
+    traefik.enable: "false"
+
 services:
-  # ---------------------------------------------------------------------------
-  # Main Application (Frame + Shards + Shell UI)
-  # ---------------------------------------------------------------------------
+  # Only the byte relay accepts connections from the Docker host. Its sole
+  # destination is app:8100. It has no access to database or case volumes.
+  browser:
+    <<: *local-process
+    entrypoint: ["python", "-IS", "/app/loopback.py"]
+    read_only: true
+    pids_limit: 64
+    mem_limit: 256m
+    ports:
+      - target: 8100
+        published: "${APP_PORT:-8100}"
+        host_ip: "127.0.0.1"
+        protocol: tcp
+    networks: [loopback, frontend]
+    dns: ["127.0.0.1"]
+    sysctls:
+      net.ipv4.ip_forward: "0"
+    depends_on:
+      app:
+        condition: service_healthy
+
   app:
+    <<: *local-process
     build:
       context: .
       dockerfile: Dockerfile
-    image: shattered:local
     container_name: shattered-app
-    restart: unless-stopped
-    ports:
-      - "${APP_BIND_ADDRESS:-127.0.0.1}:${APP_PORT:-8100}:8100"
     environment:
-      # Database connection (includes pgvector for vectors and job queue)
-      - PGHOST=postgres
-      - PGPORT=5432
-      - PGDATABASE=${POSTGRES_DB:-arkhamdb}
-      - PGUSER=${POSTGRES_USER:-arkham}
-      - PGPASSWORD=${POSTGRES_PASSWORD:?Run python scripts/configure_local.py for a fresh install, or set the existing database password}
-      # LLM endpoint (optional - works without it)
-      - LLM_ENDPOINT=${LLM_ENDPOINT:-}
-      - LM_STUDIO_URL=${LM_STUDIO_URL:-}
-      - LLM_API_KEY=${LLM_API_KEY:-}
-      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
-      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
-      - GROQ_API_KEY=${GROQ_API_KEY:-}
-      - TOGETHER_API_KEY=${TOGETHER_API_KEY:-}
-      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
-      - GOOGLE_VISION_API_KEY=${GOOGLE_VISION_API_KEY:-}
-      - TINEYE_API_KEY=${TINEYE_API_KEY:-}
-      # VLM endpoint for OCR shard (optional)
-      - VLM_ENDPOINT=${VLM_ENDPOINT:-}
-      - VLM_API_KEY=${VLM_API_KEY:-}
-      - EMBED_API_URL=${EMBED_API_URL:-}
-      - EMBED_API_KEY=${EMBED_API_KEY:-}
-      - ARKHAM_OFFLINE_MODE=${ARKHAM_OFFLINE_MODE:-false}
-      - RATE_LIMIT_AUTH=${RATE_LIMIT_AUTH:-10}
-      - RATE_LIMIT_UPLOAD=${RATE_LIMIT_UPLOAD:-20}
-      - RATE_LIMIT_DEFAULT=${RATE_LIMIT_DEFAULT:-100}
-      - ARKHAM_MAX_REQUEST_BYTES=${ARKHAM_MAX_REQUEST_BYTES:-105906176}
-      # Embedding model (optional - enables semantic search)
-      # Recommended: BAAI/bge-m3 (1024 dims, ~2.2GB, high quality)
-      # Lightweight: all-MiniLM-L6-v2 (384 dims, ~80MB, fast)
-      # WARNING: Once set, changing models requires rebuilding vector collections
-      - EMBED_MODEL=${EMBED_MODEL:-all-MiniLM-L6-v2}
-      # Serve the React shell from FastAPI
-      - ARKHAM_SERVE_SHELL=true
-      # Auth security (REQUIRED for production - generate with: openssl rand -hex 32)
-      - AUTH_SECRET_KEY=${AUTH_SECRET_KEY:-}
-      - JWT_LIFETIME_SECONDS=${JWT_LIFETIME_SECONDS:-3600}
+      PGHOST: postgres
+      PGPORT: "5432"
+      PGDATABASE: ${POSTGRES_DB:-arkhamdb}
+      PGUSER: ${POSTGRES_USER:-arkham}
+      PGPASSWORD: ${POSTGRES_PASSWORD:?Run python scripts/configure_local.py for a fresh install, or set the existing database password}
+      ARKHAM_OFFLINE_MODE: "true"
+      HF_HUB_OFFLINE: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      ARKHAM_MODEL_CACHE: /app/embedding_cache
+      HF_HUB_CACHE: /app/embedding_cache
+      SENTENCE_TRANSFORMERS_HOME: /app/embedding_cache
+      RATE_LIMIT_AUTH: "${RATE_LIMIT_AUTH:-10}"
+      RATE_LIMIT_UPLOAD: "${RATE_LIMIT_UPLOAD:-20}"
+      RATE_LIMIT_DEFAULT: "${RATE_LIMIT_DEFAULT:-100}"
+      ARKHAM_MAX_REQUEST_BYTES: "${ARKHAM_MAX_REQUEST_BYTES:-105906176}"
+      EMBED_MODEL: ${EMBED_MODEL:-all-MiniLM-L6-v2}
+      ARKHAM_SERVE_SHELL: "true"
+      AUTH_SECRET_KEY: ${AUTH_SECRET_KEY:-}
+      JWT_LIFETIME_SECONDS: "${JWT_LIFETIME_SECONDS:-3600}"
     volumes:
-      # Persist uploaded documents and exports
       - datasilo:/app/data_silo
-      # Optional: mount config file for shard selection
+      - model_cache:/app/embedding_cache:ro
       - ./config/shattered.yaml:/app/config/shattered.yaml:ro
+      - worker_socket:/run/arkham-worker:ro
     depends_on:
       postgres:
         condition: service_healthy
-    networks:
-      - shattered-net
-    # For connecting to LLM on host machine (LM Studio, Ollama, etc)
-    extra_hosts:
-      - "host.docker.internal:host-gateway"
+      file-worker:
+        condition: service_healthy
+    networks: [frontend, database]
+    dns: ["127.0.0.1"]
 
-  # ---------------------------------------------------------------------------
-  # PostgreSQL Database with pgvector
-  # Handles: structured data, vector embeddings, job queue, rate limiting
-  # ---------------------------------------------------------------------------
+  # The only volume shared with the app holds a Unix socket. No IP network,
+  # application files, database volume, API keys or Docker socket.
+  file-worker:
+    <<: *local-process
+    entrypoint: ["python", "-m", "arkham_frame.file_worker", "serve"]
+    healthcheck:
+      test: ["CMD", "python", "-m", "arkham_frame.file_worker", "health"]
+      start_period: 30s
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    network_mode: none
+    read_only: true
+    tmpfs:
+      - /tmp:rw,nosuid,nodev,noexec,size=512m,mode=1777
+    volumes:
+      - worker_socket:/run/arkham-worker
+    pids_limit: 64
+    mem_limit: 2g
+    cpus: 2
+
   postgres:
     build:
       context: ./docker
       dockerfile: postgres.Dockerfile
     image: shattered-postgres:local
+    pull_policy: never
     container_name: shattered-postgres
     restart: unless-stopped
+    labels:
+      traefik.enable: "false"
     environment:
-      - POSTGRES_USER=${POSTGRES_USER:-arkham}
-      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?Set the existing database password or initialize a fresh .env}
-      - POSTGRES_DB=${POSTGRES_DB:-arkhamdb}
+      POSTGRES_USER: ${POSTGRES_USER:-arkham}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set the existing database password or initialize a fresh .env}
+      POSTGRES_DB: ${POSTGRES_DB:-arkhamdb}
     volumes:
       - postgres_data:/var/lib/postgresql/data
-      # Run migration on first start
       - ./migrations:/docker-entrypoint-initdb.d:ro
     healthcheck:
-      # The temporary server for first-start SQL only accepts Unix socket connections.
       test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "${POSTGRES_USER:-arkham}", "-d", "${POSTGRES_DB:-arkhamdb}"]
       interval: 5s
       timeout: 5s
       retries: 10
-    networks:
-      - shattered-net
+    networks: [database]
+    dns: ["127.0.0.1"]
 
-# -----------------------------------------------------------------------------
-# Volumes (Persistent Data)
-# -----------------------------------------------------------------------------
 volumes:
   postgres_data:
     name: shattered_postgres_data
   datasilo:
     name: shattered_datasilo
+  model_cache: {}
+  worker_socket:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: "size=1m,uid=10001,gid=10001,mode=0700,nosuid,nodev,noexec"
 
-# -----------------------------------------------------------------------------
-# Network
-# -----------------------------------------------------------------------------
 networks:
-  shattered-net:
-    name: shattered-network
+  loopback:
     driver: bridge
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.host_binding_ipv4: "127.0.0.1"
+      com.docker.network.bridge.enable_ip_masquerade: "false"
+  frontend: &private
+    driver: bridge
+    internal: true
+    enable_ipv6: false
+    driver_opts:
+      com.docker.network.bridge.gateway_mode_ipv4: "isolated"
+  database: *private

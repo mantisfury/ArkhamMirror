@@ -900,27 +900,31 @@ class TestTenantContextMiddleware:
     async def test_nested_requests_isolate_and_restore_tenants(self):
         from types import SimpleNamespace
         from starlette.requests import Request
-        from arkham_frame.middleware.tenant import TenantContextMiddleware
+        from arkham_frame.middleware.tenant import TenantContextMiddleware, browser_project
 
         middleware = TenantContextMiddleware(app=MagicMock())
         outer_id, inner_id = uuid4(), uuid4()
-        public_health = Request({"type": "http", "path": "/api/health"})
-        public_auth = Request({"type": "http", "path": "/api/auth/setup-required"})
-        owner_request = Request({"type": "http", "path": "/api/documents"})
+        public_health = Request({"type": "http", "headers": [], "path": "/api/health"})
+        public_auth = Request({"type": "http", "headers": [], "path": "/api/auth/setup-required"})
+        owner_request = Request({"type": "http", "headers": [(b"x-arkham-project", b"case-A")], "path": "/api/documents"})
         owner_request.state.user = SimpleNamespace(tenant_id=inner_id)
 
         async def public_handler(request):
+            assert browser_project.get() is None
             assert get_current_tenant_id() is None
 
         async def failing_public_handler(request):
+            assert browser_project.get() is None
             assert get_current_tenant_id() is None
             raise ValueError("synthetic failure")
 
         async def nested_owner_handler(request):
+            assert browser_project.get() == "case-A"
             assert get_current_tenant_id() == inner_id
             await middleware.dispatch(public_health, public_handler)
             with pytest.raises(ValueError, match="synthetic failure"):
                 await middleware.dispatch(public_auth, failing_public_handler)
+            assert browser_project.get() == "case-A"
             assert get_current_tenant_id() == inner_id
 
         previous = get_current_tenant_id()

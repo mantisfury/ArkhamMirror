@@ -8,6 +8,7 @@ import { useState, useEffect } from 'react';
 import { useSearchParams, useNavigate } from 'react-router-dom';
 import { Icon } from '../../components/common/Icon';
 import { AIAnalystButton } from '../../components/AIAnalyst';
+import { useProject } from '../../context/ProjectContext';
 import { useToast } from '../../context/ToastContext';
 import { SearchResultCard } from './SearchResultCard';
 import { RAGChatPanel } from './RAGChatPanel';
@@ -16,6 +17,11 @@ import { useSearch, findSimilar } from './api';
 import type { SearchMode, SearchFilters, SearchResultItem, RegexMatch } from './types';
 
 export function SearchPage() {
+  const { activeProjectId } = useProject();
+  return <ProjectSearch key={activeProjectId || 'global'} />;
+}
+
+function ProjectSearch() {
   const { toast } = useToast();
   const navigate = useNavigate();
   const [searchParams, setSearchParams] = useSearchParams();
@@ -35,6 +41,9 @@ export function SearchPage() {
   const [showRAGChat, setShowRAGChat] = useState(false);
   const [ragInitialQuestion, setRagInitialQuestion] = useState<string | undefined>();
 
+  const [offset, setOffset] = useState(0);
+  useEffect(() => setOffset(0), [queryFromUrl, searchMode, filters]);
+
   // Execute search when URL changes
   const { data, loading, error } = useSearch({
     query: queryFromUrl,
@@ -42,8 +51,9 @@ export function SearchPage() {
       mode: searchMode,
       filters,
       limit: 20,
+      offset,
     },
-    enabled: !!queryFromUrl,
+    enabled: !!queryFromUrl && searchMode !== 'regex',
   });
 
   // Update URL when search is executed
@@ -96,6 +106,7 @@ export function SearchPage() {
 
     try {
       const response = await findSimilar(docId, 10, 0.3);
+      if (response.warning) toast.warning(response.warning);
       setSimilarResults(response.similar);
       if (response.similar.length === 0) {
         toast.info('No similar documents found. Try embedding your documents first.');
@@ -381,8 +392,9 @@ export function SearchPage() {
             </div>
           )}
 
-          {data && !loading && (
+          {data && !loading && !error && (
             <>
+              {data.warning && <p role="status">{data.warning}</p>}
               <div className="results-header">
                 <div className="results-info">
                   <h2>
@@ -390,7 +402,7 @@ export function SearchPage() {
                   </h2>
                   <p className="results-meta">
                     {data.mode.charAt(0).toUpperCase() + data.mode.slice(1)} search
-                    <span className="separator">•</span>
+                    <span className="separator">â€¢</span>
                     {data.duration_ms.toFixed(0)}ms
                   </p>
                 </div>
@@ -416,12 +428,13 @@ export function SearchPage() {
                 ))}
               </div>
 
-              {data.has_more && (
+              {(data.has_more || offset > 0) && (
                 <div className="results-pagination">
-                  <button className="load-more-button">
-                    <Icon name="ChevronDown" size={16} />
-                    Load More
-                  </button>
+                  <button className="load-more-button" disabled={!offset || loading}
+                    onClick={() => setOffset(Math.max(0, offset - data.limit))}>Previous page</button>
+                  <span>{offset + 1}–{offset + data.items.length} of {data.total}</span>
+                  <button className="load-more-button" disabled={!data.has_more || loading}
+                    onClick={() => setOffset(offset + data.limit)}>Next page</button>
                 </div>
               )}
             </>

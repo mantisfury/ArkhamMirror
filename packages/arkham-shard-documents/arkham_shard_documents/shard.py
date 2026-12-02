@@ -110,6 +110,7 @@ class DocumentsShard(ArkhamShard):
             await self._events.unsubscribe("document.deleted", self._on_document_deleted)
 
         # Clear references
+        self._frame = None
         self._db = None
         self._events = None
         self._storage = None
@@ -391,17 +392,17 @@ class DocumentsShard(ArkhamShard):
 
         return DocumentRecord(
             id=row["id"],
-            title=row.get("filename", ""),  # Frame uses filename, no separate title
+            title=metadata.get("title") or row.get("filename", ""),
             filename=row.get("filename", ""),
             file_type=row.get("mime_type") or "",  # Handle None values
             file_size=row.get("file_size") or 0,
-            status=DocumentStatus(row.get("status", "pending")),
+            status=DocumentStatus(self._frame_status(row.get("status") or "pending")),
             page_count=row.get("page_count", 0),
             chunk_count=row.get("chunk_count", 0),
             entity_count=entity_count,  # Computed from entities table
             word_count=0,  # Not stored in Frame's table
             project_id=row.get("project_id"),
-            tags=[],  # Not stored in Frame's table
+            tags=metadata.get("tags") or [],
             custom_metadata=metadata,
             processing_error=row.get("error"),
             created_at=row.get("created_at"),
@@ -450,6 +451,43 @@ class DocumentsShard(ArkhamShard):
 
     # --- Public Service Methods ---
 
+    @staticmethod
+    def _frame_status(status: str) -> str:
+        if status == "pending":
+            return "uploaded"
+        if status in ("completed", "parsed", "embedded"):
+            return "processed"
+        return status
+
+    def _scope(self, search=None, status=None, file_type=None, project_id=None, ocr_only=False):
+        params = {"tenant": self.get_tenant_id_or_none()}
+        where = " WHERE tenant_id = :tenant"
+        if search:
+            where += " AND (filename ILIKE :search OR metadata->>'title' ILIKE :search)"
+            params["search"] = f"%{search}%"
+        if status == "processed":
+            where += " AND status IN ('processed','completed','parsed','embedded')"
+        elif status == "uploaded":
+            where += " AND status IN ('uploaded','pending')"
+        elif status:
+            where += " AND status = :status"
+            params["status"] = status
+        if ocr_only:
+            # Match the OCR reader even when a legacy MIME type is missing.
+            # Filter before pagination and use the same predicate for totals.
+            where += """ AND (
+                lower(mime_type) = 'application/pdf' OR mime_type ILIKE 'image/%'
+                OR filename ~* '[.](pdf|png|jpe?g|webp|bmp|tiff?)$'
+            )"""
+        if file_type:
+            where += " AND (mime_type ILIKE :mime OR filename ILIKE :extension)"
+            params.update(mime=f"%{file_type}%", extension=f"%.{file_type}")
+        project_id = project_id or getattr(self._frame, "active_project_id", None)
+        if project_id:
+            where += " AND project_id = :project_id"
+            params["project_id"] = project_id
+        return where, params
+
     async def list_documents(
         self,
         search: Optional[str] = None,
@@ -460,6 +498,7 @@ class DocumentsShard(ArkhamShard):
         offset: int = 0,
         sort: str = "created_at",
         order: str = "desc",
+        ocr_only: bool = False,
     ) -> List[DocumentRecord]:
         """
         List documents with optional filtering.
@@ -480,39 +519,14 @@ class DocumentsShard(ArkhamShard):
         if not self._db:
             raise RuntimeError("Shard not initialized")
 
-        # Query Frame's arkham_frame.documents table (canonical document registry)
-        query = "SELECT * FROM arkham_frame.documents WHERE 1=1"
-        params: Dict[str, Any] = {}
-
-        # Add tenant filtering if tenant context is available
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            query += " AND tenant_id = :tenant_id"
-            params["tenant_id"] = str(tenant_id)
-
-        if search:
-            query += " AND (filename ILIKE :search)"
-            params["search"] = f"%{search}%"
-
-        if status:
-            query += " AND status = :status"
-            params["status"] = status
-
-        if file_type:
-            query += " AND mime_type ILIKE :file_type"
-            params["file_type"] = f"%{file_type}%"
-
-        if project_id:
-            query += " AND project_id = :project_id"
-            params["project_id"] = project_id
-
-        # Add sorting
-        valid_sort_fields = ["created_at", "updated_at", "filename", "file_size", "status"]
-        if sort not in valid_sort_fields:
+        where, params = self._scope(search, status, file_type, project_id, ocr_only)
+        query = "SELECT * FROM arkham_frame.documents" + where
+        if sort == "title":
+            sort = "coalesce(metadata->>'title',filename)"
+        elif sort not in ("created_at", "updated_at", "filename", "file_size", "status"):
             sort = "created_at"
-
         order_clause = "DESC" if order.lower() == "desc" else "ASC"
-        query += f" ORDER BY {sort} {order_clause}"
+        query += f" ORDER BY {sort} {order_clause}, id"
 
         # Add pagination
         query += " LIMIT :limit OFFSET :offset"
@@ -532,8 +546,7 @@ class DocumentsShard(ArkhamShard):
             ]
         except Exception as e:
             logger.error(f"Failed to list documents: {e}")
-            # Return empty list on error instead of crashing
-            return []
+            raise
 
     async def get_document(self, document_id: str) -> Optional[DocumentRecord]:
         """
@@ -552,11 +565,8 @@ class DocumentsShard(ArkhamShard):
         query = "SELECT * FROM arkham_frame.documents WHERE id = :id"
         params: Dict[str, Any] = {"id": document_id}
 
-        # Add tenant filtering if tenant context is available
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            query += " AND tenant_id = :tenant_id"
-            params["tenant_id"] = str(tenant_id)
+        query += " AND tenant_id = :tenant_id"
+        params["tenant_id"] = self.get_tenant_id_or_none()
 
         row = await self._db.fetch_one(query, params)
 
@@ -600,21 +610,14 @@ class DocumentsShard(ArkhamShard):
         updates = []
         params: Dict[str, Any] = {"id": document_id, "updated_at": datetime.utcnow()}
 
-        # Frame uses filename as title, and metadata JSONB for custom data
+        patch = dict(custom_metadata or {})
         if title is not None:
-            updates.append("filename = :filename")
-            params["filename"] = title
-
-        # Tags and custom_metadata go into the metadata JSONB column
-        if tags is not None or custom_metadata is not None:
-            # Merge into metadata - we need to fetch current metadata first
-            current_metadata = existing.custom_metadata or {}
-            if tags is not None:
-                current_metadata["tags"] = tags
-            if custom_metadata is not None:
-                current_metadata.update(custom_metadata)
-            updates.append("metadata = :metadata")
-            params["metadata"] = json.dumps(current_metadata)
+            patch["title"] = title
+        if tags is not None:
+            patch["tags"] = tags
+        if patch:
+            updates.append("metadata = coalesce(metadata, '{}'::jsonb) || CAST(:metadata AS jsonb)")
+            params["metadata"] = json.dumps(patch)
 
         if not updates:
             return existing
@@ -683,17 +686,19 @@ class DocumentsShard(ArkhamShard):
         counts_query = """
             SELECT
                 COUNT(*) as total,
-                SUM(CASE WHEN status = 'pending' THEN 1 ELSE 0 END) as pending,
+                SUM(CASE WHEN status IN ('pending', 'uploaded') THEN 1 ELSE 0 END) as pending,
                 SUM(CASE WHEN status = 'processing' THEN 1 ELSE 0 END) as processing,
                 SUM(CASE WHEN status IN ('processed', 'completed', 'parsed', 'embedded') THEN 1 ELSE 0 END) as processed,
                 SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) as failed,
                 COALESCE(SUM(file_size), 0) as total_size,
+                COALESCE(SUM(chunk_count), 0) as total_chunks,
                 COALESCE(SUM(page_count), 0) as total_pages
             FROM arkham_frame.documents
         """
 
         try:
-            row = await self._db.fetch_one(counts_query)
+            where, params = self._scope()
+            row = await self._db.fetch_one(counts_query + where, params)
 
             if row:
                 return {
@@ -704,10 +709,11 @@ class DocumentsShard(ArkhamShard):
                     "uploaded_documents": row["pending"] or 0,
                     "total_size_bytes": row["total_size"] or 0,
                     "total_pages": row["total_pages"] or 0,
-                    "total_chunks": 0,  # Would need separate query to chunks table
+                    "total_chunks": row["total_chunks"],
                 }
         except Exception as e:
             logger.error(f"Failed to get document stats: {e}")
+            raise
 
         return {
             "total_documents": 0,
@@ -720,34 +726,15 @@ class DocumentsShard(ArkhamShard):
             "total_chunks": 0,
         }
 
-    async def get_document_count(self, status: Optional[str] = None) -> int:
-        """
-        Get total document count, optionally filtered by status.
-
-        Args:
-            status: Optional status filter
-
-        Returns:
-            Document count
-        """
+    async def get_document_count(self, status=None, *, search=None, file_type=None, project_id=None, ocr_only=False) -> int:
+        """Count the same filtered records returned by list_documents."""
         if not self._db:
             raise RuntimeError("Shard not initialized")
-
-        try:
-            if status:
-                row = await self._db.fetch_one(
-                    "SELECT COUNT(*) as count FROM arkham_frame.documents WHERE status = :status",
-                    {"status": status}
-                )
-            else:
-                row = await self._db.fetch_one(
-                    "SELECT COUNT(*) as count FROM arkham_frame.documents"
-                )
-
-            return row["count"] if row else 0
-        except Exception as e:
-            logger.error(f"Failed to get document count: {e}")
-            return 0
+        where, params = self._scope(search, status, file_type, project_id, ocr_only)
+        row = await self._db.fetch_one(
+            "SELECT count(*) AS count FROM arkham_frame.documents" + where, params
+        )
+        return row["count"] if row else 0
 
     # --- Event Handlers ---
 

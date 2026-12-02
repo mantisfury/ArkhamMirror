@@ -336,7 +336,7 @@ class ContradictionsShard(ArkhamShard):
             params = {"id": doc_id}
 
             # Add tenant filtering if tenant context is available
-            tenant_id = self.get_tenant_id_or_none()
+            tenant_id = self.get_tenant_id()
             if tenant_id:
                 query += " AND tenant_id = :tenant_id"
                 params["tenant_id"] = str(tenant_id)
@@ -448,61 +448,11 @@ class ContradictionsShard(ArkhamShard):
         return contradictions
 
     async def _get_document_content(self, doc_id: str) -> dict | None:
-        """
-        Fetch document content from Frame database.
+        from .api import _get_document_content
 
-        Gets document metadata and combines chunk text for content.
-        Matches the implementation in api.py for consistency.
-        """
         if not self._db_service:
             return None
-
-        try:
-            # Get document metadata
-            query = "SELECT id, filename FROM arkham_frame.documents WHERE id = :id"
-            params = {"id": doc_id}
-
-            # Add tenant filtering if tenant context is available
-            tenant_id = self.get_tenant_id_or_none()
-            if tenant_id:
-                query += " AND tenant_id = :tenant_id"
-                params["tenant_id"] = str(tenant_id)
-
-            doc_result = await self._db_service.fetch_one(query, params)
-
-            if not doc_result:
-                logger.warning(f"Document not found: {doc_id}")
-                return None
-
-            # Get all chunks for the document, ordered by chunk_index
-            chunk_query = """SELECT text FROM arkham_frame.chunks
-                   WHERE document_id = :id"""
-            chunk_params = {"id": doc_id}
-
-            if tenant_id:
-                chunk_query += " AND tenant_id = :tenant_id"
-                chunk_params["tenant_id"] = str(tenant_id)
-
-            chunk_query += " ORDER BY chunk_index"
-
-            chunks = await self._db_service.fetch_all(chunk_query, chunk_params)
-
-            # Combine chunk text
-            content = "\n\n".join(c["text"] for c in chunks if c.get("text"))
-
-            if not content:
-                logger.warning(f"Document {doc_id} has no chunk content")
-                return None
-
-            return {
-                "id": doc_id,
-                "content": content,
-                "title": doc_result.get("filename", f"Document {doc_id}")
-            }
-
-        except Exception as e:
-            logger.error(f"Failed to fetch document {doc_id}: {e}")
-            return None
+        return await _get_document_content(doc_id, self._db_service)
 
     async def get_document_contradictions(self, document_id: str) -> list[dict]:
         """

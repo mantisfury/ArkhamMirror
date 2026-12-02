@@ -1,3 +1,4 @@
+import { useTeam } from '../team/api';
 import { authenticatedFetch } from '../../utils/api';
 /**
  * ProjectsPage - Project workspace management
@@ -9,6 +10,7 @@ import { authenticatedFetch } from '../../utils/api';
 
 import { useState, useCallback, useEffect } from 'react';
 import { Icon } from '../../components/common/Icon';
+import { useProject } from '../../context/ProjectContext';
 import { useToast } from '../../context/ToastContext';
 import { usePaginatedFetch } from '../../hooks';
 import './ProjectsPage.css';
@@ -65,6 +67,7 @@ const STATUS_LABELS: Record<string, string> = {
 };
 
 export function ProjectsPage() {
+  const { status: team } = useTeam();
   const { toast } = useToast();
   const [statusFilter, setStatusFilter] = useState<string>('');
   const [searchQuery, setSearchQuery] = useState('');
@@ -75,7 +78,7 @@ export function ProjectsPage() {
   const [embeddingModels, setEmbeddingModels] = useState<EmbeddingModel[]>([]);
 
   // Fetch projects with usePaginatedFetch
-  const { items: projects, total, loading, error, refetch } = usePaginatedFetch<Project>(
+  const { items: projects, total, loading, error, refetch: refetchPage } = usePaginatedFetch<Project>(
     '/api/projects/',
     {
       params: {
@@ -92,6 +95,13 @@ export function ProjectsPage() {
       .then(data => setEmbeddingModels(data))
       .catch(err => console.error('Failed to fetch embedding models:', err));
   }, []);
+
+  const { refreshProjects, refreshActiveProject } = useProject();
+  const refetch = useCallback(() => {
+    refetchPage();
+    refreshProjects();
+    refreshActiveProject();
+  }, [refetchPage, refreshProjects, refreshActiveProject]);
 
   const handleCreateProject = useCallback(async (
     name: string,
@@ -148,7 +158,9 @@ export function ProjectsPage() {
   }, [toast, refetch]);
 
   const handleArchiveProject = useCallback(async (id: string) => {
-    if (!confirm('Are you sure you want to archive this project?')) return;
+    if (!confirm(team.enabled
+      ? 'Archive this project and remove its team assignments and delegations? Restoring it will not restore access.'
+      : 'Are you sure you want to archive this project?')) return;
 
     try {
       const response = await authenticatedFetch(`/api/projects/${id}/archive`, {
@@ -165,7 +177,7 @@ export function ProjectsPage() {
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to archive project');
     }
-  }, [toast, refetch]);
+  }, [toast, refetch, team.enabled]);
 
   const handleRestoreProject = useCallback(async (id: string) => {
     try {
@@ -212,7 +224,9 @@ export function ProjectsPage() {
           <Icon name="FolderKanban" size={28} />
           <div>
             <h1>Projects</h1>
-            <p className="page-description">Manage project workspaces and document collections</p>
+            <p className="page-description">{team.enabled
+              ? 'Legacy member counts do not control access. Manage assignments in Project teams.'
+              : 'Manage project workspaces and document collections'}</p>
           </div>
         </div>
 
@@ -333,7 +347,7 @@ export function ProjectsPage() {
                   </div>
                   <div className="stat">
                     <Icon name="Users" size={14} />
-                    <span>{project.member_count} members</span>
+                    <span>{project.member_count} {team.enabled ? 'legacy members' : 'members'}</span>
                   </div>
                 </div>
 
@@ -430,6 +444,7 @@ interface ProjectModalProps {
 }
 
 function ProjectModal({ title, project, embeddingModels, onClose, onSave }: ProjectModalProps) {
+  const { status: team } = useTeam();
   const [name, setName] = useState(project?.name || '');
   const [description, setDescription] = useState(project?.description || '');
   const [status, setStatus] = useState(project?.status || 'active');
@@ -493,6 +508,9 @@ function ProjectModal({ title, project, embeddingModels, onClose, onSave }: Proj
                 <option value="completed">Completed</option>
                 <option value="archived">Archived</option>
               </select>
+              {team.enabled && project.status === 'active' && status !== 'active' && (
+                <p role="alert">Leaving Active removes team assignments and delegations. Reactivation will not restore them.</p>
+              )}
             </div>
           )}
 
@@ -548,6 +566,7 @@ interface ProjectDetailsModalProps {
 }
 
 function ProjectDetailsModal({ project, embeddingModels, onClose, onRefresh }: ProjectDetailsModalProps) {
+  const { status: team } = useTeam();
   const { toast } = useToast();
   const [collectionStats, setCollectionStats] = useState<CollectionStats | null>(null);
   const [loadingStats, setLoadingStats] = useState(true);
@@ -656,7 +675,7 @@ function ProjectDetailsModal({ project, embeddingModels, onClose, onRefresh }: P
                 <span>{project.document_count}</span>
               </div>
               <div className="detail-item">
-                <span className="detail-label">Members</span>
+                <span className="detail-label">{team.enabled ? 'Legacy members (no access grant)' : 'Members'}</span>
                 <span>{project.member_count}</span>
               </div>
               <div className="detail-item">

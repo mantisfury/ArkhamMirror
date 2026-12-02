@@ -8,7 +8,9 @@ from typing import Optional, List, Dict, Any, Tuple
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
+import asyncio
 import logging
+from weakref import WeakValueDictionary
 import uuid
 
 logger = logging.getLogger(__name__)
@@ -24,6 +26,14 @@ class DocumentNotFoundError(Exception):
 class DocumentError(Exception):
     """General document operation error."""
     pass
+
+
+class DocumentIndexError(DocumentError):
+    """Saved text needs another indexing attempt. The original is unchanged."""
+
+    def __init__(self, document_id: str, message: str):
+        super().__init__(message)
+        self.document_id = document_id
 
 
 class DocumentStatus(str, Enum):
@@ -134,6 +144,7 @@ class DocumentService:
         self.storage = storage
         self.config = config
         self._initialized = False
+        self._index_locks = WeakValueDictionary()
 
     async def initialize(self) -> None:
         """Initialize document service and create tables."""
@@ -284,13 +295,10 @@ class DocumentService:
         doc_id = str(uuid.uuid4())
         now = datetime.utcnow()
 
-        # Store file if storage service available
+        owner = uuid.UUID(str(owner))
+        if not filename or filename in (".", "..") or "/" in filename or "\\" in filename:
+            raise DocumentError("Expected a filename without a directory")
         storage_id = None
-        if self.storage:
-            storage_path = f"{now.year}/{now.month:02d}/{doc_id}/{filename}"
-            storage_id = await self.storage.store(
-                storage_path, content, metadata={"document_id": doc_id}
-            )
 
         # Detect mime type
         import mimetypes
@@ -300,8 +308,31 @@ class DocumentService:
         import json
         from psycopg2.extras import Json
 
+        def check_project(conn, *, lock):
+            query = """
+                SELECT id FROM arkham_frame.projects
+                WHERE id=:project AND tenant_id=:tenant
+                  AND coalesce(settings->>'status', 'active') <> 'archived'
+            """
+            row = conn.execute(text(query + (" FOR SHARE" if lock else "")),
+                               {"project": project_id, "tenant": str(owner)}).first()
+            if not row:
+                raise DocumentError("The selected project is no longer available")
+
+        committing = False
         try:
+            if self.storage:
+                # Do not hold a PostgreSQL connection or lock across async file I/O.
+                if project_id:
+                    with self.db._engine.connect() as conn:
+                        check_project(conn, lock=False)
+                storage_id = await self.storage.store(
+                    f"{owner}/{now.year}/{now.month:02d}/{doc_id}/{filename}",
+                    content, metadata={"document_id": doc_id, "tenant_id": str(owner)},
+                )
             with self.db._engine.connect() as conn:
+                if project_id:
+                    check_project(conn, lock=True)
                 conn.execute(
                     text(f"""
                         INSERT INTO {self.SCHEMA}.documents
@@ -325,6 +356,7 @@ class DocumentService:
                         "metadata": Json(metadata or {}),  # Wrap dict for JSONB
                     },
                 )
+                committing = True
                 conn.commit()
 
             return Document(
@@ -343,6 +375,9 @@ class DocumentService:
             )
 
         except Exception as e:
+            # Keep the evidence if a lost connection makes commit uncertain.
+            if storage_id and not committing:
+                await self.storage._discard_uncommitted(storage_id, doc_id)
             logger.error(f"Failed to create document: {e}")
             raise DocumentError(f"Document creation failed: {e}")
 
@@ -359,13 +394,18 @@ class DocumentService:
         if not self.db or not self.db._engine:
             return None
 
+        from arkham_frame.middleware.tenant import get_current_tenant_id
+        owner = get_current_tenant_id()
+        if not owner:
+            return None
+
         from sqlalchemy import text
 
         try:
             with self.db._engine.connect() as conn:
                 result = conn.execute(
-                    text(f"SELECT * FROM {self.SCHEMA}.documents WHERE id = :id"),
-                    {"id": doc_id},
+                    text(f"SELECT * FROM {self.SCHEMA}.documents WHERE id=:id AND tenant_id=:owner"),
+                    {"id": doc_id, "owner": str(owner)},
                 )
                 row = result.fetchone()
 
@@ -528,28 +568,36 @@ class DocumentService:
         if not self.db or not self.db._engine:
             return False
 
-        # Get document first for cleanup
-        doc = await self.get_document(doc_id)
-        if not doc:
-            return False
-
+        from arkham_frame.middleware.tenant import get_current_tenant_id
         from sqlalchemy import text
 
+        owner = get_current_tenant_id()
+        doc = await self.get_document(doc_id)
+        if not owner or not doc:
+            return False
+
         try:
+            # Resolve the file while its authoritative record still exists.
+            info = None
+            if self.storage and doc.storage_id:
+                info = await self.storage.get_file_info(doc.storage_id)
+                if info and info.metadata.get("document_id") != doc_id:
+                    return False
+
             with self.db._engine.connect() as conn:
-                # Delete from DB (cascades to chunks and pages)
                 result = conn.execute(
-                    text(f"DELETE FROM {self.SCHEMA}.documents WHERE id = :id"),
-                    {"id": doc_id},
+                    text(f"""DELETE FROM {self.SCHEMA}.documents
+                             WHERE id=:id AND tenant_id=:owner
+                               AND storage_id IS NOT DISTINCT FROM :storage"""),
+                    {"id": doc_id, "owner": str(owner), "storage": doc.storage_id},
                 )
                 conn.commit()
 
                 if result.rowcount == 0:
                     return False
 
-            # Clean up storage
-            if self.storage and doc.storage_id:
-                await self.storage.delete(doc.storage_id)
+            if info:
+                await self.storage._remove(info)
 
             # Clean up vectors
             if self.vectors:
@@ -662,6 +710,131 @@ class DocumentService:
         except Exception as e:
             logger.error(f"Failed to get pages for {doc_id}: {e}")
             return []
+
+    async def set_document_page_text(self, doc_id: str, pages: Dict[int, str]) -> None:
+        """Commit extracted text together, retaining page IDs and original images."""
+        from arkham_frame.middleware.tenant import get_current_tenant_id
+        from sqlalchemy import text
+
+        owner = get_current_tenant_id()
+        if owner is None or not self.db or not self.db._engine:
+            raise DocumentError("A document owner and database are required")
+        if not pages or any(number < 1 for number in pages):
+            raise DocumentError("Expected one-based document pages")
+        if not any(value.strip() for value in pages.values()):
+            raise DocumentError("No readable text was extracted")
+
+        with self.db._engine.begin() as conn:
+            document = conn.execute(text(f"""
+                SELECT id FROM {self.SCHEMA}.documents
+                WHERE id = :id AND tenant_id = :owner FOR UPDATE
+            """), {"id": doc_id, "owner": str(owner)}).first()
+            if document is None:
+                raise DocumentError("Document unavailable")
+
+            for number, value in sorted(pages.items()):
+                params = {"id": doc_id, "num": number, "value": value, "words": len(value.split())}
+                result = conn.execute(text(f"""
+                    UPDATE {self.SCHEMA}.pages SET text = :value, word_count = :words
+                    WHERE document_id = :id AND page_number = :num
+                """), params)
+                if result.rowcount > 1:
+                    raise DocumentError(f"Ambiguous document page {number}")
+                if result.rowcount == 0:
+                    conn.execute(text(f"""
+                        INSERT INTO {self.SCHEMA}.pages
+                            (id, document_id, page_number, text, word_count)
+                        VALUES (:page_id, :id, :num, :value, :words)
+                    """), {**params, "page_id": str(uuid.uuid4())})
+
+            conn.execute(text(f"""
+                UPDATE {self.SCHEMA}.documents SET status = :status, error = NULL, updated_at = now(),
+                    page_count = (SELECT count(*) FROM {self.SCHEMA}.pages WHERE document_id = :id)
+                WHERE id = :id
+            """), {"id": doc_id, "status": (
+                "processing" if all(value.strip() for value in pages.values()) else "failed"
+            )})
+
+    async def index_document(self, frame, doc_id: str, pages: Dict[int, str] | None = None) -> int:
+        """Save and index extracted pages, or retry indexing saved text in place.
+
+        Required work cannot rely on best-effort event listeners. Confirm stored
+        chunks before marking success. Serialize OCR, intake and manual retries.
+        """
+        from arkham_frame.middleware.tenant import get_current_tenant_id
+        from sqlalchemy import text
+
+        owner = get_current_tenant_id()
+        if owner is None or not self.db:
+            raise DocumentError("An organization and database are required")
+        params = {"id": doc_id, "owner": str(owner)}
+        async with self._index_locks.setdefault(doc_id, asyncio.Lock()):
+            row = await self.db.fetch_one(
+                """SELECT metadata->>'ingest_job_id' AS job_id,
+                          metadata->>'team_submitter' AS team_submitter
+                   FROM arkham_frame.documents
+                   WHERE id = :id AND tenant_id = :owner""",
+                params,
+            )
+            if not row:
+                raise DocumentNotFoundError(doc_id)
+            if pages is not None:
+                await self.set_document_page_text(doc_id, pages)
+            else:
+                saved = await self.get_document_pages(doc_id)
+                if not saved or any(not (p.text or "").strip() for p in saved):
+                    raise DocumentError("Readable text is missing. Review the original and retry OCR or intake.")
+
+            await self.db.execute(
+                """UPDATE arkham_frame.documents SET status='processing', error=NULL, updated_at=now()
+                   WHERE id=:id AND tenant_id=:owner""",
+                params,
+            )
+            message = "Search indexing failed. Retry indexing in Documents using the saved text."
+            ingest = frame.shards.get("ingest")
+            try:
+                parser = frame.shards.get("parse")
+                if not parser:
+                    message = "Search indexing failed. Enable the Parse shard and retry indexing in Documents."
+                    raise DocumentError(message)
+                if row.get("team_submitter"):
+                    result = await parser.index_local_text(doc_id)
+                else:
+                    result = await parser.parse_document(doc_id)
+                count = result.get("chunks_saved", 0)
+                if count < 1 or count != result.get("total_chunks"):
+                    raise DocumentError("Parser did not save all chunks")
+
+                with self.db._engine.begin() as conn:
+                    complete = conn.execute(text("""
+                        UPDATE arkham_frame.documents d
+                        SET status='processed', error=:warning, updated_at=now(), processed_at=now()
+                        WHERE d.id=:id AND d.tenant_id=:owner AND d.chunk_count=:count
+                          AND :count = (SELECT count(*) FROM arkham_frame.chunks WHERE document_id=d.id)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM arkham_frame.pages p WHERE p.document_id=d.id
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM arkham_frame.chunks c
+                                  WHERE c.document_id=d.id AND c.page_number=p.page_number
+                              )
+                          )
+                    """), {**params, "count": count, "warning": result.get("metadata_warning")})
+                    if complete.rowcount != 1:
+                        raise DocumentError("Stored index is incomplete")
+            except Exception as exc:
+                logger.exception("Failed to index document %s", doc_id)
+                await self.db.execute(
+                    """UPDATE arkham_frame.documents SET status='failed', error=:error, updated_at=now()
+                       WHERE id=:id AND tenant_id=:owner""",
+                    {**params, "error": message},
+                )
+                if ingest and row["job_id"]:
+                    await ingest.record_index_result(row["job_id"], doc_id, message)
+                raise DocumentIndexError(doc_id, message) from exc
+
+            if ingest and row["job_id"]:
+                await ingest.record_index_result(row["job_id"], doc_id)
+            return count
 
     async def add_page(
         self,
@@ -827,6 +1000,59 @@ class DocumentService:
         except Exception as e:
             logger.error(f"Failed to add chunk to document {doc_id}: {e}")
             raise DocumentError(f"Chunk creation failed: {e}")
+
+    async def replace_document_chunks(self, doc_id: str, chunks: list[dict]) -> list[str]:
+        """Publish one parse atomically and preserve references to unchanged chunks."""
+        from psycopg2.extras import Json
+        from sqlalchemy import text
+        from ..middleware.tenant import get_current_tenant_id
+
+        owner = get_current_tenant_id()
+        with self.db._engine.begin() as conn:
+            owned = conn.execute(text("""
+                SELECT id FROM arkham_frame.documents
+                WHERE id=:id AND tenant_id=:owner FOR UPDATE
+            """), {"id": doc_id, "owner": owner}).first()
+            if not owned:
+                raise DocumentNotFoundError(doc_id)
+
+            old = conn.execute(text("""
+                SELECT id, page_number, start_char, end_char, text, vector_id
+                FROM arkham_frame.chunks WHERE document_id=:id ORDER BY id
+            """), {"id": doc_id}).mappings().all()
+            def identity(row):
+                return (row["page_number"], row["start_char"], row["end_char"], row["text"])
+
+            by_content = {identity(row): row["id"] for row in old}
+            rows = []
+            for chunk in chunks:
+                chunk_id = by_content.pop(identity(chunk), None) or str(uuid.uuid4())
+                rows.append({**chunk, "id": chunk_id, "doc_id": doc_id, "metadata": Json(chunk["metadata"])})
+
+            ids = [row["id"] for row in rows]
+            obsolete = list({row["id"] for row in old} - set(ids))
+            if obsolete:
+                conn.execute(text("""
+                    DELETE FROM arkham_frame.chunks WHERE document_id=:id AND id=ANY(:obsolete)
+                """), {"id": doc_id, "obsolete": obsolete})
+                if conn.scalar(text("SELECT to_regprocedure('arkham_vectors.object_payload(jsonb)')")):
+                    conn.execute(text("""
+                        DELETE FROM arkham_vectors.embeddings
+                        WHERE (collection='arkham_documents' OR collection LIKE 'project_%_documents')
+                          AND coalesce(arkham_vectors.object_payload(payload)->>'chunk_id',id)=ANY(:obsolete)
+                    """), {"obsolete": obsolete})
+            if rows:
+                conn.execute(text("""
+                    INSERT INTO arkham_frame.chunks
+                        (id, document_id, page_number, chunk_index, text, start_char, end_char, token_count, metadata)
+                    VALUES (:id, :doc_id, :page_number, :chunk_index, :text, :start_char, :end_char, :token_count, :metadata)
+                    ON CONFLICT(id) DO UPDATE SET chunk_index=excluded.chunk_index,
+                        token_count=excluded.token_count, metadata=excluded.metadata
+                """), rows)
+            conn.execute(text("""
+                UPDATE arkham_frame.documents SET chunk_count=:count, updated_at=now() WHERE id=:id
+            """), {"count": len(ids), "id": doc_id})
+        return ids
 
     async def update_chunk_count(self, doc_id: str) -> int:
         """

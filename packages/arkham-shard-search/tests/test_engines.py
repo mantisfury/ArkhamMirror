@@ -53,215 +53,85 @@ class TestSemanticSearchEngineInit:
 
 
 class TestSemanticSearchEngineSearch:
-    """Tests for SemanticSearchEngine.search method."""
-
-    @pytest.fixture
-    def mock_vectors(self):
-        """Create mock vectors service."""
-        mock = MagicMock()
-        mock.search = AsyncMock(return_value=[])
-        return mock
-
-    @pytest.fixture
-    def engine(self, mock_vectors):
-        """Create engine with mocked embedding."""
-        engine = SemanticSearchEngine(vectors_service=mock_vectors)
-        # Mock the embed_query method directly
-        engine._embed_query = AsyncMock(return_value=[0.1, 0.2, 0.3])
-        return engine
-
-    @pytest.mark.asyncio
-    async def test_search_basic(self, engine, mock_vectors):
-        """Test basic semantic search."""
-        mock_vectors.search.return_value = [
-            {
-                "doc_id": "doc-1",
-                "chunk_id": "chunk-1",
-                "title": "Test Document",
-                "text": "This is test content.",
-                "score": 0.95,
-            }
-        ]
-
-        query = SearchQuery(query="test query", mode=SearchMode.SEMANTIC)
-        results = await engine.search(query)
-
-        assert len(results) == 1
-        assert results[0].doc_id == "doc-1"
-        assert results[0].chunk_id == "chunk-1"
-        assert results[0].title == "Test Document"
-        assert results[0].score == 0.95
-        mock_vectors.search.assert_called_once()
-
-    @pytest.mark.asyncio
-    async def test_search_no_embedding(self, mock_vectors):
-        """Test search returns empty when embedding fails."""
-        engine = SemanticSearchEngine(vectors_service=mock_vectors)
-        engine._embed_query = AsyncMock(return_value=None)
-
-        query = SearchQuery(query="test", mode=SearchMode.SEMANTIC)
-        results = await engine.search(query)
-
-        assert results == []
-        mock_vectors.search.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_search_with_filters(self, engine, mock_vectors):
-        """Test search passes filters to vector store."""
-        filters = SearchFilters(
-            file_types=["pdf"],
-            entity_ids=["ent-1"],
-        )
-        query = SearchQuery(
-            query="test",
-            mode=SearchMode.SEMANTIC,
-            filters=filters,
-        )
-
-        await engine.search(query)
-
-        call_kwargs = mock_vectors.search.call_args[1]
-        assert "filters" in call_kwargs
-        assert call_kwargs["filters"] is not None
-
-    @pytest.mark.asyncio
-    async def test_search_with_pagination(self, engine, mock_vectors):
-        """Test search uses limit and offset."""
-        query = SearchQuery(
-            query="test",
-            mode=SearchMode.SEMANTIC,
-            limit=50,
-            offset=10,
-        )
-
-        await engine.search(query)
-
-        call_kwargs = mock_vectors.search.call_args[1]
-        assert call_kwargs["limit"] == 50
-        assert call_kwargs["offset"] == 10
-
-    @pytest.mark.asyncio
-    async def test_search_handles_exception(self, engine, mock_vectors):
-        """Test search handles vector store exceptions."""
-        mock_vectors.search.side_effect = Exception("Connection error")
-
-        query = SearchQuery(query="test", mode=SearchMode.SEMANTIC)
-        results = await engine.search(query)
-
-        assert results == []
-
-
-class TestSemanticSearchEngineFindSimilar:
-    """Tests for SemanticSearchEngine.find_similar method."""
-
-    @pytest.fixture
-    def mock_vectors(self):
-        """Create mock vectors service."""
-        mock = MagicMock()
-        mock.get_vector = AsyncMock(return_value=[0.1, 0.2, 0.3])
-        mock.search = AsyncMock(return_value=[])
-        return mock
-
-    @pytest.fixture
-    def engine(self, mock_vectors):
-        """Create engine with mocks."""
-        return SemanticSearchEngine(vectors_service=mock_vectors)
-
-    @pytest.mark.asyncio
-    async def test_find_similar_basic(self, engine, mock_vectors):
-        """Test finding similar documents."""
-        mock_vectors.search.return_value = [
-            {"doc_id": "doc-2", "title": "Similar Doc", "score": 0.85},
-        ]
-
-        results = await engine.find_similar("doc-1", limit=5)
-
-        assert len(results) == 1
-        assert results[0].doc_id == "doc-2"
-        mock_vectors.get_vector.assert_called_with(collection="documents", id="doc-1")
-
-    @pytest.mark.asyncio
-    async def test_find_similar_excludes_source(self, engine, mock_vectors):
-        """Test that source document is excluded from results."""
-        mock_vectors.search.return_value = [
-            {"doc_id": "doc-1", "title": "Source Doc", "score": 1.0},
-            {"doc_id": "doc-2", "title": "Similar Doc", "score": 0.85},
-        ]
-
-        results = await engine.find_similar("doc-1", limit=5)
-
-        # Source doc should be filtered out
-        doc_ids = [r.doc_id for r in results]
-        assert "doc-1" not in doc_ids
-        assert "doc-2" in doc_ids
-
-    @pytest.mark.asyncio
-    async def test_find_similar_no_vector(self, engine, mock_vectors):
-        """Test find_similar when no vector exists."""
-        mock_vectors.get_vector.return_value = None
-
-        results = await engine.find_similar("doc-nonexistent")
-
-        assert results == []
-        mock_vectors.search.assert_not_called()
-
-    @pytest.mark.asyncio
-    async def test_find_similar_with_min_similarity(self, engine, mock_vectors):
-        """Test find_similar uses minimum similarity."""
-        await engine.find_similar("doc-1", min_similarity=0.7)
-
-        call_kwargs = mock_vectors.search.call_args[1]
-        assert call_kwargs["score_threshold"] == 0.7
-
-
-class TestSemanticSearchEngineBuildFilters:
-    """Tests for SemanticSearchEngine._build_filters method."""
-
     @pytest.fixture
     def engine(self):
-        """Create engine for filter testing."""
-        return SemanticSearchEngine(vectors_service=MagicMock())
+        vectors = MagicMock(embed_text=AsyncMock(return_value=[1.0, 0.1]))
+        db = MagicMock(fetch_all=AsyncMock(return_value=[{
+            "total": 7, "document_id": "doc-1", "id": "chunk-3", "filename": "a.pdf",
+            "text": "A search result", "created_at": None, "score": .93,
+            "mime_type": "application/pdf", "project_id": "case", "page_number": 2,
+        }]))
+        return SemanticSearchEngine(vectors, database_service=db)
 
-    def test_build_filters_empty(self, engine):
-        """Test building filters from None."""
-        result = engine._build_filters(None)
-        assert result == {}
+    @pytest.mark.asyncio
+    async def test_search_basic(self, engine):
+        hits = await engine.search(SearchQuery("sample"))
+        assert hits.total == 7
+        assert hits[0].title == "a.pdf"
+        assert hits[0].page_number == 2
+        assert hits[0].project_ids == ["case"]
+        assert hits[0].excerpt == "A search result"
 
-    def test_build_filters_date_range(self, engine):
-        """Test building filters with date range."""
-        filters = SearchFilters(
-            date_range=DateRangeFilter(
-                start=datetime(2024, 1, 1),
-                end=datetime(2024, 12, 31),
-            )
-        )
-        result = engine._build_filters(filters)
-        assert "created_at_gte" in result
-        assert "created_at_lte" in result
+    @pytest.mark.asyncio
+    async def test_search_no_embedding(self, engine):
+        engine.vectors.embed_text.return_value = None
+        engine.db.fetch_one = AsyncMock(return_value={"n": 2})
+        hits = await engine.search(SearchQuery("sample"))
+        assert hits == [] and "model" in hits.warning and "2 documents" in hits.warning
+        engine.db.fetch_all.assert_not_awaited()
 
-    def test_build_filters_entity_ids(self, engine):
-        """Test building filters with entity IDs."""
-        filters = SearchFilters(entity_ids=["ent-1", "ent-2"])
-        result = engine._build_filters(filters)
-        assert result["entity_ids"] == {"any": ["ent-1", "ent-2"]}
+    @pytest.mark.asyncio
+    async def test_search_pagination(self, engine):
+        hits = await engine.search(SearchQuery("sample", limit=1, offset=6))
+        _, params = engine.db.fetch_all.await_args.args
+        assert (params["limit"], params["offset"]) == (1, 6)
+        assert len(hits) == 1 and hits.total == 7
 
-    def test_build_filters_project_ids(self, engine):
-        """Test building filters with project IDs."""
-        filters = SearchFilters(project_ids=["proj-1"])
-        result = engine._build_filters(filters)
-        assert result["project_ids"] == {"any": ["proj-1"]}
+    @pytest.mark.asyncio
+    async def test_query_failure_is_not_an_empty_page(self, engine):
+        engine.db.fetch_all.side_effect = RuntimeError()
+        with pytest.raises(RuntimeError):
+            await engine.search(SearchQuery("sample"))
 
-    def test_build_filters_file_types(self, engine):
-        """Test building filters with file types."""
-        filters = SearchFilters(file_types=["pdf", "docx"])
-        result = engine._build_filters(filters)
-        assert result["file_type"] == {"any": ["pdf", "docx"]}
+    @pytest.mark.asyncio
+    async def test_find_similar(self, engine):
+        hits = await engine.find_similar("doc-2", 5, .85)
+        sql, params = engine.db.fetch_all.await_args.args
+        assert "e.document_id <> :source" in sql
+        assert (params["source"], params["minimum"], params["limit"]) == ("doc-2", .85, 5)
+        assert hits[0].doc_id == "doc-1"
+        engine.vectors.embed_text.assert_not_awaited()
 
-    def test_build_filters_tags(self, engine):
-        """Test building filters with tags."""
-        filters = SearchFilters(tags=["important"])
-        result = engine._build_filters(filters)
-        assert result["tags"] == {"any": ["important"]}
+    @pytest.mark.asyncio
+    async def test_find_similar_no_vector(self, engine):
+        engine.db.fetch_all.return_value = [{"total": 0, "id": None}]
+        assert await engine.find_similar("missing") == []
+
+
+class TestDocumentScope:
+    @pytest.mark.parametrize("filters, param, expected", [
+        (SearchFilters(entity_ids=["e"]), "entities", ["e"]),
+        (SearchFilters(project_ids=["p"]), "projects", ["p"]),
+        (SearchFilters(file_types=[".PDF"]), "types", ["pdf"]),
+        (SearchFilters(tags=["tag"]), "tags", ["tag"]),
+        (SearchFilters(date_range=DateRangeFilter(start=datetime(2020, 1, 1))),
+         "start", datetime(2020, 1, 1)),
+        (SearchFilters(date_range=DateRangeFilter(end=datetime(2023, 1, 1))),
+         "end", datetime(2023, 1, 1)),
+    ])
+    def test_filters_preserve_scope(self, filters, param, expected):
+        from arkham_shard_search.engines.ranking import document_scope
+        where, params = document_scope(filters, project_id="selected")
+        assert ":owner" in where
+        assert ":project" in where and params["project"] == "selected"
+        assert ":" + param in where
+        assert params[param] == expected
+
+    def test_empty_filters_still_require_organization(self):
+        from arkham_shard_search.engines.ranking import document_scope
+        where, params = document_scope(None)
+        assert "d.tenant_id = :owner" in where
+        assert "owner" in params
 
 
 class TestKeywordSearchEngineInit:
@@ -292,7 +162,7 @@ class TestKeywordSearchEngineSearch:
     @pytest.fixture
     def engine(self):
         """Create engine with mock DB."""
-        return KeywordSearchEngine(database_service=MagicMock())
+        return KeywordSearchEngine(database_service=MagicMock(fetch_all=AsyncMock(return_value=[])))
 
     @pytest.mark.asyncio
     async def test_search_returns_list(self, engine):
@@ -308,7 +178,7 @@ class TestKeywordSearchEngineSuggest:
     @pytest.fixture
     def engine(self):
         """Create engine with mock DB."""
-        return KeywordSearchEngine(database_service=MagicMock())
+        return KeywordSearchEngine(database_service=MagicMock(fetch_all=AsyncMock(return_value=[])))
 
     @pytest.mark.asyncio
     async def test_suggest_returns_list(self, engine):
@@ -323,7 +193,7 @@ class TestKeywordSearchEngineExtractHighlights:
     @pytest.fixture
     def engine(self):
         """Create engine for highlight testing."""
-        return KeywordSearchEngine(database_service=MagicMock())
+        return KeywordSearchEngine(database_service=MagicMock(fetch_all=AsyncMock(return_value=[])))
 
     def test_extract_highlights_single_match(self, engine):
         """Test extracting single highlight."""
@@ -334,7 +204,7 @@ class TestKeywordSearchEngineExtractHighlights:
 
     def test_extract_highlights_multiple_matches(self, engine):
         """Test extracting multiple highlights."""
-        text = "Test one. Test two. Test three. Test four."
+        text = (" " + "word " * 100).join(["Test one", "Test two", "Test three", "Test four"])
         highlights = engine._extract_highlights(text, "test", max_highlights=3)
         assert len(highlights) == 3
 
@@ -356,47 +226,6 @@ class TestKeywordSearchEngineExtractHighlights:
         highlights = engine._extract_highlights(text, "test")
         assert len(highlights) == 1
         assert "..." in highlights[0]
-
-
-class TestKeywordSearchEngineBuildWhereClause:
-    """Tests for KeywordSearchEngine._build_where_clause method."""
-
-    @pytest.fixture
-    def engine(self):
-        """Create engine for where clause testing."""
-        return KeywordSearchEngine(database_service=MagicMock())
-
-    def test_build_where_empty(self, engine):
-        """Test building where clause from None."""
-        clause, params = engine._build_where_clause(None)
-        assert clause == ""
-        assert params == []
-
-    def test_build_where_date_range(self, engine):
-        """Test building where clause with date range."""
-        filters = SearchFilters(
-            date_range=DateRangeFilter(
-                start=datetime(2024, 1, 1),
-                end=datetime(2024, 12, 31),
-            )
-        )
-        clause, params = engine._build_where_clause(filters)
-        assert "created_at >=" in clause
-        assert "created_at <=" in clause
-        assert len(params) == 2
-
-    def test_build_where_project_ids(self, engine):
-        """Test building where clause with project IDs."""
-        filters = SearchFilters(project_ids=["proj-1", "proj-2"])
-        clause, params = engine._build_where_clause(filters)
-        assert "project_id = ANY" in clause
-        assert ["proj-1", "proj-2"] in params
-
-    def test_build_where_file_types(self, engine):
-        """Test building where clause with file types."""
-        filters = SearchFilters(file_types=["pdf"])
-        clause, params = engine._build_where_clause(filters)
-        assert "file_type = ANY" in clause
 
 
 class TestHybridSearchEngineInit:

@@ -610,13 +610,13 @@ async def browse_documents(
 
     try:
         # Try arkham_frame.documents first
-        count_query = "SELECT COUNT(*) as count FROM arkham_frame.documents WHERE 1=1"
+        count_query = "SELECT COUNT(*) as count FROM arkham_frame.documents WHERE tenant_id = :tenant"
         query = """
             SELECT id, filename, mime_type, file_size, created_at, status, metadata
             FROM arkham_frame.documents
-            WHERE 1=1
+            WHERE tenant_id = :tenant
         """
-        params = {}
+        params = {"tenant": str(shard.get_tenant_id())}
 
         if q:
             query += " AND filename ILIKE :q"
@@ -649,41 +649,8 @@ async def browse_documents(
                 }
             ))
 
-    except Exception as e:
-        # Try arkham_frame.documents as fallback
-        try:
-            count_query = "SELECT COUNT(*) as count FROM arkham_frame.documents WHERE 1=1"
-            query = """
-                SELECT id, file_name, file_type, file_size, created_at
-                FROM arkham_frame.documents
-                WHERE 1=1
-            """
-            params = {}
-
-            if q:
-                query += " AND file_name ILIKE :q"
-                count_query += " AND file_name ILIKE :q"
-                params["q"] = f"%{q}%"
-
-            count_row = await db.fetch_one(count_query, params)
-            total = count_row["count"] if count_row else 0
-
-            query += f" ORDER BY created_at DESC LIMIT {page_size} OFFSET {offset}"
-            rows = await db.fetch_all(query, params)
-
-            for row in rows:
-                items.append(SourceItem(
-                    id=row["id"],
-                    name=row.get("file_name", "Untitled"),
-                    type=row.get("file_type", "document"),
-                    preview=f"Size: {row.get('file_size', 0)} bytes",
-                    created_at=row["created_at"].isoformat() if row.get("created_at") else None,
-                    metadata={
-                        "file_size": row.get("file_size", 0),
-                    }
-                ))
-        except Exception:
-            pass
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Summary sources unavailable") from exc
 
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 
@@ -710,13 +677,13 @@ async def browse_entities(
     total = 0
 
     try:
-        count_query = "SELECT COUNT(*) as count FROM arkham_entities WHERE 1=1"
+        count_query = "SELECT COUNT(*) as count FROM arkham_entities WHERE tenant_id = :tenant"
         query = """
             SELECT id, name, entity_type, mention_count, created_at
             FROM arkham_entities
-            WHERE 1=1
+            WHERE tenant_id = :tenant
         """
-        params = {}
+        params = {"tenant": str(shard.get_tenant_id())}
 
         if q:
             query += " AND name ILIKE :q"
@@ -746,8 +713,8 @@ async def browse_entities(
                     "mention_count": row.get("mention_count", 0),
                 }
             ))
-    except Exception:
-        pass
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Summary sources unavailable") from exc
 
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 
@@ -773,13 +740,15 @@ async def browse_projects(
     total = 0
 
     try:
-        count_query = "SELECT COUNT(*) as count FROM arkham_projects WHERE 1=1"
+        count_query = "SELECT COUNT(*) as count FROM arkham_frame.projects WHERE tenant_id = :tenant"
         query = """
-            SELECT id, name, description, status, document_count, created_at
-            FROM arkham_projects
-            WHERE 1=1
+            SELECT id, name, description, COALESCE(settings->>'status', 'active') AS status,
+                   created_at, (SELECT count(*) FROM arkham_frame.documents d
+                       WHERE d.project_id = p.id AND d.tenant_id = p.tenant_id) AS document_count
+            FROM arkham_frame.projects p
+            WHERE tenant_id = :tenant
         """
-        params = {}
+        params = {"tenant": str(shard.get_tenant_id())}
 
         if q:
             query += " AND (name ILIKE :q OR description ILIKE :q)"
@@ -793,21 +762,21 @@ async def browse_projects(
         rows = await db.fetch_all(query, params)
 
         for row in rows:
-            desc = row.get("description", "")
+            desc = row.get("description") or ""
             preview = desc[:100] + "..." if len(desc) > 100 else desc
             items.append(SourceItem(
                 id=row["id"],
                 name=row.get("name", "Untitled"),
                 type="project",
                 preview=preview or f"Documents: {row.get('document_count', 0)}",
-                created_at=row["created_at"] if row.get("created_at") else None,
+                created_at=row["created_at"].isoformat() if row.get("created_at") else None,
                 metadata={
                     "status": row.get("status"),
                     "document_count": row.get("document_count", 0),
                 }
             ))
-    except Exception:
-        pass
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Summary sources unavailable") from exc
 
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 
@@ -834,13 +803,13 @@ async def browse_claims(
     total = 0
 
     try:
-        count_query = "SELECT COUNT(*) as count FROM arkham_claims WHERE 1=1"
+        count_query = "SELECT COUNT(*) as count FROM arkham_claims WHERE tenant_id = :tenant"
         query = """
             SELECT id, text, claim_type, status, confidence, created_at
             FROM arkham_claims
-            WHERE 1=1
+            WHERE tenant_id = :tenant
         """
-        params = {}
+        params = {"tenant": str(shard.get_tenant_id())}
 
         if q:
             query += " AND text ILIKE :q"
@@ -866,15 +835,15 @@ async def browse_claims(
                 name=preview,
                 type=row.get("claim_type", "claim"),
                 preview=f"Status: {row.get('status', 'unknown')} | Confidence: {row.get('confidence', 1.0) * 100:.0f}%",
-                created_at=row["created_at"] if row.get("created_at") else None,
+                created_at=row["created_at"].isoformat() if row.get("created_at") else None,
                 metadata={
                     "claim_type": row.get("claim_type"),
                     "status": row.get("status"),
                     "confidence": row.get("confidence", 1.0),
                 }
             ))
-    except Exception:
-        pass
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Summary sources unavailable") from exc
 
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 
@@ -901,13 +870,13 @@ async def browse_timeline_events(
     total = 0
 
     try:
-        count_query = "SELECT COUNT(*) as count FROM arkham_timeline_events WHERE 1=1"
+        count_query = "SELECT COUNT(*) as count FROM arkham_timeline_events WHERE tenant_id = :tenant"
         query = """
             SELECT id, text, event_type, date_start, confidence, created_at
             FROM arkham_timeline_events
-            WHERE 1=1
+            WHERE tenant_id = :tenant
         """
-        params = {}
+        params = {"tenant": str(shard.get_tenant_id())}
 
         if q:
             query += " AND text ILIKE :q"
@@ -941,8 +910,8 @@ async def browse_timeline_events(
                     "confidence": row.get("confidence", 1.0),
                 }
             ))
-    except Exception:
-        pass
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Summary sources unavailable") from exc
 
     return {"items": items, "total": total, "page": page, "page_size": page_size}
 

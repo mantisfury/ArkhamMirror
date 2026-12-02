@@ -994,6 +994,7 @@ class PatternsShard(ArkhamShard):
         metadata_json = json.dumps(pattern.metadata)
 
         params = {
+            "tenant_id": str(self.get_tenant_id()),
             "id": pattern.id,
             "name": pattern.name,
             "description": pattern.description,
@@ -1022,17 +1023,17 @@ class PatternsShard(ArkhamShard):
                     first_detected=:first_detected, last_matched=:last_matched,
                     detection_method=:detection_method, detection_model=:detection_model, criteria=:criteria,
                     created_at=:created_at, updated_at=:updated_at, created_by=:created_by, metadata=:metadata
-                WHERE id=:id
+                WHERE id=:id AND tenant_id=:tenant_id
             """, params)
         else:
             await self._db.execute("""
                 INSERT INTO arkham_patterns (
-                    id, name, description, pattern_type, status, confidence,
+                    tenant_id, id, name, description, pattern_type, status, confidence,
                     match_count, document_count, entity_count,
                     first_detected, last_matched,
                     detection_method, detection_model, criteria,
                     created_at, updated_at, created_by, metadata
-                ) VALUES (:id, :name, :description, :pattern_type, :status, :confidence,
+                ) VALUES (:tenant_id, :id, :name, :description, :pattern_type, :status, :confidence,
                     :match_count, :document_count, :entity_count,
                     :first_detected, :last_matched,
                     :detection_method, :detection_model, :criteria,
@@ -1045,6 +1046,7 @@ class PatternsShard(ArkhamShard):
             return
 
         params = {
+            "tenant_id": str(self.get_tenant_id()),
             "id": match.id,
             "pattern_id": match.pattern_id,
             "source_type": match.source_type.value if isinstance(match.source_type, SourceType) else match.source_type,
@@ -1062,10 +1064,10 @@ class PatternsShard(ArkhamShard):
 
         await self._db.execute("""
             INSERT INTO arkham_pattern_matches (
-                id, pattern_id, source_type, source_id, source_title,
+                tenant_id, id, pattern_id, source_type, source_id, source_title,
                 match_score, excerpt, context, start_char, end_char,
                 matched_at, matched_by, metadata
-            ) VALUES (:id, :pattern_id, :source_type, :source_id, :source_title,
+            ) VALUES (:tenant_id, :id, :pattern_id, :source_type, :source_id, :source_title,
                 :match_score, :excerpt, :context, :start_char, :end_char,
                 :matched_at, :matched_by, :metadata)
         """, params)

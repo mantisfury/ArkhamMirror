@@ -187,6 +187,44 @@ async def delete_pattern(pattern_id: str, request: Request):
     return {"deleted": True, "pattern_id": pattern_id}
 
 
+# === Batch Operations ===
+
+@router.post("/batch/confirm")
+async def batch_confirm(pattern_ids: list[str], request: Request):
+    """Confirm multiple patterns."""
+    shard = get_shard(request)
+    results = []
+    for pattern_id in pattern_ids:
+        pattern = await shard.confirm_pattern(pattern_id)
+        results.append({
+            "pattern_id": pattern_id,
+            "success": pattern is not None,
+        })
+    return {
+        "processed": len(pattern_ids),
+        "results": results,
+    }
+
+
+@router.post("/batch/dismiss")
+async def batch_dismiss(pattern_ids: list[str], request: Request):
+    """Dismiss multiple patterns."""
+    shard = get_shard(request)
+    results = []
+    for pattern_id in pattern_ids:
+        pattern = await shard.dismiss_pattern(pattern_id)
+        results.append({
+            "pattern_id": pattern_id,
+            "success": pattern is not None,
+        })
+    return {
+        "processed": len(pattern_ids),
+        "results": results,
+    }
+
+
+# === Individual actions ===
+
 @router.post("/{pattern_id}/confirm", response_model=Pattern)
 async def confirm_pattern(pattern_id: str, request: Request, notes: Optional[str] = None):
     """Confirm a pattern as valid."""
@@ -299,42 +337,6 @@ async def find_correlations(body: CorrelationRequest, request: Request):
     """Find correlations between entities."""
     shard = get_shard(request)
     return await shard.find_correlations(body)
-
-
-# === Batch Operations ===
-
-@router.post("/batch/confirm")
-async def batch_confirm(pattern_ids: list[str], request: Request):
-    """Confirm multiple patterns."""
-    shard = get_shard(request)
-    results = []
-    for pattern_id in pattern_ids:
-        pattern = await shard.confirm_pattern(pattern_id)
-        results.append({
-            "pattern_id": pattern_id,
-            "success": pattern is not None,
-        })
-    return {
-        "processed": len(pattern_ids),
-        "results": results,
-    }
-
-
-@router.post("/batch/dismiss")
-async def batch_dismiss(pattern_ids: list[str], request: Request):
-    """Dismiss multiple patterns."""
-    shard = get_shard(request)
-    results = []
-    for pattern_id in pattern_ids:
-        pattern = await shard.dismiss_pattern(pattern_id)
-        results.append({
-            "pattern_id": pattern_id,
-            "success": pattern is not None,
-        })
-    return {
-        "processed": len(pattern_ids),
-        "results": results,
-    }
 
 
 # --- AI Junior Analyst ---

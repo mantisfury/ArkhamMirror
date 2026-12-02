@@ -7,18 +7,34 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from arkham_shard_ocr.shard import OCRShard
 
 
+@pytest.fixture(autouse=True)
+def tenant_context():
+    from uuid import uuid4
+    from arkham_frame.middleware.tenant import get_current_tenant_id, set_current_tenant_id
+
+    previous = get_current_tenant_id()
+    set_current_tenant_id(uuid4())
+    try:
+        yield
+    finally:
+        set_current_tenant_id(previous)
+
+
 @pytest_asyncio.fixture
-async def mock_frame():
+async def mock_frame(tmp_path, monkeypatch):
     """Create a mock Frame instance."""
     frame = MagicMock()
     frame.config = MagicMock()
-    frame.config.get = MagicMock(return_value="paddle")
+    frame.config.get = MagicMock(side_effect=lambda k, default=None: {
+        "ocr_default_engine": "paddle", "ocr_enable_cache": False,
+    }.get(k, default))
+    monkeypatch.setattr("arkham_shard_ocr.shard.find_spec", lambda _: object())
 
     # Mock services
     worker_service = MagicMock()
     worker_service.register_worker = MagicMock()
     worker_service.unregister_worker = MagicMock()
-    worker_service.enqueue = AsyncMock(return_value="job-123")
+    worker_service.enqueue_and_wait = AsyncMock(side_effect=lambda **_: {"text": "result"})
     worker_service.wait_for_result = AsyncMock(return_value={"text": "result"})
 
     event_bus = MagicMock()
@@ -26,9 +42,21 @@ async def mock_frame():
     event_bus.unsubscribe = AsyncMock()
     event_bus.emit = AsyncMock()
 
+    from types import SimpleNamespace
+
+    (tmp_path / "page.png").touch()
     doc_service = MagicMock()
+    doc_service.get_document_pages = AsyncMock(return_value=[
+        SimpleNamespace(page_number=1, image_path="page.png"),
+    ])
+    doc_service.index_document = AsyncMock(return_value=1)
+    db = MagicMock(fetch_one=AsyncMock(return_value={"id": "doc123"}))
 
     def get_service(name):
+        if name == "database":
+            return db
+        if name == "storage":
+            return SimpleNamespace(base_path=tmp_path)
         if name == "workers":
             return worker_service
         elif name == "events":
@@ -96,7 +124,7 @@ class TestOCRShardInitialization:
         await shard.initialize(mock_frame)
 
         assert shard._default_engine == "qwen"
-        mock_frame.config.get.assert_called_with("ocr.default_engine", "paddle")
+        mock_frame.config.get.assert_any_call("ocr_default_engine", "tesseract")
 
     @pytest.mark.asyncio
     async def test_initialize_registers_workers(self, mock_frame):
@@ -226,10 +254,10 @@ class TestOCRShardRoutes:
         # Get route paths
         paths = [route.path for route in router.routes]
 
-        assert "/health" in paths
-        assert "/page" in paths
-        assert "/document" in paths
-        assert "/upload" in paths
+        assert "/api/ocr/health" in paths
+        assert "/api/ocr/page" in paths
+        assert "/api/ocr/document" in paths
+        assert "/api/ocr/upload" in paths
 
 
 class TestOCRPageMethod:
@@ -245,16 +273,17 @@ class TestOCRPageMethod:
 
         # Verify worker was enqueued
         worker_service = mock_frame.get_service("workers")
-        worker_service.enqueue.assert_called_once()
+        worker_service.enqueue_and_wait.assert_called_once()
 
-        call_args = worker_service.enqueue.call_args
+        call_args = worker_service.enqueue_and_wait.call_args
         assert call_args.kwargs["pool"] == "gpu-paddle"
         assert call_args.kwargs["payload"]["image_path"] == "/path/to/image.png"
         assert call_args.kwargs["payload"]["lang"] == "en"
 
         # Verify result was awaited
-        worker_service.wait_for_result.assert_called_once_with("job-123")
-        assert result == {"text": "result"}
+        worker_service.enqueue_and_wait.assert_awaited_once()
+        assert result["text"] == "result"
+        assert result["engine"] == "paddle"
 
     @pytest.mark.asyncio
     async def test_ocr_page_with_qwen_engine(self, mock_frame):
@@ -268,7 +297,7 @@ class TestOCRPageMethod:
         )
 
         worker_service = mock_frame.get_service("workers")
-        call_args = worker_service.enqueue.call_args
+        call_args = worker_service.enqueue_and_wait.call_args
         assert call_args.kwargs["pool"] == "gpu-qwen"
 
     @pytest.mark.asyncio
@@ -283,7 +312,7 @@ class TestOCRPageMethod:
         )
 
         worker_service = mock_frame.get_service("workers")
-        call_args = worker_service.enqueue.call_args
+        call_args = worker_service.enqueue_and_wait.call_args
         assert call_args.kwargs["payload"]["lang"] == "zh"
 
     @pytest.mark.asyncio
@@ -309,7 +338,7 @@ class TestOCRPageMethod:
 
         # Should use qwen pool since default is qwen
         worker_service = mock_frame.get_service("workers")
-        call_args = worker_service.enqueue.call_args
+        call_args = worker_service.enqueue_and_wait.call_args
         assert call_args.kwargs["pool"] == "gpu-qwen"
 
 
@@ -377,10 +406,10 @@ class TestOCRDocumentMethod:
     @pytest.mark.asyncio
     async def test_ocr_document_without_event_bus(self, mock_frame):
         """Test OCR document when event bus unavailable."""
+        services = mock_frame.get_service
+
         def get_service(name):
-            if name == "events":
-                return None
-            return MagicMock()
+            return None if name == "events" else services(name)
 
         mock_frame.get_service = MagicMock(side_effect=get_service)
 
@@ -414,7 +443,7 @@ class TestOCRDocumentMethod:
         await shard.initialize(mock_frame)
 
         # Should raise error when doc service unavailable
-        with pytest.raises(RuntimeError, match="Document service not available"):
+        with pytest.raises(RuntimeError, match="Documents service not available"):
             await shard.ocr_document(document_id="doc123")
 
 
@@ -547,5 +576,18 @@ class TestShardIntegration:
         result3 = await shard.ocr_page(image_path="/page3.png")
 
         worker_service = mock_frame.get_service("workers")
-        assert worker_service.enqueue.call_count == 3
-        assert worker_service.wait_for_result.call_count == 3
+        assert worker_service.enqueue_and_wait.call_count == 3
+        assert worker_service.enqueue_and_wait.await_count == 3
+
+
+
+@pytest.mark.asyncio
+async def test_failed_recognition_leaves_document_and_index_untouched(mock_frame):
+    shard = OCRShard()
+    await shard.initialize(mock_frame)
+    shard.ocr_page = AsyncMock(return_value={"text": " "})
+    result = await shard.ocr_document("doc123")
+    assert result["status"] == "failed" and "1" in result["error"]
+    mock_frame.get_service("documents").index_document.assert_not_awaited()
+    events = mock_frame.get_service("events").emit.await_args_list
+    assert [call.args[0] for call in events] == ["ocr.document.started"]

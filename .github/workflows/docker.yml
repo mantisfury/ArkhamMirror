@@ -1,41 +1,21 @@
-# =============================================================================
-# SHATTERED KANDOR - Docker Build & Publish
-# =============================================================================
-# Builds and publishes Docker images to GitHub Container Registry
-# Triggers on:
-#   - Push to main branch
-#   - Pull requests to main
-#   - Manual dispatch
-#   - Version tags (v*)
-# =============================================================================
-
 name: Docker Build
 
 on:
   push:
     branches: [main]
-    tags: ['v*']
   pull_request:
     branches: [main]
   workflow_dispatch:
 
-env:
-  REGISTRY: ghcr.io
-  IMAGE_NAME: ${{ github.repository }}
+permissions:
+  contents: read
 
 jobs:
   build:
-    name: Build & Push
+    name: Release checks
     runs-on: ubuntu-latest
     env:
       POSTGRES_PASSWORD: release_test_disposable
-      COMPOSE_FILE: docker-compose.yml:.github/tests/compose.local-db.yml
-    permissions:
-      contents: read
-      packages: write
-      id-token: write
-      attestations: write
-
     steps:
       - name: Free disk space
         run: |
@@ -64,31 +44,8 @@ jobs:
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
 
-      - name: Log in to Container Registry
-        if: github.event_name != 'pull_request'
-        uses: docker/login-action@v3
-        with:
-          registry: ${{ env.REGISTRY }}
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract metadata (tags, labels)
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            # Set latest tag for main branch
-            type=raw,value=latest,enable={{is_default_branch}}
-            # Tag with branch name
-            type=ref,event=branch
-            # Tag with PR number
-            type=ref,event=pr
-            # Tag with git short SHA
-            type=sha,prefix=
-            # Tag with semantic version
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
+      - name: Test release eligibility rules
+        run: python3 .github/tests/test_promotion.py
 
       - name: Build local release candidate
         uses: docker/build-push-action@v5
@@ -96,10 +53,12 @@ jobs:
           context: .
           pull: true
           load: true
-          tags: |
-            shattered:local
-            ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          tags: shattered:local
+          # Images eligible for publication must use fresh Debian sources and packages.
+          no-cache-filters: ${{ github.ref == 'refs/heads/main' && 'tesseract,poppler,runtime' || '' }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
           platforms: linux/amd64
@@ -112,6 +71,7 @@ jobs:
           pull: true
           load: true
           tags: shattered-postgres:local
+          no-cache-filters: ${{ github.ref == 'refs/heads/main' && 'database' || '' }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -121,57 +81,46 @@ jobs:
 
       - name: Test the release candidate with PostgreSQL
         run: |
-          docker compose up -d --no-build --wait --wait-timeout 240
+          python3 scripts/test_local.py
+          python3 scripts/local.py up
+          python3 scripts/local.py status
+          python3 scripts/test_local.py --running
           test "$(docker inspect --format '{{.RestartCount}}' "$(docker compose ps -q postgres)")" = 0
-          test "$(docker compose port app 8100)" = "127.0.0.1:8100"
-          docker compose -f docker-compose.yml config --format json |
-            jq -e '(.services.postgres.ports // []) == []'
+          test "$(docker compose port browser 8100)" = "127.0.0.1:8100"
           test "$(docker compose exec -T app id -u)" = 10001
-          DOMAIN=arkham.invalid ACME_EMAIL=ci@example.org docker compose \
-            -f docker-compose.yml -f docker-compose.traefik.yml config --format json |
-            jq -e '(.services.app.ports // []) == [] and (.services.postgres.ports // []) == []
-              and ([.services.traefik.ports[].target] | sort) == [80, 443]'
-          export ARKHAM_TEST_OWNER_PASSWORD="$(openssl rand -hex 24)"
+          bash .github/tests/local_privacy.sh
+          ARKHAM_TEST_OWNER_PASSWORD="$(openssl rand -hex 24)"
+          export ARKHAM_TEST_OWNER_PASSWORD
           ARKHAM_TEST_SETUP_TOKEN="$(docker compose exec -T app python -m arkham_frame.auth.bootstrap)" \
             python3 .github/tests/template_smoke.py
           docker compose exec -T -e ARKHAM_TEST_OWNER_PASSWORD app python - < .github/tests/ocr_smoke.py
+          docker compose exec -T -e ARKHAM_TEST_OWNER_PASSWORD app python - create < .github/tests/casework_smoke.py
+          docker compose restart app
+          python3 scripts/local.py up
+          docker compose exec -T -e ARKHAM_TEST_OWNER_PASSWORD app python - restart < .github/tests/casework_smoke.py
+
+          npm ci --ignore-scripts --prefix .github/tests/browser
+          export CHROME_PATH=$(command -v google-chrome || command -v chromium || command -v chromium-browser)
+          node .github/tests/browser/local_sessions.cjs http://127.0.0.1:8100
+
+      - name: Run all backend suites against the installed release candidate
+        run: bash .github/tests/installed_suites.sh
+
+      # The suite above separates the two HTTP checks by a rate-limit window.
+      - name: Verify shared document workflows across organizations
+        run: |
           docker compose exec -T -e ARKHAM_TEST_DATABASE_URL=postgresql://arkham:release_test_disposable@postgres:5432/arkhamdb \
             app python - < .github/tests/document_smoke.py
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Test sandbox, organization isolation and shared document workflows
-        env:
-          ARKHAM_TEST_DATABASE_URL: postgresql://arkham:release_test_disposable@127.0.0.1:5432/arkham_release_tests
-        run: |
-          docker compose exec -T postgres createdb -U arkham arkham_release_tests
-          python3 -m venv "$RUNNER_TEMP/arkham-tests"
-          source "$RUNNER_TEMP/arkham-tests/bin/activate"
-          pip install './packages/arkham-frame[dev]' './packages/arkham-shard-templates[dev]' \
-            './packages/arkham-shard-reports[dev]' './packages/arkham-shard-letters[dev]' './packages/arkham-shard-packets[dev]'
-          python -m pytest -q packages/arkham-shard-templates/tests
-          python -m pytest -q packages/arkham-frame/tests/test_template_auth.py \
-            packages/arkham-frame/tests/test_tenant_isolation.py packages/arkham-frame/tests/test_vector_collection_bootstrap.py
-          export PYTHONPATH="$(printf '%s:' "$PWD"/packages/arkham-*)${PYTHONPATH:-}"
-          python -m pytest -q packages/arkham-frame/tests/test_release_access.py packages/arkham-frame/tests/test_operator_maintenance.py packages/arkham-frame/tests/test_provider_security.py packages/arkham-frame/tests/test_request_limits.py packages/arkham-shard-ach/tests/test_matrix_ownership.py
-          python -m pytest -q packages/arkham-frame/tests/test_event_bus.py packages/arkham-frame/tests/test_document_event_privacy.py
-          python -m pytest -q packages/arkham-shard-reports/tests
-          python -m pytest -q packages/arkham-shard-letters/tests
-          python -m pytest -q packages/arkham-shard-packets/tests
-          pip install './packages/arkham-shard-export' './packages/arkham-shard-search' \
-            './packages/arkham-shard-ingest' './packages/arkham-shard-media-forensics'
-          python -m pytest -q --import-mode=importlib \
-            packages/arkham-shard-ingest/tests/test_security_file_limits.py \
-            packages/arkham-shard-export/tests/test_security_spreadsheet_cells.py \
-            packages/arkham-shard-media-forensics/tests/test_security_evidence_paths.py \
-            packages/arkham-shard-search/tests/test_security_query_limits.py \
-            packages/arkham-shard-graph/tests/test_authenticated_sources.py \
-            packages/arkham-shard-export/tests/test_sibling_api.py
-
       - name: Rehearse upgrade and restore on disposable volumes
         run: bash .github/tests/upgrade_security.sh shattered:local
+
+      - name: Upgrade 2.2.0 and recover an older scan through the browser
+        run: |
+          bash .github/tests/upgrade_casework.sh shattered:local shattered-postgres:local
+
+      - name: Exercise project teams in four independent browser sessions
+        run: bash .github/tests/upgrade_casework.sh shattered:local shattered-postgres:local team
 
       - name: Install Syft
         id: syft
@@ -198,6 +147,7 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: release-image-audit
+          overwrite: true
           path: ${{ runner.temp }}/arkham-sbom
           if-no-files-found: ignore
 
@@ -209,30 +159,27 @@ jobs:
         if: always()
         run: docker compose down -v
 
-      - name: Publish the tested application and database images
-        id: publish
+      - name: Verify both tested images survive export and import
         shell: bash
-        if: github.event_name != 'pull_request'
-        env:
-          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
-          while IFS= read -r tag; do
-            [[ -n "$tag" ]] || continue
-            db_tag="${tag}-postgres"
-            docker tag shattered-postgres:local "$db_tag"
-            docker push "$db_tag"
-            docker push "$tag" | tee "$RUNNER_TEMP/arkham-image-push.log"
-            digest=$(awk '$2 == "digest:" {print $3}' "$RUNNER_TEMP/arkham-image-push.log")
-            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-          done <<< "$IMAGE_TAGS"
-          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
-          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          dir="$RUNNER_TEMP/tested-images"
+          mkdir "$dir"
+          docker image inspect --format '{{.Id}}' shattered:local shattered-postgres:local > "$dir/image-ids"
+          docker save shattered:local shattered-postgres:local | gzip -1 > "$dir/images.tar.gz"
+          bash .github/tests/load_images.sh "$dir" "$GITHUB_SHA"
 
-      - name: Generate artifact attestation
-        if: github.event_name != 'pull_request'
-        continue-on-error: true  # Only works on public repos
-        uses: actions/attest-build-provenance@v1
+      - name: Keep the tested main images for manual release
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
         with:
-          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          subject-digest: ${{ steps.publish.outputs.digest }}
-          push-to-registry: true
+          name: tested-images-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tested-images
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 3
+
+      - name: Show the run to review
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          echo "Reviewed run input: $GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT" >> "$GITHUB_STEP_SUMMARY"
+          echo 'Review both reports before publishing. The images expire after three days.' >> "$GITHUB_STEP_SUMMARY"

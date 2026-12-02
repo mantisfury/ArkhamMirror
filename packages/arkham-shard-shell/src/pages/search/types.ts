@@ -51,6 +51,7 @@ export interface SearchRequest {
 
 // Search response
 export interface SearchResponse {
+  warning?: string | null;
   query: string;
   mode: SearchMode;
   total: number;
@@ -71,6 +72,7 @@ export interface Suggestion {
 
 // Similar documents response
 export interface SimilarResponse {
+  warning?: string | null;
   doc_id: string;
   similar: SearchResultItem[];
   total: number;
@@ -118,6 +120,7 @@ export interface RegexSearchRequest {
 }
 
 export interface RegexSearchResponse {
+  warning?: string | null;
   pattern: string;
   matches: RegexMatch[];
   total_matches: number;

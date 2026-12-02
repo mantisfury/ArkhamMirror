@@ -43,18 +43,36 @@ async def seed_file():
     )
     content, _ = await storage.retrieve(document.storage_id)
     assert content == ORIGINAL
+    relative = (await storage.get_file_info(document.storage_id)).path
     await storage.shutdown()
-    return {"document_id": document.id, "storage_id": document.storage_id}
+    return {"document_id": document.id, "storage_id": document.storage_id, "relative": relative}
 
 
 async def verify_files(state, phase):
-    storage = StorageService(ConfigService())
+    from uuid import UUID
+    from arkham_frame.middleware.tenant import set_current_tenant_id
+
+    config = ConfigService()
+    database = DatabaseService(config)
+    await database.initialize()
+    storage = StorageService(config, db=database)
     await storage.initialize()
-    content, _ = await storage.retrieve(state["storage_id"])
-    assert content == ORIGINAL
-    marker = await storage.store(f"upgrade-checks/{phase}.txt", b"Candidate can write and read.")
-    assert (await storage.retrieve(marker))[0] == b"Candidate can write and read."
-    await storage.shutdown()
+    set_current_tenant_id(UUID(state["tenant_id"]))
+    try:
+        # This older fixture has no document owner. Verify retention offline
+        # without granting the signed-in organization access to its bytes.
+        assert await storage.get_file_info(state["storage_id"]) is None
+        original = (storage.base_path / state["relative"]).resolve()
+        assert original.is_relative_to(storage.base_path)
+        assert original.read_bytes() == ORIGINAL
+        marker = await storage.store(
+            f"upgrade-checks/{phase}.txt", b"Candidate can write and read.", category="temp"
+        )
+        assert (await storage.retrieve(marker))[0] == b"Candidate can write and read."
+        assert await storage.delete(marker)
+    finally:
+        set_current_tenant_id(None)
+        await database.shutdown()
 
 
 def seed(client):
@@ -75,9 +93,13 @@ def verify(client, phase):
     assert os.getuid() == 10001
     assert request(client, "GET", "auth/setup-required").json() == {"setup_required": False}
     client.headers["Authorization"] = "Bearer " + state["token"]
+    # Old tokens have no server-side sign-in. Upgrade and restore must both
+    # reject them while retaining the original account and password.
+    request(client, "GET", "auth/me", 401)
+    client.headers.pop("Authorization")
+    client.headers["Authorization"] = "Bearer " + sign_in(client)
     me = request(client, "GET", "auth/me").json()
     assert me["id"] == state["user_id"] and me["tenant_id"] == state["tenant_id"] and me["is_superuser"]
-    client.headers["Authorization"] = "Bearer " + sign_in(client)
     old_letter = request(client, "GET", "letters/" + state["letter_id"]).json()
     assert old_letter["title"] == LETTER["title"] and old_letter["content"] == LETTER["content"]
     # A canonical document created by the previous release has no owner.
@@ -90,10 +112,21 @@ def verify(client, phase):
         assert cur.fetchone() == (None, state["storage_id"])
         cur.execute("SELECT COUNT(*) FROM public.arkham_letters WHERE title=%s", ("Candidate upgrade",))
         assert cur.fetchone() == (0,)
+        # Retained indexes depend on the database's original text ordering.
+        cur.execute("""
+            SELECT datcollversion IS NOT DISTINCT FROM pg_database_collation_actual_version(oid)
+            FROM pg_database WHERE datname = current_database()
+        """)
+        assert cur.fetchone() == (True,), "Database collation changed during upgrade"
+        # PostgreSQL's own PGP support must work without the gpg executable.
+        cur.execute("CREATE EXTENSION IF NOT EXISTS pgcrypto")
+        cur.execute("SELECT pgp_sym_decrypt(pgp_sym_encrypt('fixture', 'test'), 'test')")
+        assert cur.fetchone() == ("fixture",)
+        db.rollback()  # Do not leave a new extension installed by the check.
     created = request(client, "POST", "letters/", 201, json={**LETTER, "title": "Candidate " + phase}).json()
     assert request(client, "GET", "letters/" + created["id"]).json()["title"] == "Candidate " + phase
     asyncio.run(verify_files(state, phase))
-    print("Passed account, retained JWT, case record, quarantined legacy row and writable data volume:", phase)
+    print(f"Passed {phase} with fresh sign-in, prior sign-in rejected, case recovery and writable storage.")
 
 
 def verify_case_workflow(client):

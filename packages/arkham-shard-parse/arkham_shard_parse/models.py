@@ -54,6 +54,7 @@ class EntityMention:
     # Metadata
     source_doc_id: str | None = None
     source_chunk_id: str | None = None
+    page_number: int | None = None
 
     @property
     def confidence_level(self) -> EntityConfidence:

@@ -60,6 +60,13 @@ class ExifExtractor:
 
         Returns a unified metadata structure regardless of source format.
         """
+        import asyncio
+        from arkham_frame.file_results import Exif
+        from arkham_frame.file_worker import required, process_file
+
+        if required():
+            data = await asyncio.to_thread(process_file, "exif", file_path)
+            return Exif.model_validate(data).model_dump()
         result = {
             "basic": {},
             "exif": {},

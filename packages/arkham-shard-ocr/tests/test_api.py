@@ -15,13 +15,21 @@ def client():
     from fastapi import FastAPI
     app = FastAPI()
     app.include_router(router)
-    return TestClient(app)
+    init_api(None)
+    yield TestClient(app)
+    init_api(None)
 
 
 @pytest.fixture
-def mock_shard():
+def mock_shard(tmp_path):
     """Create a mock shard instance."""
     shard = MagicMock()
+    shard.get_tenant_id.return_value = "473cc173-c759-4d22-8901-515809384e3d"
+    shard._frame.get_service.return_value.base_path = tmp_path
+    shard.directory = tmp_path / "media_forensics" / shard.get_tenant_id()
+    shard.directory.mkdir(parents=True)
+    for name in ("image.png", "chinese.png"):
+        (shard.directory / name).touch()
     shard.ocr_page = AsyncMock()
     shard.ocr_document = AsyncMock()
     return shard
@@ -93,7 +101,7 @@ class TestHealthEndpoint:
 
     def test_health_check(self, client):
         """Test health endpoint returns ok."""
-        response = client.get("/health")
+        response = client.get("/api/ocr/health")
         assert response.status_code == 200
         data = response.json()
         assert data["status"] == "ok"
@@ -109,8 +117,8 @@ class TestOCRPageEndpoint:
         api._shard = None
 
         response = client.post(
-            "/page",
-            json={"image_path": "/path/to/image.png"},
+            "/api/ocr/page",
+            json={"image_path": "image.png"},
         )
         assert response.status_code == 503
         assert "not initialized" in response.json()["detail"]
@@ -119,7 +127,7 @@ class TestOCRPageEndpoint:
         """Test OCR page without image_path."""
         init_api(mock_shard)
 
-        response = client.post("/page", json={})
+        response = client.post("/api/ocr/page", json={})
         assert response.status_code == 400
         assert "image_path required" in response.json()["detail"]
 
@@ -132,8 +140,8 @@ class TestOCRPageEndpoint:
         }
 
         response = client.post(
-            "/page",
-            json={"image_path": "/path/to/image.png", "engine": "paddle"},
+            "/api/ocr/page",
+            json={"image_path": "image.png", "engine": "paddle"},
         )
         assert response.status_code == 200
         data = response.json()
@@ -144,7 +152,7 @@ class TestOCRPageEndpoint:
 
         # Verify shard method was called
         mock_shard.ocr_page.assert_called_once_with(
-            image_path="/path/to/image.png",
+            image_path=str(mock_shard.directory / "image.png"),
             engine="paddle",
             language="en",
         )
@@ -155,9 +163,9 @@ class TestOCRPageEndpoint:
         mock_shard.ocr_page.return_value = {"text": "你好", "engine": "paddle"}
 
         response = client.post(
-            "/page",
+            "/api/ocr/page",
             json={
-                "image_path": "/path/to/chinese.png",
+                "image_path": "chinese.png",
                 "language": "zh",
             },
         )
@@ -174,8 +182,8 @@ class TestOCRPageEndpoint:
         mock_shard.ocr_page.side_effect = Exception("OCR failed")
 
         response = client.post(
-            "/page",
-            json={"image_path": "/path/to/image.png"},
+            "/api/ocr/page",
+            json={"image_path": "image.png"},
         )
         assert response.status_code == 200  # Returns 200 with error in body
         data = response.json()
@@ -188,8 +196,8 @@ class TestOCRPageEndpoint:
         mock_shard.ocr_page.return_value = {"text": "Text", "engine": "qwen"}
 
         response = client.post(
-            "/page",
-            json={"image_path": "/path/to/image.png", "engine": "qwen"},
+            "/api/ocr/page",
+            json={"image_path": "image.png", "engine": "qwen"},
         )
         assert response.status_code == 200
         data = response.json()
@@ -205,7 +213,7 @@ class TestOCRDocumentEndpoint:
         api._shard = None
 
         response = client.post(
-            "/document",
+            "/api/ocr/document",
             json={"document_id": "doc123"},
         )
         assert response.status_code == 503
@@ -215,7 +223,7 @@ class TestOCRDocumentEndpoint:
         """Test OCR document without document_id."""
         init_api(mock_shard)
 
-        response = client.post("/document", json={})
+        response = client.post("/api/ocr/document", json={})
         assert response.status_code == 400
         assert "document_id required" in response.json()["detail"]
 
@@ -229,7 +237,7 @@ class TestOCRDocumentEndpoint:
         }
 
         response = client.post(
-            "/document",
+            "/api/ocr/document",
             json={"document_id": "doc123", "engine": "paddle"},
         )
         assert response.status_code == 200
@@ -256,7 +264,7 @@ class TestOCRDocumentEndpoint:
         }
 
         response = client.post(
-            "/document",
+            "/api/ocr/document",
             json={
                 "document_id": "doc123",
                 "language": "fr",
@@ -275,7 +283,7 @@ class TestOCRDocumentEndpoint:
         mock_shard.ocr_document.side_effect = Exception("Document not found")
 
         response = client.post(
-            "/document",
+            "/api/ocr/document",
             json={"document_id": "doc123"},
         )
         assert response.status_code == 200  # Returns 200 with error in body
@@ -293,7 +301,7 @@ class TestOCRDocumentEndpoint:
         }
 
         response = client.post(
-            "/document",
+            "/api/ocr/document",
             json={"document_id": "empty_doc"},
         )
         assert response.status_code == 200
@@ -312,7 +320,7 @@ class TestOCRUploadEndpoint:
         api._shard = None
 
         response = client.post(
-            "/upload",
+            "/api/ocr/upload",
             files={"file": ("test.png", BytesIO(b"fake image"), "image/png")},
         )
         assert response.status_code == 503
@@ -330,7 +338,7 @@ class TestOCRUploadEndpoint:
         fake_image = BytesIO(b"fake image data")
 
         response = client.post(
-            "/upload",
+            "/api/ocr/upload",
             files={"file": ("test.png", fake_image, "image/png")},
             data={"engine": "paddle", "language": "en"},
         )
@@ -352,7 +360,7 @@ class TestOCRUploadEndpoint:
         fake_image = BytesIO(b"fake image data")
 
         response = client.post(
-            "/upload",
+            "/api/ocr/upload",
             files={"file": ("test.jpg", fake_image, "image/jpeg")},
             data={"engine": "qwen", "language": "en"},
         )
@@ -368,7 +376,7 @@ class TestOCRUploadEndpoint:
         fake_image = BytesIO(b"fake image data")
 
         response = client.post(
-            "/upload",
+            "/api/ocr/upload",
             files={"file": ("test.png", fake_image, "image/png")},
             params={"language": "zh"},  # Query params, not form data
         )
@@ -386,7 +394,7 @@ class TestOCRUploadEndpoint:
         fake_image = BytesIO(b"not an image")
 
         response = client.post(
-            "/upload",
+            "/api/ocr/upload",
             files={"file": ("bad.txt", fake_image, "text/plain")},
         )
         assert response.status_code == 200  # Returns 200 with error in body
@@ -403,7 +411,7 @@ class TestOCRUploadEndpoint:
 
         # Test with a simple filename (FastAPI requires valid filename)
         response = client.post(
-            "/upload",
+            "/api/ocr/upload",
             files={"file": ("image.png", fake_image, "image/png")},
         )
         assert response.status_code == 200
@@ -418,7 +426,7 @@ class TestOCRUploadEndpoint:
         fake_image = BytesIO(b"fake image data")
 
         response = client.post(
-            "/upload",
+            "/api/ocr/upload",
             files={"file": ("test.png", fake_image, "image/png")},
         )
         assert response.status_code == 200
@@ -435,7 +443,7 @@ class TestOCRUploadEndpoint:
         fake_image = BytesIO(b"fake image data")
 
         response = client.post(
-            "/upload",
+            "/api/ocr/upload",
             files={"file": ("test.png", fake_image, "image/png")},
         )
         assert response.status_code == 200

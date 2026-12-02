@@ -9,6 +9,7 @@ from typing import Optional, TYPE_CHECKING
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from arkham_frame.auth.dependencies import require_tenant_user
 from arkham_frame.auth.models import User, UserRole
+from .shard import TemplateSourceError
 
 if TYPE_CHECKING:
     from .shard import TemplatesShard
@@ -423,7 +424,10 @@ async def activate_template(template_id: str, request: Request, user: User = Dep
         HTTPException: If template not found
     """
     shard = get_shard(request)
-    template = await shard.activate_template(template_id, activated_by=str(user.id))
+    try:
+        template = await shard.activate_template(template_id, activated_by=str(user.id))
+    except TemplateSourceError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if not template:
         raise HTTPException(status_code=404, detail="Template not found")
@@ -505,7 +509,10 @@ async def create_template_version(
         HTTPException: If template not found
     """
     shard = get_shard(request)
-    version = await shard.create_version(template_id, version_data, created_by=str(user.id))
+    try:
+        version = await shard.create_version(template_id, version_data, created_by=str(user.id))
+    except TemplateSourceError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if not version:
         raise HTTPException(status_code=404, detail="Template not found")
@@ -557,7 +564,10 @@ async def restore_template_version(template_id: str, version_id: str, request: R
         HTTPException: If template or version not found
     """
     shard = get_shard(request)
-    template = await shard.restore_version(template_id, version_id, restored_by=str(user.id))
+    try:
+        template = await shard.restore_version(template_id, version_id, restored_by=str(user.id))
+    except TemplateSourceError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     if not template:
         raise HTTPException(status_code=404, detail="Template or version not found")

@@ -360,6 +360,50 @@ class EntityService:
     # Entity CRUD
     # =========================================================================
 
+    async def replace_parsed_mentions(self, document_id: str, mentions: list[dict]) -> list[str]:
+        """Refresh parser-generated mentions. Preserve canonical links and manual records."""
+        from psycopg2.extras import Json
+        from sqlalchemy import text
+        from ..middleware.tenant import get_current_tenant_id
+
+        with self.db._engine.begin() as conn:
+            owned = conn.execute(text("""
+                SELECT id FROM arkham_frame.documents WHERE id=:doc AND tenant_id=:owner FOR UPDATE
+            """), {"doc": document_id, "owner": get_current_tenant_id()}).first()
+            if not owned:
+                raise ValueError("Document unavailable")
+            previous = conn.execute(text("""
+                SELECT id, text, entity_type, start_offset, end_offset, metadata
+                FROM arkham_frame.entities WHERE document_id=:doc AND metadata->>'source'='parse-shard'
+                ORDER BY canonical_id NULLS FIRST, id
+            """), {"doc": document_id}).mappings().all()
+
+            def identity(row):
+                return (row["text"], row["entity_type"], row["start_offset"], row["end_offset"],
+                        row["metadata"].get("page_number"))
+
+            existing = {identity(row): row["id"] for row in previous}
+            rows = []
+            for mention in mentions:
+                identity_key = identity(mention)
+                key = existing.pop(identity_key, None)
+                # Before page tracking, a mention's page number was omitted.
+                key = key or existing.pop((*identity_key[:-1], None), None) or str(uuid.uuid4())
+                rows.append({**mention, "id": key, "doc": document_id, "metadata": Json(mention["metadata"])})
+            ids = [row["id"] for row in rows]
+            removed = list({row["id"] for row in previous} - set(ids))
+            if removed:
+                conn.execute(text("DELETE FROM arkham_frame.entities WHERE id=ANY(:ids)"), {"ids": removed})
+            if rows:
+                conn.execute(text("""
+                    INSERT INTO arkham_frame.entities
+                        (id, text, entity_type, document_id, chunk_id, start_offset, end_offset, confidence, metadata)
+                    VALUES (:id, :text, :entity_type, :doc, :chunk_id, :start_offset, :end_offset, :confidence, :metadata)
+                    ON CONFLICT(id) DO UPDATE SET chunk_id=excluded.chunk_id,
+                        confidence=excluded.confidence, metadata=excluded.metadata
+                """), rows)
+        return ids
+
     async def create_entity(
         self,
         text: str,

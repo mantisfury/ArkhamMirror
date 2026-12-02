@@ -19,6 +19,7 @@ export interface Document {
   file_type: string;
   file_size: number;
   status: string;
+  processing_error?: string | null;
   page_count: number;
   chunk_count: number;
   entity_count: number;

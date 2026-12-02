@@ -40,33 +40,25 @@ def mock_shard():
     shard.add_member = AsyncMock()
     shard.remove_member = AsyncMock(return_value=True)
     shard.get_activity = AsyncMock(return_value=[])
+    shard.list_documents = AsyncMock(return_value=[])
+    shard.list_members = AsyncMock(return_value=[])
     return shard
 
 
 @pytest.fixture
-def mock_frame(mock_shard):
-    """Create a mock Frame that returns the mock shard."""
-    frame = MagicMock()
-    frame.get_shard = MagicMock(return_value=mock_shard)
-    return frame
+def client(mock_shard):
+    """Mount the router with the same app-state lookup used by Frame."""
+    from fastapi import Depends, Request
+    from types import SimpleNamespace
 
+    async def identity(request: Request):
+        request.state.user = SimpleNamespace(id="user-1")
 
-@pytest.fixture
-def app(mock_frame):
-    """Create test FastAPI app with mocked dependencies."""
-    test_app = FastAPI()
-    test_app.include_router(router)
-
-    with patch("arkham_shard_projects.api.get_frame", return_value=mock_frame):
-        yield test_app
-
-
-@pytest.fixture
-def client(app, mock_frame):
-    """Create test client with patched get_frame."""
-    with patch("arkham_shard_projects.api.get_frame", return_value=mock_frame):
-        with TestClient(app) as c:
-            yield c
+    app = FastAPI(dependencies=[Depends(identity)])
+    app.state.projects_shard = mock_shard
+    app.include_router(router)
+    with TestClient(app) as client:
+        yield client
 
 
 @pytest.fixture
@@ -93,8 +85,7 @@ class TestHealthEndpoint:
 
     def test_health_check(self, client, mock_shard):
         """Test health check endpoint."""
-        with patch("arkham_shard_projects.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/projects/health")
+        response = client.get("/api/projects/health")
 
         assert response.status_code == 200
         data = response.json()
@@ -109,8 +100,7 @@ class TestCountEndpoint:
         """Test getting project count."""
         mock_shard.get_count.return_value = 42
 
-        with patch("arkham_shard_projects.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/projects/count")
+        response = client.get("/api/projects/count")
 
         assert response.status_code == 200
         assert response.json()["count"] == 42
@@ -127,8 +117,7 @@ class TestListEndpoint:
         mock_shard.list_projects.return_value = []
         mock_shard.get_count.return_value = 0
 
-        with patch("arkham_shard_projects.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/projects/")
+        response = client.get("/api/projects/")
 
         assert response.status_code == 200
         data = response.json()
@@ -140,8 +129,7 @@ class TestListEndpoint:
         mock_shard.list_projects.return_value = [sample_project]
         mock_shard.get_count.return_value = 1
 
-        with patch("arkham_shard_projects.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/projects/")
+        response = client.get("/api/projects/")
 
         assert response.status_code == 200
         data = response.json()
@@ -159,14 +147,13 @@ class TestCreateEndpoint:
         """Test creating a project."""
         mock_shard.create_project.return_value = sample_project
 
-        with patch("arkham_shard_projects.api._get_shard", return_value=mock_shard):
-            response = client.post(
-                "/api/projects/",
-                json={
-                    "name": "Test Project",
-                    "description": "A test project",
-                },
-            )
+        response = client.post(
+            "/api/projects/",
+            json={
+                "name": "Test Project",
+                "description": "A test project",
+            },
+        )
 
         assert response.status_code == 201
         data = response.json()
@@ -183,8 +170,7 @@ class TestGetProjectEndpoint:
         """Test getting an existing project."""
         mock_shard.get_project.return_value = sample_project
 
-        with patch("arkham_shard_projects.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/projects/proj-1")
+        response = client.get("/api/projects/proj-1")
 
         assert response.status_code == 200
         data = response.json()
@@ -194,8 +180,7 @@ class TestGetProjectEndpoint:
         """Test getting a non-existent project."""
         mock_shard.get_project.return_value = None
 
-        with patch("arkham_shard_projects.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/projects/nonexistent")
+        response = client.get("/api/projects/nonexistent")
 
         assert response.status_code == 404
 
@@ -219,11 +204,10 @@ class TestUpdateEndpoint:
         )
         mock_shard.update_project.return_value = updated_project
 
-        with patch("arkham_shard_projects.api._get_shard", return_value=mock_shard):
-            response = client.put(
-                "/api/projects/proj-1",
-                json={"name": "Updated Name"},
-            )
+        response = client.put(
+            "/api/projects/proj-1",
+            json={"name": "Updated Name"},
+        )
 
         assert response.status_code == 200
         data = response.json()
@@ -240,8 +224,7 @@ class TestDeleteEndpoint:
         """Test deleting a project."""
         mock_shard.delete_project.return_value = True
 
-        with patch("arkham_shard_projects.api._get_shard", return_value=mock_shard):
-            response = client.delete("/api/projects/proj-1")
+        response = client.delete("/api/projects/proj-1")
 
         assert response.status_code == 204
 
@@ -265,8 +248,7 @@ class TestArchiveEndpoints:
         )
         mock_shard.update_project.return_value = archived
 
-        with patch("arkham_shard_projects.api._get_shard", return_value=mock_shard):
-            response = client.post("/api/projects/proj-1/archive")
+        response = client.post("/api/projects/proj-1/archive")
 
         assert response.status_code == 200
         data = response.json()
@@ -276,8 +258,7 @@ class TestArchiveEndpoints:
         """Test restoring an archived project."""
         mock_shard.update_project.return_value = sample_project
 
-        with patch("arkham_shard_projects.api._get_shard", return_value=mock_shard):
-            response = client.post("/api/projects/proj-1/restore")
+        response = client.post("/api/projects/proj-1/restore")
 
         assert response.status_code == 200
 
@@ -292,8 +273,7 @@ class TestDocumentEndpoints:
         """Test getting project documents."""
         mock_shard.get_project.return_value = sample_project
 
-        with patch("arkham_shard_projects.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/projects/proj-1/documents")
+        response = client.get("/api/projects/proj-1/documents")
 
         assert response.status_code == 200
         assert response.json() == []
@@ -310,11 +290,10 @@ class TestDocumentEndpoints:
         )
         mock_shard.add_document.return_value = doc
 
-        with patch("arkham_shard_projects.api._get_shard", return_value=mock_shard):
-            response = client.post(
-                "/api/projects/proj-1/documents",
-                json={"document_id": "doc-123", "added_by": "user-1"},
-            )
+        response = client.post(
+            "/api/projects/proj-1/documents",
+            json={"document_id": "doc-123", "added_by": "user-1"},
+        )
 
         assert response.status_code == 201
 
@@ -329,8 +308,7 @@ class TestMemberEndpoints:
         """Test getting project members."""
         mock_shard.get_project.return_value = sample_project
 
-        with patch("arkham_shard_projects.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/projects/proj-1/members")
+        response = client.get("/api/projects/proj-1/members")
 
         assert response.status_code == 200
         assert response.json() == []
@@ -347,11 +325,10 @@ class TestMemberEndpoints:
         )
         mock_shard.add_member.return_value = member
 
-        with patch("arkham_shard_projects.api._get_shard", return_value=mock_shard):
-            response = client.post(
-                "/api/projects/proj-1/members",
-                json={"user_id": "user-2", "role": "editor"},
-            )
+        response = client.post(
+            "/api/projects/proj-1/members",
+            json={"user_id": "user-2", "role": "editor"},
+        )
 
         assert response.status_code == 201
 
@@ -366,8 +343,7 @@ class TestActivityEndpoint:
         """Test getting project activity."""
         mock_shard.get_project.return_value = sample_project
 
-        with patch("arkham_shard_projects.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/projects/proj-1/activity")
+        response = client.get("/api/projects/proj-1/activity")
 
         assert response.status_code == 200
         assert response.json() == []

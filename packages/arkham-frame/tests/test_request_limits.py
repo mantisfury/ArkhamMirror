@@ -28,7 +28,8 @@ async def test_limits_are_applied_before_endpoint_work():
         assert (await client.post("/api/auth/jwt/login", content=b"test")).json() == 4
         res = await client.post("/api/auth/jwt/login", headers={"X-Forwarded-For": "other"})
         assert res.status_code == 429 and res.headers["retry-after"]
-        assert keys == ["authentication:127.0.0.1"] * 2
+        assert (await client.post("/api/team/enable")).status_code == 429
+        assert keys == ["authentication:127.0.0.1"] * 3
         async def chunks():
             yield b"12345"
             yield b"56789"

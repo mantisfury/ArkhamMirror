@@ -25,7 +25,9 @@
 
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { ThemeProvider } from './context/ThemeContext';
-import { AuthProvider } from './context/AuthContext';
+import { AuthProvider, useAuth } from './context/AuthContext';
+import { TeamGate } from './pages/team/TeamGate';
+import { useTeam } from './pages/team/api';
 import { ShellProvider, useShell } from './context/ShellContext';
 import { ToastProvider } from './context/ToastContext';
 import { ConfirmProvider } from './context/ConfirmContext';
@@ -45,6 +47,11 @@ import { SetupPage } from './pages/auth/SetupPage';
  * Must be used inside providers so settings can be loaded.
  */
 function StartPageRedirect() {
+  const { status } = useTeam();
+  return status.owner && status.eligible ? <OwnerStartPage /> : <Navigate to="/templates" replace />;
+}
+
+function OwnerStartPage() {
   const startPage = useStartPage();
   const { shards, loading, connected } = useShell();
   if (loading) return null;
@@ -93,11 +100,22 @@ import { PacketsPage } from './pages/packets';
 import { TemplatesPage } from './pages/templates';
 import { SummaryPage } from './pages/summary';
 
+function Session({ children }: { children: React.ReactNode }) {
+  const { user } = useAuth();
+  if (!user) return <Routes>
+    <Route path="/login" element={<LoginPage />} />
+    <Route path="/setup" element={<SetupPage />} />
+    <Route path="*" element={<ProtectedRoute><Navigate to="/" /></ProtectedRoute>} />
+  </Routes>;
+  return <TeamGate key={user.id}>{children}</TeamGate>;
+}
+
 export function App() {
   return (
     <BrowserRouter>
       <ThemeProvider>
         <AuthProvider>
+          <Session>
           <ShellProvider>
             <ProjectProvider>
               <ToastProvider>
@@ -229,6 +247,7 @@ export function App() {
             </ToastProvider>
           </ProjectProvider>
         </ShellProvider>
+        </Session>
       </AuthProvider>
     </ThemeProvider>
   </BrowserRouter>

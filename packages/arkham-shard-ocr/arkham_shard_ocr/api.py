@@ -92,7 +92,8 @@ async def health():
     paddle_available = False
     qwen_available = False
 
-    if _shard and _shard._frame:
+    from arkham_frame.file_worker import required
+    if not required() and _shard and _shard._frame:
         worker_service = _shard._frame.get_service("workers")
         if worker_service:
             # Check if workers are registered for each pool
@@ -170,6 +171,8 @@ async def ocr_document(request: OCRRequest):
             char_count=len(text),
             word_count=len(text.split()) if text else 0,
         )
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Document unavailable") from exc
     except Exception as e:
         logger.error(f"OCR document failed: {e}")
         return OCRResponse(success=False, error=str(e))

@@ -35,6 +35,7 @@ class DocumentMetadata(BaseModel):
     filename: str
     file_type: str
     file_size: int
+    processing_error: Optional[str] = None
     status: str  # uploaded, processing, processed, failed
     page_count: int = 0
     chunk_count: int = 0
@@ -128,6 +129,7 @@ def document_to_response(doc) -> DocumentMetadata:
         file_type=doc.file_type,
         file_size=doc.file_size,
         status=doc.status.value if hasattr(doc.status, 'value') else doc.status,
+        processing_error=doc.processing_error,
         page_count=doc.page_count,
         chunk_count=doc.chunk_count,
         entity_count=doc.entity_count,
@@ -163,6 +165,7 @@ async def list_documents(
     q: Optional[str] = Query(None, description="Search query"),
     status: Optional[str] = Query(None, description="Filter by status"),
     file_type: Optional[str] = Query(None, description="Filter by file type"),
+    ocr_only: bool = Query(False, description="Only images and PDFs for document OCR"),
     project_id: Optional[str] = Query(None, description="Filter by project"),
 ):
     """
@@ -179,6 +182,7 @@ async def list_documents(
             search=q,
             status=status,
             file_type=file_type,
+            ocr_only=ocr_only,
             project_id=project_id,
             limit=page_size,
             offset=offset,
@@ -187,7 +191,9 @@ async def list_documents(
         )
 
         # Get total count for pagination
-        total = await shard.get_document_count(status=status)
+        total = await shard.get_document_count(
+            status=status, search=q, file_type=file_type, project_id=project_id, ocr_only=ocr_only
+        )
 
         response = DocumentListResponse(
             items=[document_to_response(doc) for doc in documents],
@@ -199,8 +205,7 @@ async def list_documents(
         return response
     except Exception as e:
         logger.error(f"list_documents failed: {e}", exc_info=True)
-        # Return empty response on error instead of crashing
-        return DocumentListResponse(items=[], total=0, page=page, page_size=page_size)
+        raise
 
 
 @router.get("/items/{document_id}", response_model=DocumentMetadata)
@@ -217,6 +222,24 @@ async def get_document(document_id: str, request: Request):
         raise HTTPException(status_code=404, detail=f"Document not found: {document_id}")
 
     return document_to_response(document)
+
+
+@router.post("/items/{document_id}/retry-index")
+async def retry_document_index(document_id: str, request: Request):
+    """Rebuild the keyword index from the saved pages without rereading the original."""
+    from arkham_frame.services.documents import DocumentError, DocumentNotFoundError
+
+    frame = get_shard(request)._frame
+    documents = frame.get_service("documents")
+    if not documents:
+        raise HTTPException(status_code=503, detail="Document service is unavailable")
+    try:
+        count = await documents.index_document(frame, document_id)
+    except DocumentNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Document unavailable") from exc
+    except DocumentError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"document_id": document_id, "chunks_saved": count}
 
 
 @router.patch("/items/{document_id}", response_model=DocumentMetadata)

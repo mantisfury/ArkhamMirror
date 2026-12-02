@@ -29,6 +29,20 @@ class PerceptualHashService:
             "md5": await self._compute_md5(file_path),
         }
 
+        import asyncio
+        import re
+        from arkham_frame.file_worker import required, process_file
+
+        if required():
+            # Always compute the evidence checksums above in the caller.
+            data = await asyncio.to_thread(process_file, "hashes", file_path)
+            for key in ("phash", "ahash", "dhash"):
+                if key in data:
+                    if not re.fullmatch("[0-9a-fA-F]{16}", data[key]):
+                        raise ValueError("Invalid perceptual hash")
+                    result[key] = data[key]
+            return result
+
         # Perceptual hashes
         try:
             result["phash"] = await self._compute_phash(file_path)

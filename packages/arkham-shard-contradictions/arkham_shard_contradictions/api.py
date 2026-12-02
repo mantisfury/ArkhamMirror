@@ -61,57 +61,24 @@ def set_db_service(db_service):
     _db = db_service
 
 
-async def _get_document_content(doc_id: str) -> dict | None:
-    """
-    Fetch document content from Frame database.
+async def _get_document_content(doc_id: str, db=None) -> dict | None:
+    """Read ordered chunks through the document that owns them."""
+    from arkham_frame.middleware.tenant import get_current_tenant_id
 
-    Gets document metadata and combines chunk text for content.
-
-    Args:
-        doc_id: Document ID to fetch
-
-    Returns:
-        Dict with id, content, title or None if not found
-    """
-    if not _db:
-        logger.warning("Database service not available for document fetching")
+    db = db or _db
+    tenant = get_current_tenant_id()
+    if not db or not tenant:
         return None
-
-    try:
-        # Get document metadata
-        doc_result = await _db.fetch_one(
-            "SELECT id, filename FROM arkham_frame.documents WHERE id = :id",
-            {"id": doc_id}
-        )
-
-        if not doc_result:
-            logger.warning(f"Document not found: {doc_id}")
-            return None
-
-        # Get all chunks for the document, ordered by chunk_index
-        chunks = await _db.fetch_all(
-            """SELECT text FROM arkham_frame.chunks
-               WHERE document_id = :id
-               ORDER BY chunk_index""",
-            {"id": doc_id}
-        )
-
-        # Combine chunk text
-        content = "\n\n".join(c["text"] for c in chunks if c.get("text"))
-
-        if not content:
-            logger.warning(f"Document {doc_id} has no chunk content")
-            return None
-
-        return {
-            "id": doc_id,
-            "content": content,
-            "title": doc_result.get("filename", f"Document {doc_id}")
-        }
-
-    except Exception as e:
-        logger.error(f"Failed to fetch document {doc_id}: {e}")
+    rows = await db.fetch_all(
+        """SELECT d.filename, c.text FROM arkham_frame.chunks c
+           JOIN arkham_frame.documents d ON d.id = c.document_id
+           WHERE d.tenant_id = :tenant AND d.id = :id ORDER BY c.chunk_index""",
+        {"id": doc_id, "tenant": str(tenant)},
+    )
+    content = "\n\n".join(r["text"] for r in rows if r["text"])
+    if not content:
         return None
+    return {"id": doc_id, "content": content, "title": rows[0]["filename"]}
 
 
 # --- Helper Functions ---

@@ -50,6 +50,7 @@ class SearchFilters:
     file_types: list[str] = field(default_factory=list)
     tags: list[str] = field(default_factory=list)
     min_score: float = 0.0
+    entity_types: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -169,6 +170,7 @@ class RegexSearchResult:
     documents_searched: int = 0
     duration_ms: float = 0.0
     error: str | None = None
+    warning: str | None = None
 
 
 @dataclass

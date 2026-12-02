@@ -9,6 +9,7 @@ from uuid import UUID
 
 from arkham_frame.middleware.tenant import get_current_tenant_id, set_current_tenant_id
 
+from arkham_frame.services.documents import DocumentIndexError
 from arkham_frame.shard_interface import ArkhamShard
 
 from .api import init_api, router
@@ -233,48 +234,56 @@ class IngestShard(ArkhamShard):
             set_current_tenant_id(previous)
 
     async def _handle_completed_job(self, job: IngestJob, payload: dict) -> None:
-        job_id = job.id
-        # Result may not be in the event payload (pg_notify has 8KB limit)
-        # Fetch it from the database if not present
-        result = payload.get("result")
-        logger.debug(f"Job {job_id} event result present: {bool(result)}")
-        if not result:
-            logger.info(f"Job {job_id}: Fetching result from database (not in event payload)")
-            result = await self._fetch_job_result(job_id)
-            if result is None:
-                logger.warning(f"Job {job_id}: No result found in database")
-                result = {}
-            else:
-                text_len = len(result.get("text", "")) if result else 0
-                logger.info(f"Job {job_id}: Fetched result with {text_len} chars of text")
-
-        # Advance to next worker or complete
-        advanced = await self.job_dispatcher.advance(job, result)
-
-        if not advanced:
-            # Job complete - update status in database
-            await self.intake_manager.update_job_status(
-                job_id, JobStatus.COMPLETED, result=result
-            )
-            logger.info(f"Job {job_id} completed successfully")
-
-            # Register the document with the Frame's document service
-            # Returns the document ID for the event
+        if job.status in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.DEAD):
+            return
+        # PostgreSQL notifications can omit results larger than 8 KiB.
+        try:
+            result = payload.get("result") or await self._fetch_job_result(job.id)
+            if not result or result.get("error") or result.get("success") is False:
+                raise ValueError((result or {}).get("error") or "The worker produced no result")
+            if await self.job_dispatcher.advance(job, result):
+                return
+            await self.intake_manager.update_job_status(job.id, JobStatus.PROCESSING)
             document_id = await self._register_document(job, result)
+            if not document_id:
+                raise ValueError("The document could not be saved")
+        except DocumentIndexError as exc:
+            await self.intake_manager.update_job_status(
+                job.id, JobStatus.FAILED, error=str(exc),
+                result={"document_id": exc.document_id, "retry_index": True},
+            )
+            return
+        except Exception as exc:
+            logger.exception("Ingest failed for job %s", job.id)
+            await self.intake_manager.update_job_status(job.id, JobStatus.FAILED, error=str(exc))
+            return
 
-            event_bus = self._frame.get_service("events")
-            if event_bus:
-                # Include document_id in result for downstream shards (parse, embed)
-                result_with_doc = {**result, "document_id": document_id}
-                await event_bus.emit(
-                    "ingest.job.completed",
-                    {
-                        "job_id": job_id,
-                        "filename": job.file_info.original_name,
-                        "result": result_with_doc,
-                    },
-                    source="ingest-shard",
-                )
+        result["document_id"] = document_id
+        await self.intake_manager.update_job_status(job.id, JobStatus.COMPLETED, result=result)
+        event_bus = self._frame.get_service("events")
+        if event_bus and not job.team_submitter:
+            await event_bus.emit(
+                "ingest.job.completed",
+                {"job_id": job.id, "filename": job.file_info.original_name, "result": result, "index_handled": True},
+                source="ingest-shard",
+            )
+
+    async def record_index_result(self, job_id: str, document_id: str, error: str | None = None):
+        """Synchronize a finished intake job when its saved document is reindexed."""
+        job = self.intake_manager.get_job(job_id) or await self._load_job(job_id)
+        if not job or str(job.tenant_id) != str(self.get_tenant_id()):
+            return
+        if job.status not in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.DEAD):
+            return  # Intake owns its own initial completion.
+        if job.status == JobStatus.COMPLETED and not error:
+            return
+        if (job.result or {}).get("document_id", document_id) != document_id:
+            return
+        self.intake_manager._jobs[job.id] = job
+        await self.intake_manager.update_job_status(
+            job.id, JobStatus.FAILED if error else JobStatus.COMPLETED,
+            error=error, result={**(job.result or {}), "document_id": document_id, "retry_index": bool(error)},
+        )
 
     async def _register_document(self, job, result: dict) -> str | None:
         """
@@ -294,91 +303,122 @@ class IngestShard(ArkhamShard):
             logger.warning("Document service not available, skipping registration")
             return None
 
-        try:
-            # Read file content for storage
-            file_path = job.file_info.path
-            with open(file_path, "rb") as f:
-                content = f.read()
+        # Read file content for storage
+        file_path = job.file_info.path
+        with open(file_path, "rb") as f:
+            content = f.read()
 
-            # Build metadata - start with ingest info
-            metadata = {
-                "ingest_job_id": job.id,
-                "category": job.file_info.category.value,
-                "mime_type": job.file_info.mime_type,
-                "checksum": job.file_info.checksum,
-                "storage_path": str(file_path),
-                "quality_score": (
-                    {
-                        "classification": job.quality_score.classification.value,
-                        "issues": job.quality_score.issues,
-                    }
-                    if job.quality_score
-                    else None
-                ),
-            }
+        # Build metadata - start with ingest info
+        metadata = {
+            "ingest_job_id": job.id,
+            "category": job.file_info.category.value,
+            "mime_type": job.file_info.mime_type,
+            "checksum": job.file_info.checksum,
+            "storage_path": str(file_path),
+            "quality_score": (
+                {
+                    "classification": job.quality_score.classification.value,
+                    "issues": job.quality_score.issues,
+                }
+                if job.quality_score
+                else None
+            ),
+        }
 
-            # Add extracted document metadata (author, title, creator, etc.)
-            # This comes from PDF/DOCX property extraction in ExtractWorker
-            document_metadata = result.get("document_metadata", {})
-            if document_metadata:
-                # Merge extracted metadata into the main metadata dict
-                for key, value in document_metadata.items():
-                    if value:  # Only add non-empty values
-                        metadata[key] = value
-                logger.info(f"Including extracted metadata for job {job.id}: {list(document_metadata.keys())}")
+        # Add extracted document metadata (author, title, creator, etc.)
+        # This comes from PDF/DOCX property extraction in ExtractWorker
+        document_metadata = result.get("document_metadata", {})
+        if document_metadata:
+            # Merge extracted metadata into the main metadata dict
+            for key, value in document_metadata.items():
+                if value:  # Only add non-empty values
+                    metadata[key] = value
+            logger.info(f"Including extracted metadata for job {job.id}: {list(document_metadata.keys())}")
 
-            # Create document in Frame's document service
+        if job.team_submitter:
+            if not job.project_id or result.get("file_type") != "txt":
+                raise ValueError("Team intake requires local text and a project")
+            metadata["team_submitter"] = job.team_submitter
+
+        # Resume registration on retry or recovery after an interrupted write.
+        previous = await self._db.fetch_one(
+            "SELECT id FROM arkham_frame.documents "
+            "WHERE metadata->>'ingest_job_id' = :job AND tenant_id = :owner",
+            {"job": job.id, "owner": job.tenant_id},
+        ) if self._db else None
+        if previous:
+            doc = await doc_service.get_document(previous["id"])
+            if job.team_submitter and (
+                doc.project_id != job.project_id
+                or doc.metadata.get("team_submitter") != job.team_submitter
+            ):
+                raise ValueError("Team document is no longer in this project")
+        else:
             doc = await doc_service.create_document(
                 filename=job.file_info.original_name,
                 content=content,
-                project_id=None,  # Could be extracted from job metadata
+                project_id=job.project_id,
                 metadata=metadata,
                 tenant_id=job.tenant_id,
             )
-
-            # Update status to processed
-            await doc_service.update_document(doc.id, status="processed")
-
-            # If we have extracted text from the result, add it as a page
-            text = result.get("text", "")
-            logger.info(f"Job {job.id}: Document {doc.id} - text length: {len(text)} chars")
-            if text:
-                page_count = result.get("pages", 1)
-                logger.info(f"Job {job.id}: Adding page with {len(text)} chars to document {doc.id}")
-                await doc_service.add_page(
-                    doc_id=doc.id,
-                    page_number=1,
-                    text=text,
+        try:
+            pages = result.get("page_texts") or [result.get("text", "")]
+            if result.get("file_type") == "pdf" and any(not page.strip() for page in pages):
+                ocr = self._frame.shards.get("ocr")
+                if not ocr:
+                    raise ValueError("Enable local OCR to process scanned PDF pages")
+                recognized = await ocr.ocr_pdf_file(
+                    str(file_path), doc.id, "tesseract", "en", native_pages=pages,
                 )
-                logger.info(f"Job {job.id}: Page added successfully")
+                pages = [page["text"] for page in recognized["page_results"]]
+                result["text"] = recognized["total_text"]
+                result["engine"] = recognized["engine"]
+            result.pop("page_texts", None)
+            if job.file_info.category in (FileCategory.IMAGE, FileCategory.DOCUMENT):
+                empty = [str(i) for i, page in enumerate(pages, 1) if not page.strip()]
+                if empty:
+                    if any(page.strip() for page in pages):
+                        await doc_service.set_document_page_text(doc.id, dict(enumerate(pages, 1)))
+                    raise ValueError("Review original. No readable text on page(s) " + ", ".join(empty))
+            if any(page.strip() for page in pages):
+                await doc_service.index_document(self._frame, doc.id, dict(enumerate(pages, 1)))
             else:
-                logger.warning(f"Job {job.id}: No text in result for document {doc.id}")
-
-            logger.info(f"Registered document {doc.id} from job {job.id}")
-
-            # Emit document created event for provenance tracking
-            event_bus = self._frame.get_service("events")
-            if event_bus:
-                await event_bus.emit(
-                    "documents.document.created",
-                    {
-                        "id": doc.id,
-                        "document_id": doc.id,
-                        "title": job.file_info.original_name,
-                        "filename": job.file_info.original_name,
-                        "mime_type": doc.mime_type,
-                        "file_size": doc.file_size,
-                        "source": "ingest",
-                        "job_id": job.id,
-                    },
-                    source="ingest-shard",
+                await doc_service.update_document(doc.id, status="processed")
+        except DocumentIndexError:
+            raise  # The indexer recorded the failure and retained the extracted pages.
+        except Exception as exc:
+            if self._db:
+                await self._db.execute(
+                    """UPDATE arkham_frame.documents
+                       SET status='failed', error=:error, updated_at=now()
+                       WHERE id=:id AND tenant_id=:owner""",
+                    {"id": doc.id, "owner": job.tenant_id,
+                     "error": str(exc)[:512] if isinstance(exc, ValueError)
+                     else "Extraction failed. Review the original file and the ingest job."},
                 )
+            raise
 
-            return doc.id
+        logger.info(f"Registered document {doc.id} from job {job.id}")
 
-        except Exception as e:
-            logger.error(f"Failed to register document for job {job.id}: {e}", exc_info=True)
-            return None
+        # Emit document created event for provenance tracking
+        event_bus = self._frame.get_service("events")
+        if event_bus and not job.team_submitter:
+            await event_bus.emit(
+                "documents.document.created",
+                {
+                    "id": doc.id,
+                    "document_id": doc.id,
+                    "title": job.file_info.original_name,
+                    "filename": job.file_info.original_name,
+                    "mime_type": doc.mime_type,
+                    "file_size": doc.file_size,
+                    "source": "ingest",
+                    "job_id": job.id,
+                },
+                source="ingest-shard",
+            )
+
+        return doc.id
 
     async def _fetch_job_result(self, job_id: str) -> dict | None:
         """
@@ -455,7 +495,7 @@ class IngestShard(ArkhamShard):
             await self.intake_manager.update_job_status(job_id, status=JobStatus.DEAD)
 
             event_bus = self._frame.get_service("events")
-            if event_bus:
+            if event_bus and not job.team_submitter:
                 await event_bus.emit(
                     "ingest.job.failed",
                     {
@@ -637,6 +677,8 @@ class IngestShard(ArkhamShard):
             "CREATE INDEX IF NOT EXISTS idx_ingest_batches_tenant ON arkham_ingest.batches(tenant_id)"
         )
 
+        await self._db.execute("ALTER TABLE arkham_ingest.jobs ADD COLUMN IF NOT EXISTS project_id TEXT")
+        await self._db.execute("ALTER TABLE arkham_ingest.jobs ADD COLUMN IF NOT EXISTS priority TEXT DEFAULT 'user'")
         logger.info("arkham_ingest schema created successfully")
 
     async def _save_job(self, job: IngestJob) -> None:
@@ -668,12 +710,12 @@ class IngestShard(ArkhamShard):
                 id, filename, original_path, status, file_category, mime_type,
                 file_size, checksum, quality_score, worker_route, current_worker,
                 batch_id, retry_count, max_retries, error_message, result,
-                created_at, started_at, completed_at, tenant_id
+                created_at, started_at, completed_at, tenant_id, project_id, priority
             ) VALUES (
                 :id, :filename, :original_path, :status, :file_category, :mime_type,
                 :file_size, :checksum, :quality_score, :worker_route, :current_worker,
                 :batch_id, :retry_count, :max_retries, :error_message, :result,
-                :created_at, :started_at, :completed_at, :tenant_id
+                :created_at, :started_at, :completed_at, :tenant_id, :project_id, :priority
             )
             ON CONFLICT (id) DO UPDATE SET
                 status = EXCLUDED.status,
@@ -696,6 +738,8 @@ class IngestShard(ArkhamShard):
                 "quality_score": quality_json,
                 "worker_route": json.dumps(job.worker_route),
                 "current_worker": job.current_worker,
+                "project_id": job.project_id,
+                "priority": job.priority.name.lower(),
                 "batch_id": None,
                 "retry_count": job.retry_count,
                 "max_retries": job.max_retries,
@@ -785,10 +829,11 @@ class IngestShard(ArkhamShard):
                 """
                 UPDATE arkham_ingest.jobs SET
                     status = :status,
-                    error_message = COALESCE(:error_message, error_message),
+                    error_message = CASE WHEN :status IN ('completed', 'queued') THEN NULL ELSE COALESCE(:error_message, error_message) END,
                     result = COALESCE(:result, result),
                     started_at = COALESCE(:started_at, started_at),
-                    completed_at = COALESCE(:completed_at, completed_at)
+                    retry_count = retry_count + CASE WHEN :error_message IS NOT NULL THEN 1 ELSE 0 END,
+                    completed_at = :completed_at
                 WHERE id = :id AND tenant_id = :tenant_id
                 """,
                 {
@@ -806,10 +851,11 @@ class IngestShard(ArkhamShard):
                 """
                 UPDATE arkham_ingest.jobs SET
                     status = :status,
-                    error_message = COALESCE(:error_message, error_message),
+                    error_message = CASE WHEN :status IN ('completed', 'queued') THEN NULL ELSE COALESCE(:error_message, error_message) END,
                     result = COALESCE(:result, result),
                     started_at = COALESCE(:started_at, started_at),
-                    completed_at = COALESCE(:completed_at, completed_at)
+                    retry_count = retry_count + CASE WHEN :error_message IS NOT NULL THEN 1 ELSE 0 END,
+                    completed_at = :completed_at
                 WHERE id = :id
                 """,
                 {
@@ -1007,47 +1053,51 @@ class IngestShard(ArkhamShard):
                 },
             )
 
-    async def _check_duplicate(self, checksum: str) -> str | None:
-        """Check if a file with this checksum has already been ingested."""
-        if not self._db:
+    async def _check_duplicate(self, checksum: str, project_id: str | None = None) -> str | None:
+        owner = self.get_tenant_id_or_none()
+        if not self._db or not owner:
             return None
-
-        # Filter by tenant_id for multi-tenancy (duplicates are per-tenant)
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            row = await self._db.fetch_one(
-                "SELECT job_id FROM arkham_ingest.checksums WHERE checksum = :checksum AND tenant_id = :tenant_id",
-                {"checksum": checksum, "tenant_id": str(tenant_id)},
-            )
-        else:
-            row = await self._db.fetch_one(
-                "SELECT job_id FROM arkham_ingest.checksums WHERE checksum = :checksum",
-                {"checksum": checksum},
-            )
-
-        return row["job_id"] if row else None
-
-    async def _record_checksum(self, checksum: str, job_id: str, filename: str) -> None:
-        """Record a file checksum for deduplication."""
-        if not self._db:
-            return
-
-        # Get tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-
-        await self._db.execute(
-            """
-            INSERT INTO arkham_ingest.checksums (checksum, job_id, filename, tenant_id)
-            VALUES (:checksum, :job_id, :filename, :tenant_id)
-            ON CONFLICT (checksum) DO NOTHING
-            """,
-            {
-                "checksum": checksum,
-                "job_id": job_id,
-                "filename": filename,
-                "tenant_id": str(tenant_id) if tenant_id else None,
-            },
+        row = await self._db.fetch_one(
+            """SELECT id FROM arkham_ingest.jobs
+               WHERE tenant_id = :owner AND checksum = :checksum
+                 AND metadata->>'team_submitter' IS NULL
+                 AND project_id IS NOT DISTINCT FROM :project
+                 AND (status NOT IN ('failed','dead') OR result->>'retry_index' = 'true')
+               ORDER BY created_at DESC LIMIT 1""",
+            {"owner": str(owner), "checksum": checksum, "project": project_id},
         )
+        return row["id"] if row else None
+
+    async def _has_document(self, job_id: str, project_id: str | None) -> bool:
+        """A moved or deleted document must not prevent a new upload."""
+        if not self._db:
+            return False
+        params = {"job": job_id, "owner": str(self.get_tenant_id()), "project": project_id}
+        row = await self._db.fetch_one(
+            """SELECT d.id, d.status, d.error,
+                      EXISTS (SELECT 1 FROM arkham_frame.pages p WHERE p.document_id = d.id)
+                      AND NOT EXISTS (SELECT 1 FROM arkham_frame.chunks c WHERE c.document_id = d.id)
+                       AS missing_index
+               FROM arkham_frame.documents d
+               WHERE d.tenant_id = :owner AND d.metadata->>'ingest_job_id' = :job
+                 AND d.project_id IS NOT DISTINCT FROM :project LIMIT 1""",
+            params,
+        )
+        if not row:
+            return False
+        job = self.intake_manager.get_job(job_id)
+        if job and job.status == JobStatus.COMPLETED:
+            if row["status"] == "failed" or (row["missing_index"] and row["status"] != "processing"):
+                # Older intake versions reported completion before indexing. Keep
+                # their document ID and make the missing index retryable.
+                message = row["error"] or "Search index is missing. Retry indexing in Documents."
+                await self._db.execute(
+                    """UPDATE arkham_frame.documents SET status='failed', error=:message
+                       WHERE id=:doc AND tenant_id=:owner""",
+                    {"owner": params["owner"], "doc": row["id"], "message": message},
+                )
+                await self.record_index_result(job_id, row["id"], message)
+        return True
 
     async def _recover_pending_jobs(self) -> list[IngestJob]:
         """
@@ -1074,16 +1124,16 @@ class IngestShard(ArkhamShard):
 
         return jobs
 
-    async def _load_checksums(self) -> dict[tuple[str, str], str]:
-        """Load all checksums from database for deduplication cache."""
+    async def _load_checksums(self) -> dict[tuple[str, str | None, str], str]:
         if not self._db:
             return {}
-
         rows = await self._db.fetch_all(
-            "SELECT tenant_id, checksum, job_id FROM arkham_ingest.checksums WHERE tenant_id IS NOT NULL"
+            """SELECT tenant_id, project_id, checksum, id FROM arkham_ingest.jobs
+               WHERE tenant_id IS NOT NULL AND status NOT IN ('failed','dead')
+                 AND metadata->>'team_submitter' IS NULL
+               ORDER BY created_at"""
         )
-
-        return {(str(row["tenant_id"]), row["checksum"]): row["job_id"] for row in rows}
+        return {(str(row["tenant_id"]), row["project_id"], row["checksum"]): row["id"] for row in rows}
 
     def _row_to_job(self, row) -> IngestJob:
         """Convert a database row to an IngestJob object."""
@@ -1115,8 +1165,7 @@ class IngestShard(ArkhamShard):
         except (KeyError, AttributeError):
             status = JobStatus.PENDING
 
-        # Parse priority (default to USER for recovered jobs)
-        priority = JobPriority.USER
+        priority = JobPriority.__members__.get((row.get("priority") or "").upper(), JobPriority.USER)
 
         # Build FileInfo
         file_info = FileInfo(
@@ -1133,7 +1182,9 @@ class IngestShard(ArkhamShard):
         return IngestJob(
             id=row["id"],
             tenant_id=str(row["tenant_id"]) if row.get("tenant_id") else None,
+            project_id=row.get("project_id"),
             file_info=file_info,
+            team_submitter=_parse_json_field(row.get("metadata"), {}).get("team_submitter"),
             priority=priority,
             status=status,
             worker_route=_parse_json_field(row.get("worker_route"), []),

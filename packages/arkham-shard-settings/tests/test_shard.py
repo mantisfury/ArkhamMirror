@@ -6,38 +6,6 @@ from arkham_shard_settings.shard import SettingsShard
 
 
 @pytest.fixture
-def mock_frame():
-    """Create a mock ArkhamFrame for testing."""
-    frame = MagicMock()
-
-    # Mock database service
-    frame.db = MagicMock()
-    frame.db.execute = AsyncMock()
-
-    # Mock event bus
-    frame.events = MagicMock()
-    frame.events.subscribe = AsyncMock()
-    frame.events.unsubscribe = AsyncMock()
-    frame.events.publish = AsyncMock()
-
-    # Mock storage service (optional)
-    frame.storage = MagicMock()
-
-    # Mock get_service method
-    def get_service(name):
-        services = {
-            "database": frame.db,
-            "events": frame.events,
-            "storage": frame.storage,
-        }
-        return services.get(name)
-
-    frame.get_service = MagicMock(side_effect=get_service)
-
-    return frame
-
-
-@pytest.fixture
 def shard():
     """Create a SettingsShard instance."""
     return SettingsShard()
@@ -187,8 +155,8 @@ class TestSettingsPublicMethods:
             await shard.get_setting("theme")
 
     @pytest.mark.asyncio
-    async def test_get_setting_stub(self, shard, mock_frame):
-        """Test get_setting stub implementation."""
+    async def test_get_setting_absent(self, shard, mock_frame):
+        """Test get_setting on absent data."""
         await shard.initialize(mock_frame)
         result = await shard.get_setting("theme")
         assert result is None
@@ -197,31 +165,31 @@ class TestSettingsPublicMethods:
     async def test_update_setting_not_initialized(self, shard):
         """Test update_setting fails if shard not initialized."""
         with pytest.raises(RuntimeError, match="not initialized"):
-            await shard.update_setting("theme", "dark")
+            await shard.update_setting("appearance.theme", "dark")
 
     @pytest.mark.asyncio
     async def test_update_setting_publishes_event(self, shard, mock_frame):
         """Test update_setting publishes event."""
         await shard.initialize(mock_frame)
-        await shard.update_setting("theme", "dark")
+        await shard.update_setting("appearance.theme", "dark")
 
-        mock_frame.events.publish.assert_called()
-        call_args = mock_frame.events.publish.call_args[0]
+        mock_frame.events.emit.assert_called()
+        call_args = mock_frame.events.emit.call_args[0]
         assert call_args[0] == "settings.setting.updated"
 
     @pytest.mark.asyncio
     async def test_reset_setting_publishes_event(self, shard, mock_frame):
         """Test reset_setting publishes event."""
         await shard.initialize(mock_frame)
-        await shard.reset_setting("theme")
+        await shard.reset_setting("appearance.theme")
 
-        mock_frame.events.publish.assert_called()
-        call_args = mock_frame.events.publish.call_args[0]
-        assert call_args[0] == "settings.setting.reset"
+        mock_frame.events.emit.assert_called()
+        call_args = mock_frame.events.emit.call_args[0]
+        assert call_args[0] == "settings.setting.updated"
 
     @pytest.mark.asyncio
-    async def test_get_category_settings_stub(self, shard, mock_frame):
-        """Test get_category_settings stub."""
+    async def test_get_category_settings_absent(self, shard, mock_frame):
+        """Test get_category_settings on absent data."""
         await shard.initialize(mock_frame)
         result = await shard.get_category_settings("appearance")
         assert result == []
@@ -230,17 +198,17 @@ class TestSettingsPublicMethods:
     async def test_update_category_settings_publishes_event(self, shard, mock_frame):
         """Test update_category_settings publishes event."""
         await shard.initialize(mock_frame)
-        await shard.update_category_settings("appearance", {"theme": "dark"})
+        await shard.update_category_settings("appearance", {"appearance.theme": "dark"})
 
-        mock_frame.events.publish.assert_called()
-        call_args = mock_frame.events.publish.call_args[0]
+        mock_frame.events.emit.assert_called()
+        call_args = mock_frame.events.emit.call_args[0]
         assert call_args[0] == "settings.category.updated"
 
     @pytest.mark.asyncio
-    async def test_validate_setting_always_valid(self, shard, mock_frame):
-        """Test validate_setting stub returns valid."""
+    async def test_validate_existing_setting(self, shard, mock_frame):
+        """Test validate_setting accepts known values."""
         await shard.initialize(mock_frame)
-        result = await shard.validate_setting("theme", "dark")
+        result = await shard.validate_setting("appearance.theme", "dark")
         assert result.is_valid is True
         assert result.coerced_value == "dark"
 
@@ -249,15 +217,15 @@ class TestProfileMethods:
     """Test profile management methods."""
 
     @pytest.mark.asyncio
-    async def test_list_profiles_stub(self, shard, mock_frame):
-        """Test list_profiles stub."""
+    async def test_list_profiles_absent(self, shard, mock_frame):
+        """Test list_profiles on absent data."""
         await shard.initialize(mock_frame)
         result = await shard.list_profiles()
         assert result == []
 
     @pytest.mark.asyncio
-    async def test_get_profile_stub(self, shard, mock_frame):
-        """Test get_profile stub."""
+    async def test_get_profile_absent(self, shard, mock_frame):
+        """Test get_profile on absent data."""
         await shard.initialize(mock_frame)
         result = await shard.get_profile("profile-1")
         assert result is None
@@ -269,54 +237,56 @@ class TestProfileMethods:
         result = await shard.create_profile(
             name="Test Profile",
             description="A test profile",
-            settings={"theme": "dark"},
+            settings={"appearance.theme": "dark"},
         )
         assert result.name == "Test Profile"
         assert result.description == "A test profile"
-        assert result.settings == {"theme": "dark"}
+        assert result.settings == {"appearance.theme": "dark"}
 
     @pytest.mark.asyncio
     async def test_apply_profile_publishes_event(self, shard, mock_frame):
         """Test apply_profile publishes event."""
         await shard.initialize(mock_frame)
-        result = await shard.apply_profile("profile-1")
+        profile = await shard.create_profile("Sample", settings={"appearance.theme": "dark"})
+        shard.get_profile = AsyncMock(return_value=profile)
+        result = await shard.apply_profile(profile.id)
         assert result is True
 
-        mock_frame.events.publish.assert_called()
-        call_args = mock_frame.events.publish.call_args[0]
+        mock_frame.events.emit.assert_called()
+        call_args = mock_frame.events.emit.call_args[0]
         assert call_args[0] == "settings.profile.applied"
 
     @pytest.mark.asyncio
-    async def test_delete_profile_stub(self, shard, mock_frame):
-        """Test delete_profile stub."""
+    async def test_delete_profile_absent(self, shard, mock_frame):
+        """Test delete_profile on absent data."""
         await shard.initialize(mock_frame)
         result = await shard.delete_profile("profile-1")
-        assert result is True
+        assert result is False
 
 
 class TestShardSettingsMethods:
     """Test shard settings methods."""
 
     @pytest.mark.asyncio
-    async def test_get_shard_settings_stub(self, shard, mock_frame):
-        """Test get_shard_settings stub."""
+    async def test_get_shard_settings_absent(self, shard, mock_frame):
+        """Test get_shard_settings on absent data."""
         await shard.initialize(mock_frame)
         result = await shard.get_shard_settings("search")
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_update_shard_settings_stub(self, shard, mock_frame):
-        """Test update_shard_settings stub."""
+    async def test_update_shard_settings_absent(self, shard, mock_frame):
+        """Test update_shard_settings on absent data."""
         await shard.initialize(mock_frame)
         result = await shard.update_shard_settings("search", {"max_results": 100})
         assert result is None
 
     @pytest.mark.asyncio
-    async def test_reset_shard_settings_stub(self, shard, mock_frame):
-        """Test reset_shard_settings stub."""
+    async def test_reset_shard_settings_absent(self, shard, mock_frame):
+        """Test reset_shard_settings on absent data."""
         await shard.initialize(mock_frame)
         result = await shard.reset_shard_settings("search")
-        assert result is True
+        assert result is False
 
 
 class TestBackupMethods:
@@ -324,7 +294,7 @@ class TestBackupMethods:
 
     @pytest.mark.asyncio
     async def test_create_backup_without_storage(self, shard, mock_frame):
-        """Test create_backup returns None without storage."""
+        """Test create_backup uses the database without file storage."""
         mock_frame.storage = None
 
         def get_service(name):
@@ -338,7 +308,7 @@ class TestBackupMethods:
 
         await shard.initialize(mock_frame)
         result = await shard.create_backup("test")
-        assert result is None
+        assert result.settings_count == 1
 
     @pytest.mark.asyncio
     async def test_create_backup_publishes_event(self, shard, mock_frame):
@@ -346,13 +316,13 @@ class TestBackupMethods:
         await shard.initialize(mock_frame)
         await shard.create_backup("test")
 
-        mock_frame.events.publish.assert_called()
-        call_args = mock_frame.events.publish.call_args[0]
+        mock_frame.events.emit.assert_called()
+        call_args = mock_frame.events.emit.call_args[0]
         assert call_args[0] == "settings.backup.created"
 
     @pytest.mark.asyncio
-    async def test_list_backups_stub(self, shard, mock_frame):
-        """Test list_backups stub."""
+    async def test_list_backups_absent(self, shard, mock_frame):
+        """Test list_backups on absent data."""
         await shard.initialize(mock_frame)
         result = await shard.list_backups()
         assert result == []
@@ -361,19 +331,21 @@ class TestBackupMethods:
     async def test_restore_backup_publishes_event(self, shard, mock_frame):
         """Test restore_backup publishes event."""
         await shard.initialize(mock_frame)
-        result = await shard.restore_backup("backup-1")
+        profile = await shard.create_profile("Sample", settings={"appearance.theme": "dark"})
+        shard._snapshots = AsyncMock(return_value=[profile])
+        result = await shard.restore_backup(profile.id)
         assert result is True
 
-        mock_frame.events.publish.assert_called()
-        call_args = mock_frame.events.publish.call_args[0]
+        mock_frame.events.emit.assert_called()
+        call_args = mock_frame.events.emit.call_args[0]
         assert call_args[0] == "settings.backup.restored"
 
     @pytest.mark.asyncio
-    async def test_delete_backup_stub(self, shard, mock_frame):
-        """Test delete_backup stub."""
+    async def test_delete_backup_absent(self, shard, mock_frame):
+        """Test delete_backup on absent data."""
         await shard.initialize(mock_frame)
         result = await shard.delete_backup("backup-1")
-        assert result is True
+        assert result is False
 
 
 class TestEventHandlers:

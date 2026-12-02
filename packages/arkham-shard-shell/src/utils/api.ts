@@ -5,7 +5,29 @@
  * and handle 401 responses gracefully.
  */
 
-const TOKEN_KEY = 'arkham_token';
+import { activeToken, endSession } from './session';
+
+// New tabs inherit the most recent selection for this browser profile.
+// Once open, each tab has its own copy, including duplicated tabs.
+let caseKey: string | null = null;
+
+export function initializeCaseSelection(userId: string | null) {
+  caseKey = userId && 'arkham_case_' + userId;
+  if (!caseKey || sessionStorage.getItem(caseKey) !== null) return;
+  const previous = localStorage.getItem(caseKey);
+  if (previous !== null) sessionStorage.setItem(caseKey, previous);
+}
+
+export function currentCaseSelection() {
+  return caseKey ? sessionStorage.getItem(caseKey) : null;
+}
+
+export function rememberCaseSelection(userId: string, projectId: string | null) {
+  if (caseKey !== 'arkham_case_' + userId) return;
+  const selection = projectId ?? 'global';
+  sessionStorage.setItem(caseKey, selection);
+  localStorage.setItem(caseKey, selection);
+}
 
 /** Send a session token only to this installation's API. */
 export function authenticatedFetch(url: string, options: RequestInit = {}): Promise<Response> {
@@ -14,9 +36,16 @@ export function authenticatedFetch(url: string, options: RequestInit = {}): Prom
     throw new Error('This request must use the local application API.');
   }
   const headers = new Headers(options.headers);
-  const token = localStorage.getItem(TOKEN_KEY);
+  const selection = currentCaseSelection();
+  if (selection !== null) headers.set('X-Arkham-Project', selection);
+  const token = activeToken();
   if (token) headers.set('Authorization', `Bearer ${token}`);
-  return fetch(target, { ...options, headers, mode: 'same-origin' });
+  return fetch(target, { ...options, headers, mode: 'same-origin', cache: 'no-store' }).then(response => {
+    if (token && response.status === 401) {
+      void endSession(token, 'Your sign-in expired. Sign in again.', true);
+    }
+    return response;
+  });
 }
 
 /**
@@ -33,19 +62,7 @@ export async function apiFetch(
     headers.set('Content-Type', 'application/json');
   }
 
-  const response = await authenticatedFetch(url, { ...options, headers });
-
-  // Handle 401 Unauthorized - token expired or invalid
-  if (response.status === 401) {
-    localStorage.removeItem(TOKEN_KEY);
-    // Only redirect if not already on auth pages
-    if (!window.location.pathname.startsWith('/login') &&
-        !window.location.pathname.startsWith('/setup')) {
-      window.location.href = '/login';
-    }
-  }
-
-  return response;
+  return authenticatedFetch(url, { ...options, headers });
 }
 
 /** Save a first-party document attachment without navigating to a bearer-protected URL. */
@@ -171,19 +188,19 @@ export async function apiUpload<T>(
  * Check if user is currently authenticated (has valid token).
  */
 export function isAuthenticated(): boolean {
-  return !!localStorage.getItem(TOKEN_KEY);
+  return !!activeToken();
 }
 
 /**
  * Get the current auth token.
  */
 export function getToken(): string | null {
-  return localStorage.getItem(TOKEN_KEY);
+  return activeToken();
 }
 
 /**
  * Clear auth token (logout).
  */
 export function clearToken(): void {
-  localStorage.removeItem(TOKEN_KEY);
+  void endSession();
 }

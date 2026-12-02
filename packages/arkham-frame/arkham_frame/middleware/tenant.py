@@ -13,6 +13,13 @@ _current_tenant_id: contextvars.ContextVar[Optional[UUID]] = contextvars.Context
 )
 
 
+# Only a view preference. ProjectService checks it against the tenant supplied
+# by require_api_access; it cannot select an organization or grant access.
+browser_project: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar(
+    "browser_project", default=None
+)
+
+
 def get_current_tenant_id() -> Optional[UUID]:
     """Get the current tenant ID from context."""
     return _current_tenant_id.get()
@@ -36,8 +43,11 @@ class TenantContextMiddleware(BaseHTTPMiddleware):
         # request. Each call starts with its own state; the parent resumes with
         # its original tenant on success, error, or cancellation.
         user = getattr(request.state, "user", None)
+        selection = request.headers.get("X-Arkham-Project")
         token = _current_tenant_id.set(getattr(user, "tenant_id", None))
+        project = browser_project.set(selection)
         try:
             return await call_next(request)
         finally:
+            browser_project.reset(project)
             _current_tenant_id.reset(token)

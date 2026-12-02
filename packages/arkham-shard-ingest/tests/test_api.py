@@ -127,6 +127,7 @@ def mock_intake_manager():
     manager.get_batch = MagicMock(return_value=None)
     manager.get_pending_jobs = MagicMock(return_value=[])
     manager._jobs = {}
+    manager._shard = None
     return manager
 
 
@@ -289,18 +290,17 @@ class TestBatchUploadEndpoint:
 class TestIngestPathEndpoint:
     """Tests for POST /api/ingest/ingest-path"""
 
-    def test_ingest_path(self, client, mock_intake_manager, mock_job_dispatcher, sample_batch, sample_job):
+    def test_ingest_path(self, tmp_path, client, mock_intake_manager, mock_job_dispatcher, sample_batch, sample_job):
         """Test ingesting from a filesystem path."""
         sample_batch.jobs = [sample_job]
         mock_intake_manager.receive_path.return_value = sample_batch
 
-        with patch("arkham_shard_ingest.api.Path") as mock_path:
-            mock_path.return_value.exists.return_value = True
+        with patch("arkham_shard_ingest.api.ALLOWED_INGEST_PATHS", [tmp_path]):
 
             response = client.post(
                 "/api/ingest/ingest-path",
                 json={
-                    "path": "/data/documents",
+                    "path": str(tmp_path),
                     "recursive": True,
                     "priority": "batch",
                 },
@@ -310,14 +310,13 @@ class TestIngestPathEndpoint:
         data = response.json()
         assert data["batch_id"] == "batch-789"
 
-    def test_ingest_path_not_found(self, client, mock_intake_manager):
+    def test_ingest_path_not_found(self, tmp_path, client, mock_intake_manager):
         """Test ingesting from a non-existent path."""
-        with patch("arkham_shard_ingest.api.Path") as mock_path:
-            mock_path.return_value.exists.return_value = False
+        with patch("arkham_shard_ingest.api.ALLOWED_INGEST_PATHS", [tmp_path]):
 
             response = client.post(
                 "/api/ingest/ingest-path",
-                json={"path": "/nonexistent/path"},
+                json={"path": str(tmp_path / "missing")},
             )
 
         assert response.status_code == 404

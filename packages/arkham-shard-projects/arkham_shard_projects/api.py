@@ -274,7 +274,7 @@ async def create_project(req: Request, request: ProjectCreate):
     project = await shard.create_project(
         name=request.name,
         description=request.description,
-        owner_id=request.owner_id,
+        owner_id=str(req.state.user.id),
         status=request.status,
         settings=request.settings,
         metadata=request.metadata,
@@ -373,8 +373,7 @@ async def get_project_documents(request: Request, project_id: str):
     if not project:
         raise HTTPException(status_code=404, detail=f"Project {project_id} not found")
 
-    # Stub: return empty list
-    return []
+    return [_document_to_response(d) for d in await shard.list_documents(project_id)]
 
 
 @router.post("/{project_id}/documents", response_model=DocumentResponse, status_code=201)
@@ -387,11 +386,14 @@ async def add_project_document(req: Request, project_id: str, request: DocumentA
     if not project:
         raise HTTPException(status_code=404, detail=f"Project {project_id} not found")
 
-    doc = await shard.add_document(
-        project_id=project_id,
-        document_id=request.document_id,
-        added_by=request.added_by,
-    )
+    try:
+        doc = await shard.add_document(
+            project_id=project_id,
+            document_id=request.document_id,
+            added_by=str(req.state.user.id),
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
     return _document_to_response(doc)
 
@@ -420,8 +422,7 @@ async def get_project_members(request: Request, project_id: str):
     if not project:
         raise HTTPException(status_code=404, detail=f"Project {project_id} not found")
 
-    # Stub: return empty list
-    return []
+    return [_member_to_response(m) for m in await shard.list_members(project_id)]
 
 
 @router.post("/{project_id}/members", response_model=MemberResponse, status_code=201)
@@ -434,11 +435,15 @@ async def add_project_member(req: Request, project_id: str, request: MemberAdd):
     if not project:
         raise HTTPException(status_code=404, detail=f"Project {project_id} not found")
 
-    member = await shard.add_member(
-        project_id=project_id,
-        user_id=request.user_id,
-        role=request.role,
-    )
+    try:
+        member = await shard.add_member(
+            project_id=project_id,
+            user_id=request.user_id,
+            role=request.role,
+            added_by=str(req.state.user.id),
+        )
+    except ValueError as error:
+        raise HTTPException(status_code=400, detail=str(error)) from error
 
     return _member_to_response(member)
 

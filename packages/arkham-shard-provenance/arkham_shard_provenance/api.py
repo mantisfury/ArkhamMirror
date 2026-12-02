@@ -1,11 +1,14 @@
 """Provenance Shard API endpoints."""
 
+import asyncio
 import logging
-from typing import Any, Dict, List, Optional, TYPE_CHECKING
+from typing import Any, Literal, Dict, List, Optional, TYPE_CHECKING
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+from arkham_frame.document_scans import read_scan_input
 
 if TYPE_CHECKING:
     from .shard import ProvenanceShard
@@ -104,7 +107,7 @@ class AddLinkRequest(BaseModel):
     source_artifact_id: str
     target_artifact_id: str
     link_type: str
-    confidence: float = 1.0
+    confidence: float = Field(default=1.0, ge=0, le=1)
     metadata: dict = {}
 
 
@@ -265,6 +268,8 @@ async def get_count(request: Request):
 @router.get("/chains", response_model=ChainListResponse)
 async def list_chains(
     request: Request,
+    sort: Literal["created_at", "updated_at", "title"] = "created_at",
+    order: Literal["asc", "desc"] = "desc",
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     project_id: Optional[str] = None,
@@ -288,6 +293,7 @@ async def list_chains(
     try:
         offset = (page - 1) * page_size
         chains = await shard.list_chains(
+            sort=sort, order=order,
             project_id=project_id,
             chain_type=chain_type,
             status=status,
@@ -538,7 +544,7 @@ async def get_lineage(
     """
     shard = get_shard(request)
     try:
-        lineage = await shard.get_lineage_impl(artifact_id)
+        lineage = await shard.get_lineage_impl(artifact_id, direction, max_depth)
         return lineage
     except Exception as e:
         logger.error(f"Error getting lineage: {e}")
@@ -750,6 +756,8 @@ async def verify_chain_endpoint(chain_id: str, request: Request, verified_by: Op
     try:
         result = await shard.verify_chain_impl(chain_id, verified_by=verified_by)
         return result
+    except LookupError:
+        raise HTTPException(status_code=404, detail="Chain not found")
     except Exception as e:
         logger.error(f"Error verifying chain: {e}")
         raise HTTPException(status_code=500, detail=str(e))
@@ -1112,61 +1120,8 @@ async def scan_forensics(
             detail="Forensic analyzer not available"
         )
 
-    if not shard._db:
-        raise HTTPException(status_code=503, detail="Database not available")
-
-    # Get document metadata and file path
-    doc_row = await shard._db.fetch_one(
-        """SELECT id, filename, storage_id, mime_type, file_size, metadata
-           FROM arkham_frame.documents WHERE id = :doc_id""",
-        {"doc_id": body.doc_id}
-    )
-
-    if not doc_row:
-        raise HTTPException(status_code=404, detail=f"Document {body.doc_id} not found")
-
-    # Get storage path from storage_id or metadata
-    storage_id = doc_row.get("storage_id")
-    metadata = doc_row.get("metadata") or {}
-    if isinstance(metadata, str):
-        import json
-        try:
-            metadata = json.loads(metadata)
-        except json.JSONDecodeError:
-            metadata = {}
-
-    storage_path = metadata.get("storage_path")
-    if not storage_id and not storage_path:
-        raise HTTPException(
-            status_code=400,
-            detail="Document has no associated file storage"
-        )
-
-    # Read file content using storage service
-    try:
-        if _storage and storage_id:
-            file_data = (await _storage.retrieve(storage_id))[0]
-        elif storage_path:
-            from pathlib import Path
-            file_data = Path(storage_path).read_bytes()
-        else:
-            raise ValueError("No storage path available")
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to read file: {e}"
-        )
-
-    mime_type = doc_row.get("mime_type", "")
-
-    # Perform forensic scan (use storage_path for file path reference)
-    file_path = storage_path or storage_id
-    scan_result = shard.forensic_analyzer.full_scan(
-        doc_id=body.doc_id,
-        file_path=file_path,
-        file_data=file_data,
-        mime_type=mime_type,
-    )
+    original = await read_scan_input(shard._db, _storage, body.doc_id)
+    scan_result = await asyncio.to_thread(original.scan, shard.forensic_analyzer)
 
     # Store the scan result
     await shard._store_forensic_scan(scan_result)

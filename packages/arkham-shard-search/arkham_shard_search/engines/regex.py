@@ -85,7 +85,7 @@ class RegexSearchEngine:
     This prevents memory blowup on large corpora.
     """
 
-    def __init__(self, database_service, documents_service=None, config=None):
+    def __init__(self, database_service, documents_service=None, config=None, frame=None):
         """
         Initialize regex search engine.
 
@@ -95,6 +95,7 @@ class RegexSearchEngine:
             config: Configuration dict (optional)
         """
         self._db = database_service
+        self._frame = frame
         self._documents_service = documents_service
         self._config = config or {}
         self._max_results = self._config.get("max_results", 1000)
@@ -189,26 +190,25 @@ class RegexSearchEngine:
         # - MULTILINE (m flag) is default behavior in PostgreSQL
         pg_pattern = query.pattern
 
-        # First, get total count (for pagination info) - uses COUNT with regex
-        count_sql = f"""
-            SELECT COUNT(DISTINCT c.id) as match_count,
-                   COUNT(DISTINCT c.document_id) as doc_count
-            FROM arkham_frame.chunks c
-            JOIN arkham_frame.documents d ON c.document_id = d.id
-            WHERE d.tenant_id = :owner AND c.text {regex_op} :pattern
-        """
-        owner = get_current_tenant_id()
-        if owner is None:
+        from .ranking import READY, availability_warning, document_scope, unavailable_count
+
+        if get_current_tenant_id() is None:
             return RegexSearchResult(pattern=query.pattern, error="An organization is required")
-        params: dict[str, Any] = {"pattern": pg_pattern, "owner": str(owner)}
-
-        if query.project_id:
-            count_sql += " AND d.project_id = :project_id"
-            params["project_id"] = query.project_id
-
+        project = query.project_id or (self._frame.active_project_id if self._frame else None)
+        where, params = document_scope(None, project)
         if query.document_ids:
-            count_sql += " AND d.id = ANY(:document_ids)"
+            where += " AND d.id = ANY(:document_ids)"
             params["document_ids"] = query.document_ids
+        params["pattern"] = pg_pattern
+        source = f"""
+            FROM arkham_frame.chunks c JOIN arkham_frame.documents d ON c.document_id=d.id
+            WHERE {where} AND {READY} AND c.text {regex_op} :pattern
+        """
+        count_sql = f"""
+            SELECT count(DISTINCT c.id) AS match_count, count(DISTINCT c.document_id) AS doc_count,
+                   {unavailable_count(where)} AS unavailable
+            {source}
+        """
 
         try:
             count_rows = await self._db.fetch_all_with_timeout(count_sql, params, remaining_ms())
@@ -233,18 +233,7 @@ class RegexSearchEngine:
         search_sql = f"""
             SELECT c.id as chunk_id, c.document_id, c.text, c.chunk_index,
                    d.filename as document_title, c.page_number
-            FROM arkham_frame.chunks c
-            JOIN arkham_frame.documents d ON c.document_id = d.id
-            WHERE d.tenant_id = :owner AND c.text {regex_op} :pattern
-        """
-
-        if query.project_id:
-            search_sql += " AND d.project_id = :project_id"
-
-        if query.document_ids:
-            search_sql += " AND d.id = ANY(:document_ids)"
-
-        search_sql += """
+            {source}
             ORDER BY d.id, c.chunk_index
             LIMIT :chunk_limit
         """
@@ -338,6 +327,7 @@ class RegexSearchEngine:
         return RegexSearchResult(
             pattern=query.pattern,
             matches=paginated_matches,
+            warning=availability_warning(count_row.get("unavailable", 0) if count_row else 0),
             total_matches=len(matches),  # Total from this batch
             total_chunks_with_matches=total_chunks_with_matches,  # True total
             documents_searched=documents_searched,

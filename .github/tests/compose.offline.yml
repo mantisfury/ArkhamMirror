@@ -1,0 +1,5 @@
+services:
+  app:
+    environment:
+      ARKHAM_OFFLINE_MODE: "true"
+      HF_HUB_OFFLINE: "1"

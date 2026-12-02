@@ -2,6 +2,7 @@
 # Run from the repository root. All databases, networks and volumes are disposable.
 set -euo pipefail
 umask 077
+source .github/tests/file_worker.sh
 
 previous_image=ghcr.io/mantisfury/arkhammirror@sha256:a9ec6a63735aef68173ae0b8c03c5df4daab2942b6b353bb576743792144e6e5
 previous_database_image=pgvector/pgvector@sha256:e0b617fffc06dd37323ee99873c7a8683f19f1dce34633670262b0113ce32638
@@ -22,6 +23,7 @@ fixture=.github/tests/upgrade_fixture.py
 
 cleanup_upgrade() {
     docker rm -f "$up_app" "$up_pg" >/dev/null 2>&1 || true
+    stop_worker "$up_id"
     docker network rm "$up_net" >/dev/null 2>&1 || true
     for kind in live-db live-files restored-db restored-files; do
         docker volume rm "$up_id-$kind" >/dev/null 2>&1 || true
@@ -52,7 +54,11 @@ start_upgrade_db() {
 
 start_upgrade_app() {
     local volume=$1 image=$2
-    docker run -d --name "$up_app" --network "$up_net" \
+    local socket=()
+    if [[ "$image" == "$candidate_image" ]]; then
+        socket=(-v "$up_id-socket:/run/arkham-worker:ro")
+    fi
+    docker run -d "${socket[@]}" --name "$up_app" --network "$up_net" \
         -e DATABASE_URL="postgresql://arkham:$db_password@database:5432/arkhamdb" \
         -e AUTH_SECRET_KEY="$signing_secret" -e ARKHAM_SERVE_SHELL=true \
         -e ARKHAM_OFFLINE_MODE=true -e HF_HUB_OFFLINE=1 \
@@ -100,6 +106,8 @@ run_upgrade_check() {
 
 verify_upgrade() {
     docker image inspect "$candidate_image" "$candidate_database_image" >/dev/null
+    start_worker "$up_id" "$candidate_image"
+    await_healthy "$up_id-worker"
     start_upgrade_db "$up_id-live-db" "$candidate_database_image"
     run_upgrade_check "$up_id-live-files" upgrade
     docker stop "$up_pg" >/dev/null

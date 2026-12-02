@@ -170,7 +170,17 @@ class ExtractWorker(BaseWorker):
 
         # Dispatch to appropriate extractor
         try:
-            if file_type == "pdf":
+            from arkham_frame.file_results import Extraction
+            from arkham_frame.file_worker import process_file, required
+
+            if required():
+                data = await asyncio.to_thread(process_file, "extract", path, kind=file_type)
+                result = Extraction.model_validate(data).model_dump(exclude_none=True)
+                if file_type == "pdf" and (
+                    not result.get("page_texts") or len(result["page_texts"]) != result["pages"]
+                ):
+                    raise ValueError("Missing PDF pages")
+            elif file_type == "pdf":
                 result = await self._extract_pdf(path)
             elif file_type == "docx":
                 result = await self._extract_docx(path)
@@ -269,17 +279,14 @@ class ExtractWorker(BaseWorker):
                     if hasattr(meta, 'keywords') and meta.keywords:
                         document_metadata["keywords"] = str(meta.keywords)
 
-                pages = []
-                for page in reader.pages:
-                    text = page.extract_text()
-                    if text:
-                        pages.append(text)
+                pages = [page.extract_text() or "" for page in reader.pages]
 
                 full_text = "\n\n".join(pages)
 
                 return {
                     "text": full_text,
                     "pages": len(reader.pages),
+                    "page_texts": pages,
                     "document_metadata": document_metadata,
                 }
 
@@ -432,7 +439,7 @@ class ExtractWorker(BaseWorker):
                         document_metadata["creation_date"] = str(props.created)
                     if props.modified:
                         document_metadata["modification_date"] = str(props.modified)
-                    if props.company:
+                    if getattr(props, "company", None):
                         document_metadata["company"] = str(props.company)
 
                 sheets = []

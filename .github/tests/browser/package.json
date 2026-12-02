@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "name": "arkham-casework-browser-check",
+  "devDependencies": {
+    "playwright-core": "1.65.2"
+  }
+}

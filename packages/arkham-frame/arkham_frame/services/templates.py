@@ -11,16 +11,11 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Union
 
-logger = logging.getLogger(__name__)
+from jinja2 import DictLoader, select_autoescape
 
-# Try to import Jinja2, provide fallback if not available
-try:
-    from jinja2 import Environment, FileSystemLoader, BaseLoader, TemplateNotFound
-    from jinja2 import select_autoescape
-    JINJA2_AVAILABLE = True
-except ImportError:
-    JINJA2_AVAILABLE = False
-    logger.warning("Jinja2 not installed - template service will use basic string formatting")
+from ..template_sandbox import TemplateEnvironment
+
+logger = logging.getLogger(__name__)
 
 
 # ============================================
@@ -71,24 +66,6 @@ class RenderResult:
     template_name: str
     rendered_at: datetime = field(default_factory=datetime.utcnow)
     variables_used: Dict[str, Any] = field(default_factory=dict)
-
-
-# ============================================
-# String Loader for in-memory templates
-# ============================================
-
-if JINJA2_AVAILABLE:
-    class DictLoader(BaseLoader):
-        """Jinja2 loader that loads templates from a dictionary."""
-
-        def __init__(self, templates: Dict[str, str]):
-            self.templates = templates
-
-        def get_source(self, environment, template):
-            if template not in self.templates:
-                raise TemplateNotFound(template)
-            source = self.templates[template]
-            return source, template, lambda: True
 
 
 # ============================================
@@ -202,25 +179,15 @@ Best regards,
         """
         self._template_dir = Path(template_dir) if template_dir else None
         self._templates: Dict[str, Template] = {}
-        self._jinja_env = None
-
-        # Initialize Jinja2 if available
-        if JINJA2_AVAILABLE:
-            loaders = []
-
-            if self._template_dir and self._template_dir.exists():
-                loaders.append(FileSystemLoader(str(self._template_dir)))
-
-            # Create environment
-            self._jinja_env = Environment(
-                loader=DictLoader({}),  # Will be updated
-                autoescape=select_autoescape(['html', 'xml']),
-                auto_reload=auto_reload,
-            )
-
-            # Add custom filters
-            self._jinja_env.filters['datetime'] = self._format_datetime
-            self._jinja_env.filters['truncate_words'] = self._truncate_words
+        # Includes can only resolve registered, validated sources.
+        self._sources: Dict[str, str] = {}
+        self._jinja_env = TemplateEnvironment(
+            loader=DictLoader(self._sources),
+            autoescape=select_autoescape(['html', 'xml']),
+            auto_reload=auto_reload,
+        )
+        self._jinja_env.filters['datetime'] = self._format_datetime
+        self._jinja_env.filters['truncate_words'] = self._truncate_words
 
         # Register default templates
         for name, content in self.DEFAULT_TEMPLATES.items():
@@ -266,6 +233,10 @@ Best regards,
         Returns:
             Created Template object
         """
+        errors = self.validate(content)
+        if errors:
+            raise TemplateSyntaxError(errors[0])
+
         # Auto-extract variables if not provided
         if variables is None:
             variables = self._extract_variables(content)
@@ -281,10 +252,8 @@ Best regards,
 
         self._templates[name] = template
 
-        # Update Jinja2 loader
-        if JINJA2_AVAILABLE and self._jinja_env:
-            templates_dict = {t.name: t.content for t in self._templates.values()}
-            self._jinja_env.loader = DictLoader(templates_dict)
+        self._sources[name] = content
+        self._jinja_env.cache.clear()
 
         logger.debug(f"Registered template: {name}")
         return template
@@ -333,6 +302,8 @@ Best regards,
         """
         if name in self._templates:
             del self._templates[name]
+            del self._sources[name]
+            self._jinja_env.cache.clear()
             logger.debug(f"Deleted template: {name}")
             return True
         return False
@@ -372,12 +343,8 @@ Best regards,
         all_vars.update(kwargs)
 
         try:
-            if JINJA2_AVAILABLE and self._jinja_env:
-                jinja_template = self._jinja_env.get_template(name)
-                content = jinja_template.render(**all_vars)
-            else:
-                # Fallback to basic string formatting
-                content = self._basic_render(template.content, all_vars)
+            jinja_template = self._jinja_env.get_template(name)
+            content = jinja_template.render(**all_vars)
 
             return RenderResult(
                 content=content,
@@ -412,32 +379,12 @@ Best regards,
         all_vars.update(kwargs)
 
         try:
-            if JINJA2_AVAILABLE and self._jinja_env:
-                jinja_template = self._jinja_env.from_string(content)
-                return jinja_template.render(**all_vars)
-            else:
-                return self._basic_render(content, all_vars)
+            jinja_template = self._jinja_env.validate_source(content)
+            return jinja_template.render(**all_vars)
 
         except Exception as e:
             logger.error(f"Template string render failed: {e}")
             raise TemplateRenderError(f"Failed to render template string: {e}") from e
-
-    def _basic_render(self, content: str, variables: Dict[str, Any]) -> str:
-        """
-        Basic template rendering without Jinja2.
-
-        Supports simple {{ variable }} substitution.
-        """
-        result = content
-
-        for key, value in variables.items():
-            placeholder = "{{ " + key + " }}"
-            result = result.replace(placeholder, str(value))
-            # Also handle without spaces
-            placeholder = "{{" + key + "}}"
-            result = result.replace(placeholder, str(value))
-
-        return result
 
     def _extract_variables(self, content: str) -> List[str]:
         """
@@ -475,23 +422,11 @@ Best regards,
         Returns:
             List of error messages (empty if valid)
         """
-        errors = []
-
-        if JINJA2_AVAILABLE and self._jinja_env:
-            try:
-                self._jinja_env.parse(content)
-            except Exception as e:
-                errors.append(str(e))
-        else:
-            # Basic validation
-            import re
-            # Check for unmatched braces
-            opens = len(re.findall(r'\{\{', content))
-            closes = len(re.findall(r'\}\}', content))
-            if opens != closes:
-                errors.append(f"Unmatched braces: {opens} opens, {closes} closes")
-
-        return errors
+        try:
+            self._jinja_env.validate_source(content)
+        except Exception as e:
+            return [str(e)]
+        return []
 
     def load_from_directory(self, directory: Union[str, Path]) -> int:
         """

@@ -86,7 +86,9 @@ class TestDetectEndpoint:
         )
 
         assert response.status_code == 200
-        mock_event_bus.emit.assert_called_once()
+        assert [call.args[0] for call in mock_event_bus.emit.await_args_list] == [
+            "anomalies.detection_started", "anomalies.detection_completed",
+        ]
 
     def test_detect_with_doc_ids(self, client):
         """Test detection for specific documents."""

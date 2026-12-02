@@ -10,6 +10,11 @@ from datetime import datetime
 import logging
 import uuid
 import json
+from sqlalchemy import text
+from sqlalchemy.exc import IntegrityError
+
+from fastapi import HTTPException
+from ..middleware.tenant import browser_project, get_current_tenant_id
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +48,8 @@ class Project:
     updated_at: datetime
     settings: Dict[str, Any] = field(default_factory=dict)
     metadata: Dict[str, Any] = field(default_factory=dict)
+    document_count: int = 0
+    member_count: int = 0
 
 
 @dataclass
@@ -113,7 +120,7 @@ class ProjectService:
                 conn.execute(text(f"""
                     CREATE TABLE IF NOT EXISTS {self.SCHEMA}.projects (
                         id VARCHAR(36) PRIMARY KEY,
-                        name VARCHAR(255) NOT NULL UNIQUE,
+                        name VARCHAR(255) NOT NULL,
                         description TEXT DEFAULT '',
                         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                         updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -122,6 +129,37 @@ class ProjectService:
                     )
                 """))
 
+                # Legacy rows stay unassigned until an operator confirms ownership.
+                conn.execute(text("""
+                    ALTER TABLE arkham_frame.projects
+                    ADD COLUMN IF NOT EXISTS tenant_id UUID,
+                    ADD COLUMN IF NOT EXISTS selected BOOLEAN NOT NULL DEFAULT FALSE,
+                    DROP CONSTRAINT IF EXISTS projects_name_key
+                """))
+                conn.execute(text("""
+                    CREATE UNIQUE INDEX IF NOT EXISTS projects_org_name
+                    ON arkham_frame.projects (tenant_id, name)
+                """))
+                conn.execute(text("""
+                    CREATE UNIQUE INDEX IF NOT EXISTS projects_selected_org
+                    ON arkham_frame.projects (tenant_id) WHERE selected
+                """))
+                conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS arkham_frame.project_members (
+                        id VARCHAR(36) PRIMARY KEY,
+                        project_id VARCHAR(36) NOT NULL REFERENCES arkham_frame.projects ON DELETE CASCADE,
+                        user_id TEXT NOT NULL, role TEXT NOT NULL, added_by TEXT NOT NULL,
+                        added_at TIMESTAMP NOT NULL, UNIQUE(project_id, user_id)
+                    )
+                """))
+                conn.execute(text("""
+                    CREATE TABLE IF NOT EXISTS arkham_frame.project_activity (
+                        id VARCHAR(36) PRIMARY KEY,
+                        project_id VARCHAR(36) NOT NULL REFERENCES arkham_frame.projects ON DELETE CASCADE,
+                        action TEXT NOT NULL, actor_id TEXT NOT NULL, target_type TEXT, target_id TEXT,
+                        timestamp TIMESTAMP NOT NULL, details JSONB NOT NULL
+                    )
+                """))
                 # Indexes
                 conn.execute(text(f"""
                     CREATE INDEX IF NOT EXISTS idx_projects_name ON {self.SCHEMA}.projects(name)
@@ -141,320 +179,182 @@ class ProjectService:
     # Project CRUD
     # =========================================================================
 
+    SELECT_PROJECT = """
+        SELECT p.*,
+            (SELECT count(*) FROM arkham_frame.documents d
+             WHERE d.project_id=p.id AND d.tenant_id=p.tenant_id) AS document_count,
+            (SELECT count(*) FROM arkham_frame.project_members m
+             WHERE m.project_id=p.id) AS member_count
+        FROM arkham_frame.projects p WHERE p.tenant_id=:tenant
+    """
+
+    @staticmethod
+    def _tenant() -> str:
+        tenant = get_current_tenant_id()
+        if tenant is None:
+            raise ProjectError("A verified organization is required")
+        return str(tenant)
+
+    @property
+    def active_project_id(self) -> Optional[str]:
+        if not self._initialized or get_current_tenant_id() is None:
+            return None
+        selection = browser_project.get()
+        if selection == "global":
+            return None
+        with self.db._engine.connect() as conn:
+            if selection is not None:
+                valid = conn.execute(text("""
+                    SELECT id FROM arkham_frame.projects
+                    WHERE tenant_id=:tenant AND id=:id
+                      AND coalesce(settings->>'status', 'active') <> 'archived'
+                """), {"tenant": self._tenant(), "id": selection}).scalar_one_or_none()
+                if not valid:
+                    raise HTTPException(409, "Case unavailable. Select a case or Global in this tab.")
+                return valid
+            return conn.execute(text("""
+                SELECT id FROM arkham_frame.projects WHERE tenant_id=:tenant AND selected
+            """), {"tenant": self._tenant()}).scalar_one_or_none()
+
+    async def set_active_project(self, project_id: Optional[str]) -> bool:
+        params = {"tenant": self._tenant(), "id": project_id}
+        with self.db._engine.begin() as conn:
+            # Serialize simultaneous switches for the same organization.
+            conn.execute(text("SELECT pg_advisory_xact_lock(hashtextextended(:tenant, 0))"), params)
+            if project_id is not None:
+                found = conn.execute(text("""
+                    SELECT id FROM arkham_frame.projects
+                    WHERE tenant_id=:tenant AND id=:id
+                      AND coalesce(settings->>'status', 'active') <> 'archived'
+                    FOR UPDATE
+                """), params).first()
+                if not found:
+                    return False
+            if browser_project.get() is not None:
+                # Confirm only this request. The shell saves the returned case
+                # in this tab; other tabs and the API default stay unchanged.
+                browser_project.set(project_id or "global")
+                return True
+            conn.execute(text("""
+                UPDATE arkham_frame.projects SET selected=false WHERE tenant_id=:tenant AND selected
+            """), params)
+            if project_id is not None:
+                conn.execute(text("""
+                    UPDATE arkham_frame.projects SET selected=true WHERE tenant_id=:tenant AND id=:id
+                """), params)
+        return True
+
     async def create_project(
-        self,
-        name: str,
-        description: str = "",
-        settings: Optional[Dict[str, Any]] = None,
+        self, name: str, description: str = "", settings: Optional[Dict[str, Any]] = None,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> Project:
-        """
-        Create a new project.
-
-        Args:
-            name: Project name (must be unique)
-            description: Project description
-            settings: Initial project settings
-
-        Returns:
-            Created Project
-
-        Raises:
-            ProjectExistsError: If project with same name exists
-        """
-        if not self.db or not self.db._engine:
-            raise ProjectError("Database not available")
-
-        # Check for existing project
-        existing = await self.get_project_by_name(name)
-        if existing:
-            raise ProjectExistsError(name)
-
+        """Create an organization-owned project. Names are unique within an organization."""
         project_id = str(uuid.uuid4())
         now = datetime.utcnow()
-
-        from sqlalchemy import text
-
+        params = {
+            "id": project_id, "tenant": self._tenant(), "name": name, "description": description,
+            "now": now, "settings": json.dumps(settings or {}), "metadata": json.dumps(metadata or {}),
+        }
         try:
-            with self.db._engine.connect() as conn:
-                conn.execute(
-                    text(f"""
-                        INSERT INTO {self.SCHEMA}.projects
-                        (id, name, description, created_at, updated_at, settings, metadata)
-                        VALUES (:id, :name, :description, :created_at, :updated_at, :settings, :metadata)
-                    """),
-                    {
-                        "id": project_id,
-                        "name": name,
-                        "description": description,
-                        "created_at": now,
-                        "updated_at": now,
-                        "settings": json.dumps(settings or {}),
-                        "metadata": json.dumps({}),
-                    },
-                )
-                conn.commit()
-
-            # Create project storage directory
-            if self.storage:
-                await self.storage.get_project_path(project_id)
-
-            logger.info(f"Created project: {name} ({project_id})")
-
-            return Project(
-                id=project_id,
-                name=name,
-                description=description,
-                created_at=now,
-                updated_at=now,
-                settings=settings or {},
-                metadata={},
-            )
-
-        except Exception as e:
-            if "unique" in str(e).lower():
-                raise ProjectExistsError(name)
-            logger.error(f"Failed to create project: {e}")
-            raise ProjectError(f"Project creation failed: {e}")
+            with self.db._engine.begin() as conn:
+                conn.execute(text("""
+                    INSERT INTO arkham_frame.projects
+                        (id, tenant_id, name, description, created_at, updated_at, settings, metadata)
+                    VALUES (:id, :tenant, :name, :description, :now, :now, :settings, :metadata)
+                """), params)
+                if self.storage:
+                    await self.storage.get_project_path(project_id)
+        except IntegrityError as error:
+            if error.orig.pgcode == "23505":
+                raise ProjectExistsError(name) from error
+            raise
+        return Project(project_id, name, description, now, now, settings or {}, metadata or {})
 
     async def get_project(self, project_id: str) -> Optional[Project]:
-        """
-        Get a project by ID.
-
-        Args:
-            project_id: Project ID
-
-        Returns:
-            Project or None if not found
-        """
-        if not self.db or not self.db._engine:
-            return None
-
-        from sqlalchemy import text
-
-        try:
-            with self.db._engine.connect() as conn:
-                result = conn.execute(
-                    text(f"SELECT * FROM {self.SCHEMA}.projects WHERE id = :id"),
-                    {"id": project_id},
-                )
-                row = result.fetchone()
-
-                if row:
-                    return self._row_to_project(row._mapping)
-                return None
-
-        except Exception as e:
-            logger.error(f"Failed to get project {project_id}: {e}")
-            return None
+        with self.db._engine.connect() as conn:
+            row = conn.execute(text(self.SELECT_PROJECT + " AND p.id=:id"),
+                               {"tenant": self._tenant(), "id": project_id}).mappings().first()
+            return self._row_to_project(row) if row else None
 
     async def get_project_by_name(self, name: str) -> Optional[Project]:
-        """
-        Get a project by name.
+        with self.db._engine.connect() as conn:
+            row = conn.execute(text(self.SELECT_PROJECT + " AND p.name=:name"),
+                               {"tenant": self._tenant(), "name": name}).mappings().first()
+            return self._row_to_project(row) if row else None
 
-        Args:
-            name: Project name
-
-        Returns:
-            Project or None if not found
-        """
-        if not self.db or not self.db._engine:
-            return None
-
-        from sqlalchemy import text
-
-        try:
-            with self.db._engine.connect() as conn:
-                result = conn.execute(
-                    text(f"SELECT * FROM {self.SCHEMA}.projects WHERE name = :name"),
-                    {"name": name},
-                )
-                row = result.fetchone()
-
-                if row:
-                    return self._row_to_project(row._mapping)
-                return None
-
-        except Exception as e:
-            logger.error(f"Failed to get project by name {name}: {e}")
-            return None
+    async def selector_options(self) -> List[Dict[str, str]]:
+        """Keep the selector independent of pagination and document counts."""
+        with self.db._engine.connect() as conn:
+            rows = conn.execute(text("""
+                SELECT id, name FROM arkham_frame.projects WHERE tenant_id=:tenant
+                AND coalesce(settings->>'status', 'active') <> 'archived'
+                ORDER BY lower(name), id
+            """), {"tenant": self._tenant()}).mappings()
+            return [dict(row) for row in rows]
 
     async def list_projects(
-        self,
-        offset: int = 0,
-        limit: int = 50,
-        sort: str = "updated_at",
-        order: str = "desc",
+        self, offset: int = 0, limit: int = 50, sort: str = "updated_at", order: str = "desc",
+        *, status: Optional[str] = None, search: Optional[str] = None, owner_id: Optional[str] = None,
     ) -> Tuple[List[Project], int]:
-        """
-        List projects with pagination.
-
-        Args:
-            offset: Number of records to skip
-            limit: Maximum records to return
-            sort: Column to sort by (name, created_at, updated_at)
-            order: Sort order (asc/desc)
-
-        Returns:
-            Tuple of (projects list, total count)
-        """
-        if not self.db or not self.db._engine:
-            return [], 0
-
-        from sqlalchemy import text
-
-        # Validate sort column
-        allowed_sorts = ["name", "created_at", "updated_at"]
-        if sort not in allowed_sorts:
+        if sort not in {"name", "created_at", "updated_at"}:
             sort = "updated_at"
-
         order = "DESC" if order.lower() == "desc" else "ASC"
+        filters = ""
+        params = {"tenant": self._tenant(), "offset": offset, "limit": limit}
+        if status:
+            filters += " AND coalesce(p.settings->>'status', 'active')=:status"
+            params["status"] = status
+        if search:
+            filters += " AND (p.name ILIKE :search OR p.description ILIKE :search)"
+            params["search"] = f"%{search}%"
+        if owner_id:
+            filters += " AND coalesce(p.settings->>'owner_id', 'system')=:owner"
+            params["owner"] = owner_id
 
-        try:
-            with self.db._engine.connect() as conn:
-                # Get total count
-                count_result = conn.execute(
-                    text(f"SELECT COUNT(*) FROM {self.SCHEMA}.projects"),
-                )
-                total = count_result.scalar()
-
-                # Get projects
-                result = conn.execute(
-                    text(f"""
-                        SELECT * FROM {self.SCHEMA}.projects
-                        ORDER BY {sort} {order}
-                        OFFSET :offset LIMIT :limit
-                    """),
-                    {"offset": offset, "limit": limit},
-                )
-
-                projects = [
-                    self._row_to_project(row._mapping) for row in result.fetchall()
-                ]
-
-                return projects, total
-
-        except Exception as e:
-            logger.error(f"Failed to list projects: {e}")
-            return [], 0
+        with self.db._engine.connect() as conn:
+            total = conn.execute(text(
+                "SELECT count(*) FROM arkham_frame.projects p WHERE p.tenant_id=:tenant" + filters
+            ), params).scalar_one()
+            query = self.SELECT_PROJECT + filters + f" ORDER BY p.{sort} {order}, p.id OFFSET :offset LIMIT :limit"
+            rows = conn.execute(text(query), params).mappings()
+            return [self._row_to_project(row) for row in rows], total
 
     async def update_project(
-        self,
-        project_id: str,
-        name: Optional[str] = None,
-        description: Optional[str] = None,
-        settings: Optional[Dict[str, Any]] = None,
+        self, project_id: str, name: Optional[str] = None, description: Optional[str] = None,
+        settings: Optional[Dict[str, Any]] = None, metadata: Optional[Dict[str, Any]] = None,
     ) -> Optional[Project]:
-        """
-        Update a project.
-
-        Args:
-            project_id: Project ID
-            name: New name (optional)
-            description: New description (optional)
-            settings: New settings (merged with existing)
-
-        Returns:
-            Updated Project or None if not found
-        """
-        if not self.db or not self.db._engine:
-            return None
-
-        # Check for name conflict
-        if name:
-            existing = await self.get_project_by_name(name)
-            if existing and existing.id != project_id:
-                raise ProjectExistsError(name)
-
-        from sqlalchemy import text
-
-        updates = []
-        params = {"id": project_id, "updated_at": datetime.utcnow()}
-
-        if name is not None:
-            updates.append("name = :name")
-            params["name"] = name
-
-        if description is not None:
-            updates.append("description = :description")
-            params["description"] = description
-
-        if settings is not None:
-            updates.append("settings = settings || :settings")
-            params["settings"] = json.dumps(settings)
-
-        if not updates:
-            return await self.get_project(project_id)
-
-        updates.append("updated_at = :updated_at")
-
+        params = {
+            "tenant": self._tenant(), "id": project_id, "name": name, "description": description,
+            "settings": json.dumps(settings or {}), "archiving": (settings or {}).get("status") == "archived",
+            "metadata": json.dumps(metadata) if metadata is not None else None,
+        }
         try:
-            with self.db._engine.connect() as conn:
-                result = conn.execute(
-                    text(f"""
-                        UPDATE {self.SCHEMA}.projects
-                        SET {", ".join(updates)}
-                        WHERE id = :id
-                    """),
-                    params,
-                )
-                conn.commit()
-
-                if result.rowcount == 0:
-                    return None
-
-            return await self.get_project(project_id)
-
-        except Exception as e:
-            if "unique" in str(e).lower():
-                raise ProjectExistsError(name)
-            logger.error(f"Failed to update project {project_id}: {e}")
-            return None
+            with self.db._engine.begin() as conn:
+                conn.execute(text("""
+                    UPDATE arkham_frame.projects
+                    SET name=coalesce(:name, name), description=coalesce(:description, description),
+                        settings=settings || CAST(:settings AS jsonb),
+                        metadata=coalesce(CAST(:metadata AS jsonb), metadata),
+                        selected=selected AND NOT :archiving, updated_at=CURRENT_TIMESTAMP
+                    WHERE tenant_id=:tenant AND id=:id
+                """), params)
+        except IntegrityError as error:
+            if error.orig.pgcode == "23505":
+                raise ProjectExistsError(name) from error
+            raise
+        return await self.get_project(project_id)
 
     async def delete_project(self, project_id: str, cascade: bool = False) -> bool:
-        """
-        Delete a project.
-
-        Args:
-            project_id: Project ID
-            cascade: If True, delete all associated documents
-
-        Returns:
-            True if deleted, False if not found
-        """
-        if not self.db or not self.db._engine:
-            return False
-
-        project = await self.get_project(project_id)
-        if not project:
-            return False
-
-        from sqlalchemy import text
-
-        try:
-            with self.db._engine.connect() as conn:
-                if cascade:
-                    # Delete associated documents
-                    conn.execute(
-                        text(f"DELETE FROM {self.SCHEMA}.documents WHERE project_id = :project_id"),
-                        {"project_id": project_id},
-                    )
-
-                # Delete project
-                result = conn.execute(
-                    text(f"DELETE FROM {self.SCHEMA}.projects WHERE id = :id"),
-                    {"id": project_id},
-                )
-                conn.commit()
-
-                if result.rowcount == 0:
-                    return False
-
-            logger.info(f"Deleted project: {project.name} ({project_id})")
-            return True
-
-        except Exception as e:
-            logger.error(f"Failed to delete project {project_id}: {e}")
-            return False
+        params = {"tenant": self._tenant(), "id": project_id}
+        with self.db._engine.begin() as conn:
+            deleted = conn.execute(text("""
+                DELETE FROM arkham_frame.projects WHERE tenant_id=:tenant AND id=:id
+            """), params)
+            if not deleted.rowcount:
+                return False
+            action = "DELETE FROM arkham_frame.documents" if cascade else "UPDATE arkham_frame.documents SET project_id=NULL"
+            conn.execute(text(action + " WHERE tenant_id=:tenant AND project_id=:id"), params)
+        return True
 
     # =========================================================================
     # Project Settings
@@ -571,6 +471,8 @@ class ProjectService:
 
         from sqlalchemy import text
 
+        if not await self.get_project(project_id):
+            raise ProjectNotFoundError(project_id)
         stats = ProjectStats()
 
         try:
@@ -580,10 +482,10 @@ class ProjectService:
                     text(f"""
                         SELECT status, COUNT(*) as count, SUM(file_size) as size, SUM(page_count) as pages
                         FROM {self.SCHEMA}.documents
-                        WHERE project_id = :project_id
+                        WHERE project_id = :project_id AND tenant_id=:tenant
                         GROUP BY status
                     """),
-                    {"project_id": project_id},
+                    {"project_id": project_id, "tenant": self._tenant()},
                 )
 
                 for row in result.fetchall():
@@ -596,10 +498,10 @@ class ProjectService:
                     stats.storage_bytes += size
                     stats.total_pages += pages
 
-                    if status == "completed":
-                        stats.completed_documents = count
-                    elif status == "pending":
-                        stats.pending_documents = count
+                    if status in ("processed", "parsed", "embedded", "completed"):
+                        stats.completed_documents += count
+                    elif status in ("pending", "uploaded", "processing"):
+                        stats.pending_documents += count
                     elif status == "failed":
                         stats.failed_documents = count
 
@@ -608,28 +510,25 @@ class ProjectService:
                     text(f"""
                         SELECT COUNT(*) FROM {self.SCHEMA}.chunks c
                         JOIN {self.SCHEMA}.documents d ON c.document_id = d.id
-                        WHERE d.project_id = :project_id
+                        WHERE d.project_id = :project_id AND d.tenant_id=:tenant
                     """),
-                    {"project_id": project_id},
+                    {"project_id": project_id, "tenant": self._tenant()},
                 )
                 stats.total_chunks = result.scalar() or 0
 
-                # Entity count (if entities table exists)
-                try:
+                if conn.execute(text("SELECT to_regclass('arkham_frame.entities')")).scalar():
                     result = conn.execute(
                         text(f"""
                             SELECT COUNT(*) FROM {self.SCHEMA}.entities e
                             JOIN {self.SCHEMA}.documents d ON e.document_id = d.id
-                            WHERE d.project_id = :project_id
+                            WHERE d.project_id = :project_id AND d.tenant_id=:tenant
                         """),
-                        {"project_id": project_id},
+                        {"project_id": project_id, "tenant": self._tenant()},
                     )
                     stats.entity_count = result.scalar() or 0
-                except Exception:
-                    pass  # Entities table might not exist yet
 
         except Exception as e:
-            logger.error(f"Failed to get project stats: {e}")
+            raise ProjectError("Cannot load project statistics") from e
 
         return stats
 
@@ -647,7 +546,7 @@ class ProjectService:
         try:
             with self.db._engine.connect() as conn:
                 result = conn.execute(
-                    text(f"SELECT COUNT(*) FROM {self.SCHEMA}.projects"),
+                    text(f"SELECT COUNT(*) FROM {self.SCHEMA}.projects WHERE tenant_id=:tenant"), {"tenant": self._tenant()},
                 )
                 return result.scalar() or 0
 
@@ -735,4 +634,6 @@ class ProjectService:
             updated_at=row.get("updated_at", datetime.utcnow()),
             settings=settings,
             metadata=metadata,
+            document_count=row["document_count"],
+            member_count=row["member_count"],
         )

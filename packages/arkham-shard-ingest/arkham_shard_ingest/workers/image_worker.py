@@ -227,9 +227,16 @@ class ImageWorker(BaseWorker):
             Result dict with processed image
         """
         def _process():
-            from PIL import Image, ImageEnhance
-            import numpy as np
-            import cv2
+            from PIL import Image, ImageOps
+            try:
+                import numpy as np
+                import cv2
+            except ImportError:
+                # The standard offline image includes Pillow and Tesseract.
+                # OpenCV enhancements are optional.
+                return ImageOps.autocontrast(ImageOps.exif_transpose(img).convert("L")), [
+                    "grayscale", "autocontrast"
+                ]
 
             logger.info(f"Job {job_id}: Starting preprocessing pipeline")
             operations_applied = []

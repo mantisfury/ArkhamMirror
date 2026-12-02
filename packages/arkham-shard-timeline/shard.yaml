@@ -35,7 +35,7 @@ events:
     - timeline.conflict.detected
     - timeline.entity_timeline.built
   subscribes:
-    - document.document.indexed
+    - parse.document.completed
     - document.document.deleted
     - entity.entity.created
 

@@ -1,5 +1,6 @@
 """Timeline Shard API endpoints."""
 
+import json
 import logging
 import time
 from typing import Annotated, Any, Optional, TYPE_CHECKING
@@ -161,7 +162,7 @@ async def health_check(request: Request):
     # Count total events
     if shard.database_service:
         result = await shard.database_service.fetch_one(
-            "SELECT COUNT(*) as count FROM arkham_timeline_events"
+            "SELECT COUNT(*) as count FROM arkham_timeline_events WHERE tenant_id = :tenant", {"tenant": str(shard.get_tenant_id())}
         )
         event_count = result["count"] if result else 0
     else:
@@ -182,7 +183,7 @@ async def get_event_count(request: Request):
 
     if shard.database_service:
         result = await shard.database_service.fetch_one(
-            "SELECT COUNT(*) as count FROM arkham_timeline_events"
+            "SELECT COUNT(*) as count FROM arkham_timeline_events WHERE tenant_id = :tenant", {"tenant": str(shard.get_tenant_id())}
         )
         count = result["count"] if result else 0
     else:
@@ -206,8 +207,8 @@ async def list_all_events(
         raise HTTPException(status_code=503, detail="Database service not available")
 
     # Build query
-    query = "SELECT * FROM arkham_timeline_events WHERE 1=1"
-    params = {}
+    query = "SELECT * FROM arkham_timeline_events WHERE tenant_id = :tenant"
+    params = {"tenant": str(shard.get_tenant_id())}
 
     if start_date:
         query += " AND date_start >= :start_date"
@@ -233,7 +234,7 @@ async def list_all_events(
 
 
 @router.post("/extract", response_model=ExtractionResponse)
-async def extract_timeline(request: ExtractionRequest):
+async def extract_timeline(http_request: Request, request: ExtractionRequest):
     """
     Extract timeline events from text or document.
 
@@ -249,17 +250,20 @@ async def extract_timeline(request: ExtractionRequest):
         text = request.text
         doc_id = "adhoc"
     elif request.document_id:
-        if not _documents_service:
-            raise HTTPException(status_code=503, detail="Documents service not available")
-
-        # Get document text
-        try:
-            doc = await _documents_service.get_document(request.document_id)
-            text = doc.get("text", "")
-            doc_id = request.document_id
-        except Exception as e:
-            logger.error(f"Failed to get document: {e}", exc_info=True)
-            raise HTTPException(status_code=404, detail=f"Document not found: {request.document_id}")
+        shard = get_shard(http_request)
+        if not shard.database_service:
+            raise HTTPException(status_code=503, detail="Database service not available")
+        rows = await shard.database_service.fetch_all(
+            """SELECT c.text FROM arkham_frame.chunks c
+               JOIN arkham_frame.documents d ON d.id = c.document_id
+               WHERE d.tenant_id = :tenant AND d.id = :doc
+               ORDER BY c.chunk_index""",
+            {"tenant": str(shard.get_tenant_id()), "doc": request.document_id},
+        )
+        if not rows:
+            raise HTTPException(status_code=404, detail="No parsed document text available")
+        text = " ".join(row["text"] for row in rows if row["text"])
+        doc_id = request.document_id
     else:
         raise HTTPException(status_code=400, detail="Either 'text' or 'document_id' required")
 
@@ -358,12 +362,13 @@ async def list_documents(
             SELECT d.id, d.filename, d.created_at,
                    COUNT(te.id) as event_count
             FROM arkham_frame.documents d
-            LEFT JOIN arkham_timeline_events te ON d.id = te.document_id
+            LEFT JOIN arkham_timeline_events te ON d.id = te.document_id AND d.tenant_id = te.tenant_id
+            WHERE d.tenant_id = :tenant
             GROUP BY d.id, d.filename, d.created_at
             ORDER BY d.created_at DESC
             LIMIT :limit OFFSET :offset
             """,
-            {"limit": limit, "offset": offset}
+            {"tenant": str(shard.get_tenant_id()), "limit": limit, "offset": offset}
         )
 
         documents = [
@@ -412,8 +417,8 @@ async def get_events_in_range(
     event_type_list = event_types.split(",") if event_types else None
 
     # Build parameterized query
-    query = "SELECT * FROM arkham_timeline_events WHERE date_start >= :start_date AND date_start <= :end_date"
-    params = {"start_date": start_date, "end_date": end_date}
+    query = "SELECT * FROM arkham_timeline_events WHERE tenant_id = :tenant AND date_start >= :start_date AND date_start <= :end_date"
+    params = {"tenant": str(shard.get_tenant_id()), "start_date": start_date, "end_date": end_date}
 
     if doc_id_list:
         query += " AND document_id = ANY(:doc_ids)"
@@ -469,8 +474,8 @@ async def get_timeline_stats(
         raise HTTPException(status_code=503, detail="Database service not available")
 
     # Build parameterized query
-    query = "SELECT * FROM arkham_timeline_events WHERE 1=1"
-    params = {}
+    query = "SELECT * FROM arkham_timeline_events WHERE tenant_id = :tenant"
+    params = {"tenant": str(shard.get_tenant_id())}
 
     if document_ids:
         doc_id_list = document_ids.split(",")
@@ -525,7 +530,7 @@ async def get_timeline_stats(
     conflicts_count = 0
     try:
         conflict_result = await shard.database_service.fetch_one(
-            "SELECT COUNT(*) as count FROM arkham_timeline_conflicts"
+            "SELECT COUNT(*) as count FROM arkham_timeline_conflicts WHERE tenant_id = :tenant", {"tenant": str(shard.get_tenant_id())}
         )
         conflicts_count = conflict_result["count"] if conflict_result else 0
     except Exception:
@@ -562,8 +567,8 @@ async def get_document_timeline(
         raise HTTPException(status_code=503, detail="Database service not available")
 
     # Build parameterized query
-    query = "SELECT * FROM arkham_timeline_events WHERE document_id = :document_id"
-    params = {"document_id": document_id}
+    query = "SELECT * FROM arkham_timeline_events WHERE tenant_id = :tenant AND document_id = :document_id"
+    params = {"tenant": str(shard.get_tenant_id()), "document_id": document_id}
 
     if start_date:
         query += " AND date_start >= :start_date"
@@ -782,8 +787,8 @@ async def get_entity_timeline(
         raise HTTPException(status_code=503, detail="Database service not available")
 
     # Query events mentioning this entity (using JSONB containment)
-    query = "SELECT * FROM arkham_timeline_events WHERE entities::jsonb @> :entity_array::jsonb"
-    params = {"entity_array": f'["{entity_id}"]'}
+    query = "SELECT * FROM arkham_timeline_events WHERE tenant_id = :tenant AND entities::jsonb @> CAST(:entity_array AS JSONB)"
+    params = {"tenant": str(shard.get_tenant_id()), "entity_array": json.dumps([entity_id])}
 
     if start_date:
         query += " AND date_start >= :start_date"
@@ -835,8 +840,8 @@ async def delete_event(request: Request, event_id: str):
 
     try:
         result = await shard.database_service.execute(
-            "DELETE FROM arkham_timeline_events WHERE id = :event_id",
-            {"event_id": event_id}
+            "DELETE FROM arkham_timeline_events WHERE tenant_id = :tenant AND id = :event_id",
+            {"tenant": str(shard.get_tenant_id()), "event_id": event_id}
         )
         deleted = result.rowcount if hasattr(result, 'rowcount') else 1
 
@@ -872,8 +877,8 @@ async def delete_document_events(request: Request, document_id: str):
     try:
         # First count how many will be deleted
         count_result = await shard.database_service.fetch_one(
-            "SELECT COUNT(*) as count FROM arkham_timeline_events WHERE document_id = :doc_id",
-            {"doc_id": document_id}
+            "SELECT COUNT(*) as count FROM arkham_timeline_events WHERE tenant_id = :tenant AND document_id = :doc_id",
+            {"tenant": str(shard.get_tenant_id()), "doc_id": document_id}
         )
         count = count_result["count"] if count_result else 0
 
@@ -882,8 +887,8 @@ async def delete_document_events(request: Request, document_id: str):
 
         # Delete all events for this document
         await shard.database_service.execute(
-            "DELETE FROM arkham_timeline_events WHERE document_id = :doc_id",
-            {"doc_id": document_id}
+            "DELETE FROM arkham_timeline_events WHERE tenant_id = :tenant AND document_id = :doc_id",
+            {"tenant": str(shard.get_tenant_id()), "doc_id": document_id}
         )
 
         # Emit event
@@ -922,7 +927,7 @@ async def delete_all_events(
     try:
         # Count events first
         count_result = await shard.database_service.fetch_one(
-            "SELECT COUNT(*) as count FROM arkham_timeline_events"
+            "SELECT COUNT(*) as count FROM arkham_timeline_events WHERE tenant_id = :tenant", {"tenant": str(shard.get_tenant_id())}
         )
         count = count_result["count"] if count_result else 0
 
@@ -930,7 +935,7 @@ async def delete_all_events(
             return DeleteResponse(deleted=0, message="No events to delete")
 
         # Delete all events
-        await shard.database_service.execute("DELETE FROM arkham_timeline_events")
+        await shard.database_service.execute("DELETE FROM arkham_timeline_events WHERE tenant_id = :tenant", {"tenant": str(shard.get_tenant_id())})
 
         # Emit event
         if _event_bus:
@@ -1046,7 +1051,7 @@ async def list_entities_with_events(
                     jsonb_array_elements_text(entities) as entity_id,
                     COUNT(*) as event_count
                 FROM arkham_timeline_events
-                WHERE jsonb_array_length(entities) > 0
+                WHERE tenant_id = :tenant AND jsonb_array_length(entities) > 0
                 GROUP BY jsonb_array_elements_text(entities)
                 HAVING COUNT(*) >= :min_events
             )
@@ -1057,10 +1062,11 @@ async def list_entities_with_events(
                 COALESCE(ec.event_count, 0) as event_count
             FROM arkham_entities e
             INNER JOIN entity_counts ec ON e.id = ec.entity_id
+            WHERE e.tenant_id = :tenant
             ORDER BY ec.event_count DESC, e.name
             LIMIT :limit OFFSET :offset
             """,
-            {"limit": limit, "offset": offset, "min_events": min_events}
+            {"tenant": str(shard.get_tenant_id()), "limit": limit, "offset": offset, "min_events": min_events}
         )
 
         entities = [
@@ -1122,15 +1128,15 @@ async def update_event(
     try:
         # Check if event exists
         existing = await shard.database_service.fetch_one(
-            "SELECT id FROM arkham_timeline_events WHERE id = :event_id",
-            {"event_id": event_id}
+            "SELECT id FROM arkham_timeline_events WHERE tenant_id = :tenant AND id = :event_id",
+            {"tenant": str(shard.get_tenant_id()), "event_id": event_id}
         )
         if not existing:
             raise HTTPException(status_code=404, detail=f"Event not found: {event_id}")
 
         # Build update query dynamically
         updates = []
-        params = {"event_id": event_id}
+        params = {"tenant": str(shard.get_tenant_id()), "event_id": event_id}
 
         if update.text is not None:
             updates.append("text = :text")
@@ -1164,7 +1170,7 @@ async def update_event(
                 message="No fields to update"
             )
 
-        query = f"UPDATE arkham_timeline_events SET {', '.join(updates)} WHERE id = :event_id"
+        query = f"UPDATE arkham_timeline_events SET {', '.join(updates)} WHERE tenant_id = :tenant AND id = :event_id"
         await shard.database_service.execute(query, params)
 
         # Emit event
@@ -1226,8 +1232,8 @@ async def add_event_note(
     try:
         # Check if event exists
         existing = await shard.database_service.fetch_one(
-            "SELECT id FROM arkham_timeline_events WHERE id = :event_id",
-            {"event_id": event_id}
+            "SELECT id FROM arkham_timeline_events WHERE tenant_id = :tenant AND id = :event_id",
+            {"tenant": str(shard.get_tenant_id()), "event_id": event_id}
         )
         if not existing:
             raise HTTPException(status_code=404, detail=f"Event not found: {event_id}")
@@ -1240,10 +1246,11 @@ async def add_event_note(
 
         await shard.database_service.execute(
             """
-            INSERT INTO arkham_timeline_annotations (id, event_id, note, author, created_at, updated_at)
-            VALUES (:id, :event_id, :note, :author, :created_at, :updated_at)
+            INSERT INTO arkham_timeline_annotations (tenant_id, id, event_id, note, author, created_at, updated_at)
+            VALUES (:tenant, :id, :event_id, :note, :author, :created_at, :updated_at)
             """,
             {
+                "tenant": str(shard.get_tenant_id()),
                 "id": note_id,
                 "event_id": event_id,
                 "note": note_request.note,
@@ -1294,10 +1301,10 @@ async def get_event_notes(
             """
             SELECT id, event_id, note, author, created_at
             FROM arkham_timeline_annotations
-            WHERE event_id = :event_id
+            WHERE tenant_id = :tenant AND event_id = :event_id
             ORDER BY created_at DESC
             """,
-            {"event_id": event_id}
+            {"tenant": str(shard.get_tenant_id()), "event_id": event_id}
         )
 
         notes = [
@@ -1334,8 +1341,8 @@ async def delete_event_note(
 
     try:
         result = await shard.database_service.execute(
-            "DELETE FROM arkham_timeline_annotations WHERE id = :note_id AND event_id = :event_id",
-            {"note_id": note_id, "event_id": event_id}
+            "DELETE FROM arkham_timeline_annotations WHERE tenant_id = :tenant AND id = :note_id AND event_id = :event_id",
+            {"tenant": str(shard.get_tenant_id()), "note_id": note_id, "event_id": event_id}
         )
 
         deleted = result.rowcount if hasattr(result, 'rowcount') else 1
@@ -1390,8 +1397,8 @@ async def get_timeline_gaps(
 
     try:
         # Build query
-        query = "SELECT * FROM arkham_timeline_events WHERE 1=1"
-        params = {}
+        query = "SELECT * FROM arkham_timeline_events WHERE tenant_id = :tenant"
+        params = {"tenant": str(shard.get_tenant_id())}
 
         if start_date:
             query += " AND date_start >= :start_date"
@@ -1511,7 +1518,7 @@ async def analyze_conflicts(
     try:
         # Get all events
         rows = await shard.database_service.fetch_all(
-            "SELECT * FROM arkham_timeline_events ORDER BY date_start"
+            "SELECT * FROM arkham_timeline_events WHERE tenant_id = :tenant ORDER BY date_start", {"tenant": str(shard.get_tenant_id())}
         )
         events = [shard._row_to_event(row) for row in rows]
 
@@ -1608,9 +1615,10 @@ async def merge_events(
         # Fetch all events to merge
         placeholders = ", ".join([f":id{i}" for i in range(len(merge_request.event_ids))])
         params = {f"id{i}": eid for i, eid in enumerate(merge_request.event_ids)}
+        params["tenant"] = str(shard.get_tenant_id())
 
         rows = await shard.database_service.fetch_all(
-            f"SELECT * FROM arkham_timeline_events WHERE id IN ({placeholders})",
+            f"SELECT * FROM arkham_timeline_events WHERE tenant_id = :tenant AND id IN ({placeholders})",
             params
         )
 
@@ -1659,9 +1667,10 @@ async def merge_events(
             """
             UPDATE arkham_timeline_events
             SET text = :text, entities = :entities
-            WHERE id = :event_id
+            WHERE tenant_id = :tenant AND id = :event_id
             """,
             {
+                "tenant": str(shard.get_tenant_id()),
                 "event_id": keep_id,
                 "text": combined_text,
                 "entities": json.dumps(list(all_entities)),
@@ -1672,8 +1681,8 @@ async def merge_events(
         deleted_ids = [ev["id"] for ev in merge_events_list]
         for eid in deleted_ids:
             await shard.database_service.execute(
-                "DELETE FROM arkham_timeline_events WHERE id = :event_id",
-                {"event_id": eid}
+                "DELETE FROM arkham_timeline_events WHERE tenant_id = :tenant AND id = :event_id",
+                {"tenant": str(shard.get_tenant_id()), "event_id": eid}
             )
 
         # Emit event

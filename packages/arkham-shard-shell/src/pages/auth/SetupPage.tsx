@@ -80,8 +80,8 @@ export function SetupPage() {
       setError('Please enter a valid email address');
       return false;
     }
-    if (data.admin_password.length < 8) {
-      setError('Password must be at least 8 characters');
+    if (Array.from(data.admin_password).length < 12) {
+      setError('Password must be at least 12 characters');
       return false;
     }
     if (data.admin_password !== data.admin_password_confirm) {
@@ -320,9 +320,9 @@ export function SetupPage() {
                 type="password"
                 value={data.admin_password}
                 onChange={(e) => updateData('admin_password', e.target.value)}
-                placeholder="At least 8 characters"
+                placeholder="At least 12 characters"
                 required
-                minLength={8}
+                minLength={12}
                 autoComplete="new-password"
               />
             </div>

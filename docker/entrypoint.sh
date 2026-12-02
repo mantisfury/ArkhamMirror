@@ -90,4 +90,6 @@ echo ""
 exec python -m uvicorn arkham_frame.main:app \
     --host 0.0.0.0 \
     --port 8100 \
+    --no-proxy-headers \
+    --no-access-log \
     --log-level info

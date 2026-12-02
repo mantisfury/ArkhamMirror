@@ -1,7 +1,7 @@
 /**
  * GeoMapView - Interactive geographic visualization
  *
- * Uses MapLibre GL for full zoom/pan capabilities with OpenStreetMap tiles.
+ * Uses MapLibre GL for full zoom/pan capabilities with bundled land outlines.
  * Falls back to SVG-based view if MapLibre fails to load (air-gapped mode).
  */
 
@@ -21,40 +21,22 @@ interface GeoMapViewProps {
   entityColors: Record<string, string>;
 }
 
-// Dark mode style using CartoDB dark tiles (free, no API key required)
+// Natural Earth public domain, 1:110m land at ca96624a56bd078437bca8184e78163e5039ad19.
+const WORLD_MAP_URL = '/maps/land-110m.geojson';
+
 const MAP_STYLE = {
   version: 8 as const,
   sources: {
-    carto: {
-      type: 'raster' as const,
-      tiles: [
-        'https://a.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png',
-        'https://b.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png',
-        'https://c.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}.png',
-      ],
-      tileSize: 256,
-      attribution:
-        '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> &copy; <a href="https://carto.com/attributions">CARTO</a>',
-    },
+    land: { type: 'geojson' as const, data: WORLD_MAP_URL },
   },
   layers: [
+    { id: 'water', type: 'background' as const, paint: { 'background-color': '#101827' } },
     {
-      id: 'carto-dark',
-      type: 'raster' as const,
-      source: 'carto',
-      minzoom: 0,
-      maxzoom: 19,
+      id: 'land', type: 'fill' as const, source: 'land',
+      paint: { 'fill-color': '#293848', 'fill-outline-color': '#526677' },
     },
   ],
 };
-
-// ============================================================================
-// SVG Fallback for Air-Gapped Mode
-// ============================================================================
-
-// Natural Earth public domain, 1:110m land at ca96624a56bd078437bca8184e78163e5039ad19.
-const WORLD_MAP_URL =
-  '/maps/land-110m.geojson';
 
 const MAP_BOUNDS = {
   minLat: -60,
@@ -395,7 +377,7 @@ export default function GeoMapView({
 
   const [mapRef, setMapRef] = useState<MapRef | null>(null);
   const [popupInfo, setPopupInfo] = useState<GeoNode | null>(null);
-  const [onlineTiles, setOnlineTiles] = useState(false);
+  const [interactiveMap, setInteractiveMap] = useState(false);
   const [mapError, setMapError] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -507,11 +489,11 @@ export default function GeoMapView({
   }, [mapRef, validNodes]);
 
   // If map fails to load (air-gapped), show SVG fallback
-  if (mapError || !onlineTiles) {
+  if (mapError || !interactiveMap) {
     return (
       <div style={{ height: '100%', position: 'relative' }}>
-      {!onlineTiles && <button type="button" onClick={() => setOnlineTiles(true)}>
-        Load detailed tiles from CARTO
+      {!interactiveMap && <button type="button" onClick={() => setInteractiveMap(true)}>
+        Open interactive local map
       </button>}
       <SvgFallbackMap
         data={data}

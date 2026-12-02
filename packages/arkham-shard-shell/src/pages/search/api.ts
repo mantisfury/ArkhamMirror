@@ -5,7 +5,7 @@ import { authenticatedFetch } from '../../utils/api';
  * API client for the Search shard backend.
  */
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import type {
   SearchRequest,
   SearchResponse,
@@ -246,7 +246,9 @@ export function useSearch(options: UseSearchOptions): UseSearchResult {
   // Serialize request to avoid infinite re-renders from object reference changes
   const requestJson = JSON.stringify(options.request || {});
 
+  const latest = useRef(0);
   const fetchData = useCallback(async () => {
+    const id = ++latest.current;
     if (!options.query || options.enabled === false) {
       setLoading(false);
       return;
@@ -261,12 +263,14 @@ export function useSearch(options: UseSearchOptions): UseSearchResult {
         query: options.query,
         ...request,
       });
+      if (latest.current !== id) return;
       setData(result);
       setError(null);
     } catch (err) {
+      if (latest.current !== id) return;
       setError(err instanceof Error ? err : new Error('Unknown error'));
     } finally {
-      setLoading(false);
+      if (latest.current === id) setLoading(false);
     }
   }, [options.query, requestJson, options.enabled]);
 

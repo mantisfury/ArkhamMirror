@@ -90,9 +90,9 @@ class TestClaimExtractionLLM:
     def detector_with_llm(self):
         """Create detector with mock LLM service."""
         mock_llm = MagicMock()
-        mock_llm.generate = AsyncMock(return_value={
-            "text": '[{"claim": "Test claim", "type": "fact"}]'
-        })
+        mock_llm.generate = AsyncMock(return_value=MagicMock(
+            text='[{"claim": "Test claim", "type": "fact"}]'
+        ))
         return ContradictionDetector(llm_service=mock_llm)
 
     @pytest.fixture

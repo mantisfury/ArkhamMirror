@@ -1,3 +1,4 @@
+import { useTeam } from '../team/api';
 /**
  * UsersPage - User management for tenant admins
  *
@@ -37,6 +38,7 @@ export function UsersPage() {
   const { toast } = useToast();
   const { user: currentUser, tenant } = useAuth();
   const confirm = useConfirm();
+  const { status: team } = useTeam();
 
   const [users, setUsers] = useState<TenantUser[]>([]);
   const [loading, setLoading] = useState(true);
@@ -131,7 +133,11 @@ export function UsersPage() {
     const action = user.is_active ? 'deactivate' : 'reactivate';
     const confirmed = await confirm({
       title: `${user.is_active ? 'Deactivate' : 'Reactivate'} User`,
-      message: `Are you sure you want to ${action} ${user.email}?`,
+      message: `Are you sure you want to ${action} ${user.email}?` + (team.enabled
+        ? user.is_active ? ' This removes team assignments, supervision and dependent delegations.'
+          : user.role === 'admin' ? ' This admin regains access to every active project.'
+          : ' Old assignments and delegations will not be restored.'
+        : ''),
       confirmLabel: user.is_active ? 'Deactivate' : 'Reactivate',
       variant: user.is_active ? 'danger' : 'default',
     });
@@ -147,7 +153,7 @@ export function UsersPage() {
     } catch (err) {
       toast.error(err instanceof Error ? err.message : `Failed to ${action} user`);
     }
-  }, [confirm, toast, fetchUsers]);
+  }, [confirm, toast, fetchUsers, team.enabled]);
 
   const handleDeleteUser = useCallback(async (user: TenantUser) => {
     const confirmed = await confirm({
@@ -207,7 +213,10 @@ export function UsersPage() {
           <div>
             <h1>User Management</h1>
             <p className="page-description">
-              Manage users in {tenant?.name || 'your organization'}
+              Manage users in {tenant?.name || 'your organization'}.
+              {team.enabled
+                ? ' Admins see every active case. Use Project teams to assign analysts and supervise viewers.'
+                : ' Other accounts share Templates, Letters, Reports and Packets according to role.'}
             </p>
           </div>
         </div>
@@ -297,7 +306,7 @@ export function UsersPage() {
                       {user.display_name || user.email.split('@')[0]}
                     </span>
                     <span className={`role-badge role-${user.role}`}>
-                      {ROLE_LABELS[user.role]}
+                      {user.is_superuser ? 'Owner' : ROLE_LABELS[user.role]}
                     </span>
                     {!user.is_active && (
                       <span className="status-badge inactive">Inactive</span>
@@ -328,7 +337,7 @@ export function UsersPage() {
                     <Icon name="Edit2" size={16} />
                   </button>
 
-                  {user.id !== currentUser?.id && (
+                  {user.id !== currentUser?.id && !user.is_superuser && (
                     <>
                       <button
                         className="icon-btn"

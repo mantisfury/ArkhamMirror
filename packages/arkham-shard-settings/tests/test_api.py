@@ -5,30 +5,22 @@ from fastapi.testclient import TestClient
 from fastapi import FastAPI
 from unittest.mock import MagicMock
 
-from arkham_shard_settings.api import router, init_api
+from arkham_shard_settings.api import require_local_installation_owner, router
+from arkham_shard_settings.shard import SettingsShard
 
 
 @pytest.fixture
-def mock_services():
-    """Create mock services for API testing."""
-    return {
-        "db": MagicMock(),
-        "event_bus": MagicMock(),
-        "storage": MagicMock(),
-    }
-
-
-@pytest.fixture
-def app(mock_services):
-    """Create a test FastAPI app with the router."""
-    init_api(
-        db=mock_services["db"],
-        event_bus=mock_services["event_bus"],
-        storage=mock_services["storage"],
-    )
-
+def app(mock_frame):
     app = FastAPI()
+    app.dependency_overrides[require_local_installation_owner] = lambda: None
     app.include_router(router)
+    shard = SettingsShard()
+    shard._frame = mock_frame
+    mock_frame.config.configured_llm_endpoint = ""
+    shard._db = mock_frame.db
+    shard._event_bus = mock_frame.events
+    shard._storage = mock_frame.storage
+    app.state.settings_shard = shard
     return app
 
 
@@ -50,25 +42,11 @@ class TestHealthEndpoint:
         assert data["status"] == "healthy"
         assert data["shard"] == "settings"
         assert data["version"] == "0.1.0"
-        assert data["storage_available"] is True
+        assert data["settings_count"] == 1
 
-    def test_health_without_storage(self):
-        """Test health endpoint without storage."""
-        init_api(
-            db=MagicMock(),
-            event_bus=MagicMock(),
-            storage=None,
-        )
-
-        app = FastAPI()
-        app.include_router(router)
-        client = TestClient(app)
-
-        response = client.get("/api/settings/health")
-
-        assert response.status_code == 200
-        data = response.json()
-        assert data["storage_available"] is False
+    def test_health_without_shard(self, app, client):
+        del app.state.settings_shard
+        assert client.get("/api/settings/health").status_code == 503
 
 
 class TestCountEndpoint:
@@ -94,7 +72,7 @@ class TestListSettingsEndpoint:
         assert response.status_code == 200
         data = response.json()
         assert isinstance(data, list)
-        assert data == []
+        assert data[0]["key"] == "appearance.theme"
 
     def test_list_settings_with_category(self, client):
         """Test list settings with category filter."""
@@ -117,7 +95,7 @@ class TestGetSettingEndpoint:
 
     def test_get_setting_not_found(self, client):
         """Test get setting returns 404."""
-        response = client.get("/api/settings/appearance.theme")
+        response = client.get("/api/settings/appearance.missing")
 
         assert response.status_code == 404
         data = response.json()
@@ -135,7 +113,7 @@ class TestUpdateSettingEndpoint:
     def test_update_setting_not_found(self, client):
         """Test update setting returns 404."""
         response = client.put(
-            "/api/settings/appearance.theme",
+            "/api/settings/appearance.missing",
             json={"value": "dark"},
         )
 
@@ -147,7 +125,7 @@ class TestResetSettingEndpoint:
 
     def test_reset_setting_not_found(self, client):
         """Test reset setting returns 404."""
-        response = client.delete("/api/settings/appearance.theme")
+        response = client.delete("/api/settings/appearance.missing")
         assert response.status_code == 404
 
 
@@ -166,14 +144,14 @@ class TestCategoryEndpoints:
         """Test bulk update category settings."""
         response = client.put(
             "/api/settings/category/appearance",
-            json={"settings": {"theme": "dark", "font_size": 14}},
+            json={"settings": {"appearance.theme": "dark"}},
         )
 
         assert response.status_code == 200
         data = response.json()
         assert data["success"] is True
         assert data["category"] == "appearance"
-        assert data["updated_count"] == 2
+        assert data["updated_count"] == 1
 
 
 class TestProfileEndpoints:
@@ -194,7 +172,7 @@ class TestProfileEndpoints:
             json={
                 "name": "Test Profile",
                 "description": "A test profile",
-                "settings": {"theme": "dark"},
+                "settings": {"appearance.theme": "dark"},
             },
         )
 
@@ -241,19 +219,13 @@ class TestProfileEndpoints:
         """Test delete profile."""
         response = client.delete("/api/settings/profiles/profile-1")
 
-        assert response.status_code == 200
-        data = response.json()
-        assert data["deleted"] is True
-        assert data["profile_id"] == "profile-1"
+        assert response.status_code == 404
 
     def test_apply_profile(self, client):
         """Test apply profile."""
         response = client.post("/api/settings/profiles/profile-1/apply")
 
-        assert response.status_code == 200
-        data = response.json()
-        assert data["success"] is True
-        assert data["profile_id"] == "profile-1"
+        assert response.status_code == 404
 
 
 class TestShardSettingsEndpoints:
@@ -284,10 +256,7 @@ class TestShardSettingsEndpoints:
         """Test reset shard settings."""
         response = client.delete("/api/settings/shards/search")
 
-        assert response.status_code == 200
-        data = response.json()
-        assert data["reset"] is True
-        assert data["shard_name"] == "search"
+        assert response.status_code == 404
 
 
 class TestBackupEndpoints:
@@ -316,25 +285,11 @@ class TestBackupEndpoints:
         assert "Test Backup" in data["name"]
         assert "id" in data
 
-    def test_create_backup_without_storage(self):
-        """Test create backup fails without storage."""
-        init_api(
-            db=MagicMock(),
-            event_bus=MagicMock(),
-            storage=None,
-        )
-
-        app = FastAPI()
-        app.include_router(router)
-        client = TestClient(app)
-
-        response = client.post(
-            "/api/settings/backup",
-            json={"name": "Test"},
-        )
-
-        assert response.status_code == 503
-        assert "Storage service not available" in response.json()["detail"]
+    def test_create_backup_without_storage(self, app, client):
+        app.state.settings_shard._storage = None
+        response = client.post("/api/settings/backup", json={"name": "Test"})
+        assert response.status_code == 201
+        assert response.json()["settings_count"] == 1
 
     def test_get_backup_not_found(self, client):
         """Test get backup returns 404."""
@@ -345,18 +300,13 @@ class TestBackupEndpoints:
         """Test restore backup."""
         response = client.post("/api/settings/restore/backup-1")
 
-        assert response.status_code == 200
-        data = response.json()
-        assert data["success"] is True
-        assert data["backup_id"] == "backup-1"
+        assert response.status_code == 404
 
     def test_delete_backup(self, client):
         """Test delete backup."""
         response = client.delete("/api/settings/backups/backup-1")
 
-        assert response.status_code == 200
-        data = response.json()
-        assert data["deleted"] is True
+        assert response.status_code == 404
 
 
 class TestExportImportEndpoints:
@@ -394,7 +344,7 @@ class TestExportImportEndpoints:
             "/api/settings/import",
             json={
                 "version": "1.0",
-                "settings": {"theme": "dark"},
+                "settings": {"appearance.theme": "dark"},
             },
         )
 
@@ -420,8 +370,8 @@ class TestValidationEndpoint:
     def test_validate_setting(self, client):
         """Test validate setting."""
         response = client.post(
-            "/api/settings/validate?key=theme",
-            json="dark",
+            "/api/settings/validate",
+            json={"key": "appearance.theme", "value": "dark"},
         )
 
         assert response.status_code == 200

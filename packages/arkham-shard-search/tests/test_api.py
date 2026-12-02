@@ -72,6 +72,7 @@ def client(
     init_api(
         semantic_engine=mock_semantic_engine,
         keyword_engine=mock_keyword_engine,
+        regex_engine=MagicMock(search=AsyncMock(return_value=[])),
         hybrid_engine=mock_hybrid_engine,
         filter_optimizer=mock_filter_optimizer,
         event_bus=mock_event_bus,
@@ -245,6 +246,7 @@ class TestSearchNotInitialized:
         init_api(
             semantic_engine=None,
             keyword_engine=None,
+            regex_engine=None,
             hybrid_engine=None,
             filter_optimizer=None,
             event_bus=None,
@@ -334,6 +336,7 @@ class TestSuggestNotInitialized:
         init_api(
             semantic_engine=MagicMock(),
             keyword_engine=None,
+            regex_engine=None,
             hybrid_engine=MagicMock(),
             filter_optimizer=MagicMock(),
             event_bus=MagicMock(),
@@ -394,6 +397,7 @@ class TestSimilarNotInitialized:
         init_api(
             semantic_engine=None,
             keyword_engine=MagicMock(),
+            regex_engine=MagicMock(),
             hybrid_engine=MagicMock(),
             filter_optimizer=MagicMock(),
             event_bus=MagicMock(),
@@ -440,6 +444,7 @@ class TestFiltersNotInitialized:
         init_api(
             semantic_engine=MagicMock(),
             keyword_engine=MagicMock(),
+            regex_engine=MagicMock(),
             hybrid_engine=MagicMock(),
             filter_optimizer=None,
             event_bus=MagicMock(),
@@ -468,6 +473,7 @@ class TestSearchErrorHandling:
         init_api(
             semantic_engine=mock_semantic_engine,
             keyword_engine=mock_keyword_engine,
+        regex_engine=MagicMock(search=AsyncMock(return_value=[])),
             hybrid_engine=mock_hybrid_engine,
             filter_optimizer=mock_filter_optimizer,
             event_bus=mock_event_bus,
@@ -495,6 +501,7 @@ class TestSearchErrorHandling:
         init_api(
             semantic_engine=mock_semantic_engine,
             keyword_engine=mock_keyword_engine,
+        regex_engine=MagicMock(search=AsyncMock(return_value=[])),
             hybrid_engine=mock_hybrid_engine,
             filter_optimizer=mock_filter_optimizer,
             event_bus=mock_event_bus,
@@ -519,6 +526,7 @@ class TestSearchErrorHandling:
         init_api(
             semantic_engine=mock_semantic_engine,
             keyword_engine=mock_keyword_engine,
+        regex_engine=MagicMock(search=AsyncMock(return_value=[])),
             hybrid_engine=mock_hybrid_engine,
             filter_optimizer=mock_filter_optimizer,
             event_bus=mock_event_bus,
@@ -532,3 +540,36 @@ class TestSearchErrorHandling:
 
         assert response.status_code == 500
         assert "Similar search failed" in response.json()["detail"]
+
+
+def test_browser_filters(client, mock_keyword_engine):
+    response = client.post("/api/search/", json={
+        "query": "Harbor", "mode": "keyword",
+        "filters": {"project_id": "a", "entity_types": ["PERSON"],
+                    "date_from": "2021-01-02", "date_to": "2021-01-02"},
+    })
+    assert response.status_code == 200
+    filters = mock_keyword_engine.search.await_args.args[0].filters
+    assert filters.project_ids == ["a"]
+    assert filters.entity_types == ["PERSON"]
+    assert filters.date_range.start.hour == 0
+    assert filters.date_range.end.hour == 23
+
+
+@pytest.mark.parametrize("bad", [
+    {"date_from": "bad date"}, {"file_types": "PDF"},
+    {"tags": [17]}, {"project_id": 23}, {"date_range": "2020"},
+])
+def test_invalid_browser_filter(client, bad):
+    response = client.post("/api/search/", json={"query": "Harbor", "filters": bad})
+    assert response.status_code == 400
+
+
+def test_no_vector_service_keeps_keyword_search(client, monkeypatch, mock_keyword_engine):
+    from arkham_shard_search import api
+    monkeypatch.setattr(api, "_hybrid_engine", None)
+    monkeypatch.setattr(api, "_semantic_engine", None)
+    response = client.post("/api/search/", json={"query": "Harbor", "mode": "hybrid"})
+    assert response.status_code == 200
+    assert "keyword" in response.json()["warning"]
+    mock_keyword_engine.search.assert_awaited_once()

@@ -39,13 +39,13 @@ def mock_detector():
 def mock_storage():
     """Create mock contradiction storage."""
     mock = MagicMock()
-    mock.create = MagicMock(side_effect=lambda c: c)
-    mock.get = MagicMock(return_value=None)
-    mock.update = MagicMock(side_effect=lambda c: c)
-    mock.delete = MagicMock(return_value=True)
-    mock.list_all = MagicMock(return_value=([], 0))
-    mock.get_by_document = MagicMock(return_value=[])
-    mock.get_statistics = MagicMock(return_value={
+    mock.create = AsyncMock(side_effect=lambda c: c)
+    mock.get = AsyncMock(return_value=None)
+    mock.update = AsyncMock(side_effect=lambda c: c)
+    mock.delete = AsyncMock(return_value=True)
+    mock.list_all = AsyncMock(return_value=([], 0))
+    mock.get_by_document = AsyncMock(return_value=[])
+    mock.get_statistics = AsyncMock(return_value={
         "total_contradictions": 0,
         "by_status": {},
         "by_severity": {},
@@ -53,12 +53,12 @@ def mock_storage():
         "chains_detected": 0,
         "recent_count": 0,
     })
-    mock.search = MagicMock(return_value=[])
-    mock.list_chains = MagicMock(return_value=[])
-    mock.get_chain = MagicMock(return_value=None)
-    mock.get_chain_contradictions = MagicMock(return_value=[])
-    mock.update_status = MagicMock(return_value=None)
-    mock.add_note = MagicMock(return_value=None)
+    mock.search = AsyncMock(return_value=[])
+    mock.list_chains = AsyncMock(return_value=[])
+    mock.get_chain = AsyncMock(return_value=None)
+    mock.get_chain_contradictions = AsyncMock(return_value=[])
+    mock.update_status = AsyncMock(return_value=None)
+    mock.add_note = AsyncMock(return_value=None)
     return mock
 
 
@@ -79,7 +79,7 @@ def mock_chain_detector():
 
 
 @pytest.fixture
-def client(mock_detector, mock_storage, mock_event_bus, mock_chain_detector):
+def client(monkeypatch, mock_detector, mock_storage, mock_event_bus, mock_chain_detector):
     """Create test client with mocked dependencies."""
     init_api(
         detector=mock_detector,
@@ -88,6 +88,8 @@ def client(mock_detector, mock_storage, mock_event_bus, mock_chain_detector):
         chain_detector=mock_chain_detector,
     )
 
+    db = MagicMock(fetch_all=AsyncMock(return_value=[{"text": "Sample", "filename": "Report"}]))
+    monkeypatch.setattr("arkham_shard_contradictions.api._db", db)
     app = FastAPI()
     app.include_router(router)
     return TestClient(app)

@@ -22,6 +22,7 @@ class Installation(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=False)
     claimed = Column(Boolean, nullable=False)
+    team_enabled = Column(Boolean, nullable=False, server_default="false")
     token_digest = Column(String(64), nullable=True)
     # Intentionally keep the original ID even if the tenant is removed.
     legacy_tenant_id = Column(UUID(as_uuid=True), nullable=True)
@@ -58,8 +59,9 @@ class User(SQLAlchemyBaseUserTableUUID, Base):
     )
     tenant = relationship("Tenant", back_populates="users")
 
+    session_revision = Column(Integer, nullable=False, server_default="0")
     display_name = Column(String(255), nullable=True)
-    role = Column(String(50), default="analyst", nullable=False)  # admin, analyst, viewer
+    role = Column(String(50), default="viewer", server_default="viewer", nullable=False)  # admin, analyst, viewer
     created_at = Column(DateTime, default=datetime.utcnow)
     last_login = Column(DateTime, nullable=True)
 

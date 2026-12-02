@@ -30,7 +30,10 @@ class RequestLimitsMiddleware:
             return await JSONResponse({"detail": "Invalid content length"}, 400)(scope, receive, send)
         if size is not None and int(size) > self.maximum:
             return await JSONResponse({"detail": "Request body too large"}, 413)(scope, receive, send)
-        if path in ("/api/auth/jwt/login", "/api/auth/setup") and scope["method"] == "POST":
+        if (path, scope["method"]) in {
+            ("/api/auth/jwt/login", "POST"), ("/api/auth/setup", "POST"),
+            ("/api/auth/users/me", "PATCH"), ("/api/team/enable", "POST"),
+        }:
             bucket, limit = "authentication", AUTH_LIMIT
         elif headers.get("content-type", "").lower().startswith("multipart/"):
             bucket, limit = "upload", UPLOAD_LIMIT

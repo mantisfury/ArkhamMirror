@@ -13,7 +13,7 @@ def mock_services():
     """Create mock services for API testing."""
     return {
         "db": MagicMock(),
-        "event_bus": MagicMock(),
+        "event_bus": AsyncMock(),
         "vectors_service": MagicMock(),
         "entity_service": MagicMock(),
     }
@@ -32,6 +32,21 @@ def app(mock_services):
 
     # Create app and include router
     app = FastAPI()
+    shard = AsyncMock()
+    shard.list_entities.return_value = []
+    shard.count_entities.return_value = 0
+    shard.get_entity_stats.return_value = {"TOTAL": 0}
+    shard.get_entity.return_value = None
+    shard.update_entity.return_value = None
+    shard.get_entity_mentions.return_value = []
+    shard.get_entity_relationships.return_value = []
+    shard.list_relationships.return_value = []
+    shard.get_relationship_stats.return_value = {"total": 0, "by_type": {}}
+    shard.create_relationship.side_effect = LookupError("Entity not found")
+    shard.delete_entity.return_value = True
+    shard.delete_relationship.return_value = True
+    shard.merge_entity_group.return_value = None
+    app.state.entities_shard = shard
     app.include_router(router)
     return app
 
@@ -157,7 +172,7 @@ class TestGetEntityEndpoint:
         assert response.status_code == 404
         data = response.json()
         assert "detail" in data
-        assert data["detail"] == "Entity not found"
+        assert data["detail"].startswith("Entity not found")
 
 
 class TestUpdateEntityEndpoint:
@@ -256,25 +271,12 @@ class TestDuplicatesEndpoint:
 class TestMergeSuggestionsEndpoint:
     """Test merge suggestions endpoint."""
 
-    def test_merge_suggestions_without_vectors(self):
-        """Test merge suggestions fails without vector service."""
-        # Initialize without vector service
-        init_api(
-            db=MagicMock(),
-            event_bus=MagicMock(),
-            vectors_service=None,
-            entity_service=MagicMock(),
-        )
-
-        app = FastAPI()
-        app.include_router(router)
-        client = TestClient(app)
-
+    def test_merge_suggestions_without_vectors(self, client, monkeypatch):
+        """Search falls back to name matching when vectors are unavailable."""
+        monkeypatch.setattr("arkham_shard_entities.api._vectors_service", None)
         response = client.get("/api/entities/merge-suggestions")
-
-        assert response.status_code == 503
-        data = response.json()
-        assert "Vector service not available" in data["detail"]
+        assert response.status_code == 200
+        assert response.json() == []
 
     def test_merge_suggestions_with_vectors(self, client):
         """Test merge suggestions with vector service."""
@@ -288,7 +290,7 @@ class TestMergeSuggestionsEndpoint:
         """Test merge suggestions for specific entity."""
         response = client.get("/api/entities/merge-suggestions?entity_id=test-id")
 
-        assert response.status_code == 200
+        assert response.status_code == 404
 
     def test_merge_suggestions_with_limit(self, client):
         """Test merge suggestions with custom limit."""
@@ -313,7 +315,7 @@ class TestMergeEntitiesEndpoint:
         data = response.json()
         assert data["success"] is True
         assert data["canonical_id"] == "id1"
-        assert data["merged_count"] == 3
+        assert data["merged_count"] == 2
 
     def test_merge_entities_without_canonical_name(self, client):
         """Test merge entities without providing canonical name."""

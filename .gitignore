@@ -95,3 +95,6 @@ archive/
 
 # Windows artifacts
 nul
+
+# Certificate data left by the retired proxy configuration
+traefik/

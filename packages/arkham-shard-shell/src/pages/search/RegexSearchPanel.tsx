@@ -335,6 +335,7 @@ export default function RegexSearchPanel({ projectId, onMatchClick }: RegexSearc
 
         {searchResults && !searchLoading && (
           <>
+            {searchResults.warning && <p role="status">{searchResults.warning}</p>}
             {/* Results Header */}
             <div className="regex-results-header">
               <span>

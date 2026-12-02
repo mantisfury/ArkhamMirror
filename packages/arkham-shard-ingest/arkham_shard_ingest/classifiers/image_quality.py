@@ -189,7 +189,7 @@ class ImageQualityClassifier:
             variance = self._np.var(laplacian)
 
             # Low variance = blurry, very high = noisy
-            return variance > 500  # Threshold for noise
+            return bool(variance > 500)  # Persist a JSON boolean, not numpy.bool.
         except Exception:
             return False
 

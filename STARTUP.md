@@ -1,52 +1,69 @@
 # SHATTERED Startup Guide
 
-Quick reference for starting the SHATTERED development environment.
-
----
-
-## Prerequisites
-
-### Required Services
-- **PostgreSQL 15+** with **pgvector** extension - All data storage (documents, vectors, job queue)
-
-### Development Tools
-- Python 3.10+
-- Node.js 22+
-- npm
-
----
+Remote access is unsafe and unsupported. Use the local Docker setup for real casework.
 
 ## Quick Start (Docker - Recommended)
 
-For a fresh installation, run these commands from the repository directory:
+Use Docker Engine 28 or newer with Linux containers, Docker Compose v2 and Python 3.10 or newer on the same trusted computer. For a fresh installation, run these commands in the repository.
 
 ```sh
 python scripts/configure_local.py
-docker compose up -d --build --wait
-docker compose exec app python -m arkham_frame.auth.bootstrap
+python scripts/local.py build
+python scripts/local.py up
+docker exec shattered-app python -m arkham_frame.auth.bootstrap
 ```
 
-Open http://localhost:8100 and enter the one-time token in the setup screen. The app listens on IPv4 loopback. PostgreSQL stays inside the Docker network. To stop the application while retaining data, use `docker compose down`. Store a private backup of the generated .env with your backups.
+Open [ArkhamMirror](http://127.0.0.1:8100) on that computer. Enter the one-time setup token and choose your owner password. Run `python scripts/local.py status` to check the running configuration. Use `python scripts/local.py stop` to stop without removing data.
+
+## Install the published images
+
+For Linux x86-64 containers (including Docker Desktop), use the [v2.3.0 release](https://github.com/mantisfury/ArkhamMirror/releases/tag/v2.3.0) and its matching source checkout. Existing users should follow the backup and shutdown steps below first. For a fresh installation, run `python scripts/configure_local.py` first.
+
+Replace the build step with these commands. Stop if either pull fails or if a printed digest differs from the release notes.
+
+```sh
+docker pull ghcr.io/mantisfury/arkhammirror:2.3.0
+docker pull ghcr.io/mantisfury/arkhammirror:2.3.0-postgres
+```
+
+After verifying both images, give them the names that the launcher expects.
+
+```sh
+docker tag ghcr.io/mantisfury/arkhammirror:2.3.0 shattered:local
+docker tag ghcr.io/mantisfury/arkhammirror:2.3.0-postgres shattered-postgres:local
+```
+
+Continue with the remaining startup or upgrade steps only after both tags succeed. The launcher does not pull updates on startup. An older Compose file may lack the separate file worker.
 
 ## Upgrading existing Docker installations
 
+Upgrading leaves [project teams](docs/project-teams.md) off unless already enabled. Read the access changes and backup requirements before activating that pilot.
+
 Review the access changes before scheduling an upgrade, especially if multiple people use the installation. [Known limitations for existing accounts and case files](docs/known-limitations.md#existing-accounts-and-case-files)
+
+Disable external tunnels, proxies and forwarding before upgrading. Review [local network changes](docs/local-network.md). The launcher expects the standard named volumes and Compose project. If you customized the names or paths, verify them before startup and never start a second copy against the same data.
 
 Preserve the original Compose project and its database and document volumes. Save a copy of your .env. A populated database needs its original PostgreSQL password. If an old installation relied on the documented default, set its actual current password in .env before starting this version. The configuration generator is for fresh installations only. Changing the environment variable alone does not rotate a password in an existing database.
 
 1. Before replacing the running release, stop the app's writes, take a PostgreSQL logical backup and a backup of the complete document volume, and verify you can read both. Keep the previous image reference so both volumes can be restored together if required.
-2. Keep the database and uploads in place. Build the updated application and companion PostgreSQL 15 images with `docker compose build --pull`. The companion keeps the existing PGDATA layout and pgvector extension. The app now runs as UID/GID 10001. On the official named volume, perform this one-time data ownership migration while the app is stopped. For custom bind mounts, adjust only the intended directory on the host.
+2. Keep the database and uploads in place. Use the [published pair](#install-the-published-images) or build the updated application and companion PostgreSQL 15 images with `python scripts/local.py build`. The companion keeps the existing PGDATA layout and pgvector extension. The app now runs as UID/GID 10001. For an older root-owned named volume, perform this one-time ownership migration while the app is stopped. A working 2.2.0 volume already owned by UID/GID 10001 can skip this step. For custom bind mounts, adjust only the intended directory on the host.
 
    ```sh
-   docker compose run --rm --no-deps --user 0 --entrypoint sh app -c 'find /app/data_silo -xdev -exec chown -h 10001:10001 {} +'
+   docker run --rm --network none --user 0 -v shattered_datasilo:/app/data_silo --entrypoint sh shattered:local -c 'find /app/data_silo -xdev -exec chown -h 10001:10001 {} +'
    ```
 
-3. Run `docker compose up -d --wait` and log in with the existing account. Existing installations do not need a setup token. Check an existing case and create a small export before resuming casework. The [ownership recovery script](scripts/recover_document_owner.sql) covers letters, reports, packets, and their supported companion records. Historical canonical uploads whose organization cannot be established remain hidden, with the database row and file preserved. After inspecting the backup and establishing ownership, the operator can re-import those files under the intended account. Re-import creates new document IDs.
-4. Keep the default loopback binding. Multi-organization databases retain the authenticated account and isolated Templates, Letters, Reports, and Packets operations. Other casework and installation-wide functions are restricted. The Docker host and anyone with access to its volumes remain trusted.
+3. Run `python scripts/local.py up` and log in with the existing account. Existing installations do not need a setup token. Check an existing case and create a small export before resuming casework. The [ownership recovery script](scripts/recover_document_owner.sql) covers letters, reports, packets, and their supported companion records. Historical canonical uploads whose organization cannot be established remain hidden, with the database row and file preserved. After inspecting the backup and establishing ownership, the operator can re-import those files under the intended account. Re-import creates new document IDs.
+
+4. If old projects are missing, [verify ownership and recover one project at a time](docs/document-security-upgrade.md#projects-created-before-organization-ownership-was-recorded). The standard Docker installation includes the required PostgreSQL tools. Check the document list after recovery. Uploads made on older versions can still be unassigned.
+
+5. Inspect older scanned PDFs, including documents marked processed. Some earlier jobs finished without recording any pages. Select **Global** in the header, open **OCR → Existing Document**, and search by filename or title. Select a scan, choose **Tesseract** and click **Run OCR**. Check the recovered text against the original and search for a known phrase. Upgrading alone does not reprocess scans.
+6. Keep the default loopback binding. Multi-organization databases retain the authenticated account and isolated Templates, Letters, Reports, and Packets operations. Other casework and installation-wide functions are restricted. The Docker host and anyone with access to its volumes remain trusted.
 
 ---
 
 ## Manual Setup (Development)
+
+Use disposable data only. These commands omit the Docker file worker and network restrictions. Install Node.js 22+, npm and PostgreSQL 15 with pgvector.
 
 ### 1. Start PostgreSQL with pgvector
 

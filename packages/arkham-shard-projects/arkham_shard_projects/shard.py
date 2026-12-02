@@ -107,8 +107,8 @@ class ProjectsShard(ArkhamShard):
         self._storage = getattr(frame, "storage", None)
         self._vectors = frame.get_service("vectors")
 
-        # Create database schema
-        await self._create_schema()
+        # Frame and the shard use the same row and document associations.
+        self._projects = frame.projects
 
         # Subscribe to events
         await self._subscribe_to_events()
@@ -135,127 +135,6 @@ class ProjectsShard(ArkhamShard):
         """Return FastAPI router for this shard."""
         from .api import router
         return router
-
-    # === Database Schema ===
-
-    async def _create_schema(self) -> None:
-        """Create database tables for projects shard."""
-        if not self._db:
-            logger.warning("Database not available, skipping schema creation")
-            return
-
-        await self._db.execute("""
-            CREATE TABLE IF NOT EXISTS arkham_projects (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                description TEXT DEFAULT '',
-                status TEXT DEFAULT 'active',
-                owner_id TEXT NOT NULL,
-                created_at TEXT,
-                updated_at TEXT,
-                settings TEXT DEFAULT '{}',
-                metadata TEXT DEFAULT '{}',
-                member_count INTEGER DEFAULT 0,
-                document_count INTEGER DEFAULT 0
-            )
-        """)
-
-        await self._db.execute("""
-            CREATE TABLE IF NOT EXISTS arkham_project_members (
-                id TEXT PRIMARY KEY,
-                project_id TEXT NOT NULL,
-                user_id TEXT NOT NULL,
-                role TEXT DEFAULT 'viewer',
-                added_at TEXT,
-                added_by TEXT DEFAULT 'system',
-                FOREIGN KEY (project_id) REFERENCES arkham_projects(id),
-                UNIQUE(project_id, user_id)
-            )
-        """)
-
-        await self._db.execute("""
-            CREATE TABLE IF NOT EXISTS arkham_project_documents (
-                id TEXT PRIMARY KEY,
-                project_id TEXT NOT NULL,
-                document_id TEXT NOT NULL,
-                added_at TEXT,
-                added_by TEXT DEFAULT 'system',
-                FOREIGN KEY (project_id) REFERENCES arkham_projects(id),
-                UNIQUE(project_id, document_id)
-            )
-        """)
-
-        await self._db.execute("""
-            CREATE TABLE IF NOT EXISTS arkham_project_activity (
-                id TEXT PRIMARY KEY,
-                project_id TEXT NOT NULL,
-                action TEXT NOT NULL,
-                actor_id TEXT,
-                target_type TEXT DEFAULT 'project',
-                target_id TEXT,
-                timestamp TEXT,
-                details TEXT DEFAULT '{}',
-                FOREIGN KEY (project_id) REFERENCES arkham_projects(id)
-            )
-        """)
-
-        # Create indexes
-        await self._db.execute("""
-            CREATE INDEX IF NOT EXISTS idx_projects_status ON arkham_projects(status)
-        """)
-        await self._db.execute("""
-            CREATE INDEX IF NOT EXISTS idx_projects_owner ON arkham_projects(owner_id)
-        """)
-        await self._db.execute("""
-            CREATE INDEX IF NOT EXISTS idx_members_project ON arkham_project_members(project_id)
-        """)
-        await self._db.execute("""
-            CREATE INDEX IF NOT EXISTS idx_members_user ON arkham_project_members(user_id)
-        """)
-        await self._db.execute("""
-            CREATE INDEX IF NOT EXISTS idx_documents_project ON arkham_project_documents(project_id)
-        """)
-        await self._db.execute("""
-            CREATE INDEX IF NOT EXISTS idx_activity_project ON arkham_project_activity(project_id)
-        """)
-
-        # ===========================================
-        # Multi-tenancy Migration
-        # ===========================================
-        # Add tenant_id columns to all tables
-        await self._db.execute("""
-            DO $$
-            DECLARE
-                tables_to_update TEXT[] := ARRAY[
-                    'arkham_projects',
-                    'arkham_project_members',
-                    'arkham_project_documents',
-                    'arkham_project_activity'
-                ];
-                tbl TEXT;
-            BEGIN
-                FOREACH tbl IN ARRAY tables_to_update LOOP
-                    IF NOT EXISTS (
-                        SELECT 1 FROM information_schema.columns
-                        WHERE table_schema = 'public'
-                        AND table_name = tbl
-                        AND column_name = 'tenant_id'
-                    ) THEN
-                        EXECUTE format('ALTER TABLE %I ADD COLUMN tenant_id UUID', tbl);
-                    END IF;
-                END LOOP;
-            END $$;
-        """)
-
-        # Create tenant_id indexes
-        await self._db.execute("""
-            CREATE INDEX IF NOT EXISTS idx_arkham_projects_tenant ON arkham_projects(tenant_id)
-        """)
-        await self._db.execute("""
-            CREATE INDEX IF NOT EXISTS idx_arkham_project_members_tenant ON arkham_project_members(tenant_id)
-        """)
-
-        logger.debug("Projects schema created/verified")
 
     # === Event Subscriptions ===
 
@@ -457,7 +336,7 @@ class ProjectsShard(ArkhamShard):
         # Update project settings
         project.settings["embedding_model"] = new_model
         project.settings["embedding_dimensions"] = new_dims
-        await self._save_project(project, update=True)
+        await self._save_project(project)
 
         # If wiping, recreate collections
         wiped = False
@@ -516,28 +395,16 @@ class ProjectsShard(ArkhamShard):
         Returns:
             Created Project object
         """
-        project_id = str(uuid4())
-        now = datetime.utcnow()
-
-        # Set up settings with embedding model
-        project_settings = settings or {}
         model = embedding_model or DEFAULT_EMBEDDING_MODEL
-        project_settings["embedding_model"] = model
-        project_settings["embedding_dimensions"] = KNOWN_EMBEDDING_MODELS.get(model, {}).get("dimensions", 384)
-
-        project = Project(
-            id=project_id,
-            name=name,
-            description=description,
-            status=status,
-            owner_id=owner_id,
-            created_at=now,
-            updated_at=now,
-            settings=project_settings,
-            metadata=metadata or {},
-        )
-
-        await self._save_project(project)
+        project_settings = {
+            **(settings or {}),
+            "owner_id": owner_id, "status": status.value,
+            "embedding_model": model,
+            "embedding_dimensions": KNOWN_EMBEDDING_MODELS.get(model, {}).get("dimensions", 384),
+        }
+        created = await self._projects.create_project(name, description, project_settings, metadata)
+        project = self._from_frame(created)
+        project_id = project.id
 
         # Create vector collections for this project
         if create_collections and self._vectors:
@@ -569,60 +436,29 @@ class ProjectsShard(ArkhamShard):
 
         return project
 
+    @staticmethod
+    def _from_frame(record) -> Project:
+        from dataclasses import asdict
+
+        return Project(
+            **asdict(record),
+            status=ProjectStatus(record.settings.get("status", "active")),
+            owner_id=record.settings.get("owner_id", "system"),
+        )
+
     async def get_project(self, project_id: str) -> Optional[Project]:
-        """Get a project by ID."""
-        if not self._db:
-            return None
-
-        # Build query with tenant filtering
-        query = "SELECT * FROM arkham_projects WHERE id = ?"
-        params = [project_id]
-
-        # Add tenant filtering if tenant context is available
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            query += " AND tenant_id = ?"
-            params.append(str(tenant_id))
-
-        row = await self._db.fetch_one(query, params)
-        return self._row_to_project(row) if row else None
+        record = await self._projects.get_project(project_id)
+        return self._from_frame(record) if record else None
 
     async def list_projects(
-        self,
-        filter: Optional[ProjectFilter] = None,
-        limit: int = 50,
-        offset: int = 0,
+        self, filter: Optional[ProjectFilter] = None, limit: int = 50, offset: int = 0,
     ) -> List[Project]:
-        """List projects with optional filtering."""
-        if not self._db:
-            return []
-
-        query = "SELECT * FROM arkham_projects WHERE 1=1"
-        params = []
-
-        # Add tenant filtering if tenant context is available
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            query += " AND tenant_id = ?"
-            params.append(str(tenant_id))
-
-        if filter:
-            if filter.status:
-                query += " AND status = ?"
-                params.append(filter.status.value)
-            if filter.owner_id:
-                query += " AND owner_id = ?"
-                params.append(filter.owner_id)
-            if filter.search_text:
-                query += " AND (name LIKE ? OR description LIKE ?)"
-                search_term = f"%{filter.search_text}%"
-                params.extend([search_term, search_term])
-
-        query += " ORDER BY created_at DESC LIMIT ? OFFSET ?"
-        params.extend([limit, offset])
-
-        rows = await self._db.fetch_all(query, params)
-        return [self._row_to_project(row) for row in rows]
+        criteria = filter or ProjectFilter()
+        rows, _ = await self._projects.list_projects(
+            limit=limit, offset=offset, search=criteria.search_text,
+            status=criteria.status.value if criteria.status else None, owner_id=criteria.owner_id,
+        )
+        return [self._from_frame(row) for row in rows]
 
     async def update_project(
         self,
@@ -658,7 +494,7 @@ class ProjectsShard(ArkhamShard):
             project.metadata = metadata
 
         project.updated_at = datetime.utcnow()
-        await self._save_project(project, update=True)
+        await self._save_project(project)
 
         # Emit event
         if self._events:
@@ -684,16 +520,13 @@ class ProjectsShard(ArkhamShard):
         if not self._db:
             return False
 
-        # Delete vector collections first
+        if not await self._projects.delete_project(project_id):
+            return False
+
+        # Remove vectors only after confirming ownership and deleting the project.
         if delete_collections and self._vectors:
             collection_results = await self.delete_project_collections(project_id)
             logger.info(f"Deleted collections for project {project_id}: {collection_results}")
-
-        # Delete related data
-        await self._db.execute("DELETE FROM arkham_project_activity WHERE project_id = ?", [project_id])
-        await self._db.execute("DELETE FROM arkham_project_documents WHERE project_id = ?", [project_id])
-        await self._db.execute("DELETE FROM arkham_project_members WHERE project_id = ?", [project_id])
-        await self._db.execute("DELETE FROM arkham_projects WHERE id = ?", [project_id])
 
         # Emit event
         if self._events:
@@ -712,7 +545,7 @@ class ProjectsShard(ArkhamShard):
         added_by: str = "system",
     ) -> ProjectDocument:
         """Add a document to a project."""
-        doc_id = str(uuid4())
+        doc_id = document_id
         now = datetime.utcnow()
 
         project_doc = ProjectDocument(
@@ -724,7 +557,6 @@ class ProjectsShard(ArkhamShard):
         )
 
         await self._save_project_document(project_doc)
-        await self._update_project_counts(project_id)
 
         # Log activity
         await self._log_activity(
@@ -754,12 +586,13 @@ class ProjectsShard(ArkhamShard):
         if not self._db:
             return False
 
-        await self._db.execute(
-            "DELETE FROM arkham_project_documents WHERE project_id = ? AND document_id = ?",
-            [project_id, document_id],
-        )
+        removed = await self._db.execute_affected("""
+            UPDATE arkham_frame.documents SET project_id=NULL, updated_at=CURRENT_TIMESTAMP
+            WHERE project_id=? AND id=? AND tenant_id=?
+        """, [project_id, document_id, self.get_tenant_id()])
+        if not removed:
+            return False
 
-        await self._update_project_counts(project_id)
 
         # Emit event
         if self._events:
@@ -792,7 +625,6 @@ class ProjectsShard(ArkhamShard):
         )
 
         await self._save_project_member(member)
-        await self._update_project_counts(project_id)
 
         # Log activity
         await self._log_activity(
@@ -823,12 +655,15 @@ class ProjectsShard(ArkhamShard):
         if not self._db:
             return False
 
-        await self._db.execute(
-            "DELETE FROM arkham_project_members WHERE project_id = ? AND user_id = ?",
+        if not await self.get_project(project_id):
+            return False
+        removed = await self._db.execute_affected(
+            "DELETE FROM arkham_frame.project_members WHERE project_id=? AND user_id=?",
             [project_id, user_id],
         )
+        if not removed:
+            return False
 
-        await self._update_project_counts(project_id)
 
         # Emit event
         if self._events:
@@ -850,115 +685,96 @@ class ProjectsShard(ArkhamShard):
         if not self._db:
             return []
 
+        if not await self.get_project(project_id):
+            return []
         rows = await self._db.fetch_all(
-            "SELECT * FROM arkham_project_activity WHERE project_id = ? ORDER BY timestamp DESC LIMIT ? OFFSET ?",
+            "SELECT * FROM arkham_frame.project_activity WHERE project_id = ? ORDER BY timestamp DESC LIMIT ? OFFSET ?",
             [project_id, limit, offset],
         )
-        return [self._row_to_activity(row) for row in rows]
+        return [ProjectActivity(**row) for row in rows]
 
     async def get_statistics(self) -> ProjectStatistics:
         """Get statistics about projects in the system."""
         if not self._db:
             return ProjectStatistics()
 
-        # Stub implementation - returns empty stats
-        return ProjectStatistics()
+        from collections import Counter
 
-    async def get_count(self, status: Optional[str] = None) -> int:
-        """Get count of projects, optionally filtered by status."""
-        if not self._db:
-            return 0
-
-        # Build query with tenant filtering
-        query = "SELECT COUNT(*) as count FROM arkham_projects WHERE 1=1"
-        params = []
-
-        # Add tenant filtering if tenant context is available
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            query += " AND tenant_id = ?"
-            params.append(str(tenant_id))
-
-        if status:
-            query += " AND status = ?"
-            params.append(status)
-
-        result = await self._db.fetch_one(query, params)
-        return result["count"] if result else 0
-
-    # === Private Helper Methods ===
-
-    async def _save_project(self, project: Project, update: bool = False) -> None:
-        """Save a project to the database."""
-        if not self._db:
-            return
-
-        import json
-        data = (
-            project.id,
-            project.name,
-            project.description,
-            project.status.value,
-            project.owner_id,
-            project.created_at.isoformat(),
-            project.updated_at.isoformat(),
-            json.dumps(project.settings),
-            json.dumps(project.metadata),
-            project.member_count,
-            project.document_count,
+        projects = await self.list_projects(limit=None)
+        count = len(projects)
+        activity = await self._db.fetch_one("""
+            SELECT count(DISTINCT a.project_id) AS active,
+                   count(*) FILTER (WHERE a.timestamp > now() - interval '7 days') AS recent
+            FROM arkham_frame.project_activity a
+            JOIN arkham_frame.projects p ON p.id=a.project_id WHERE p.tenant_id=?
+        """, [self.get_tenant_id()])
+        members = sum(p.member_count for p in projects)
+        documents = sum(p.document_count for p in projects)
+        return ProjectStatistics(
+            total_projects=count,
+            by_status=dict(Counter(p.status.value for p in projects)),
+            by_owner=dict(Counter(p.owner_id for p in projects)),
+            total_members=members, total_documents=documents,
+            avg_members_per_project=members / count if count else 0,
+            avg_documents_per_project=documents / count if count else 0,
+            projects_with_activity=activity["active"], recent_activity_count=activity["recent"],
         )
 
-        if update:
-            await self._db.execute("""
-                UPDATE arkham_projects SET
-                    name=?, description=?, status=?, owner_id=?,
-                    created_at=?, updated_at=?, settings=?, metadata=?,
-                    member_count=?, document_count=?
-                WHERE id=?
-            """, data[1:] + (project.id,))
-        else:
-            await self._db.execute("""
-                INSERT INTO arkham_projects (
-                    id, name, description, status, owner_id,
-                    created_at, updated_at, settings, metadata,
-                    member_count, document_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, data)
+    async def get_count(self, status: Optional[str] = None) -> int:
+        _, total = await self._projects.list_projects(limit=0, status=status)
+        return total
+
+    async def _save_project(self, project: Project) -> None:
+        await self._projects.update_project(
+            project.id, name=project.name, description=project.description,
+            settings={**project.settings, "owner_id": project.owner_id, "status": project.status.value},
+            metadata=project.metadata,
+        )
+
+    async def list_members(self, project_id: str) -> List[ProjectMember]:
+        rows = await self._db.fetch_all("""
+            SELECT m.* FROM arkham_frame.project_members m
+            JOIN arkham_frame.projects p ON p.id=m.project_id
+            WHERE p.id=? AND p.tenant_id=? ORDER BY m.added_at
+        """, [project_id, self.get_tenant_id()])
+        return [ProjectMember(**{**row, "role": ProjectRole(row["role"])}) for row in rows]
 
     async def _save_project_member(self, member: ProjectMember) -> None:
-        """Save a project member to the database."""
-        if not self._db:
-            return
+        added = await self._db.execute_affected("""
+            INSERT INTO arkham_frame.project_members (id, project_id, user_id, role, added_at, added_by)
+            SELECT ?, p.id, u.id::text, ?, ?, ?
+            FROM arkham_frame.projects p JOIN arkham_auth.users u ON p.tenant_id=u.tenant_id
+            WHERE p.id=? AND p.tenant_id=? AND u.id::text=?
+            ON CONFLICT (project_id, user_id) DO NOTHING
+        """, (member.id, member.role.value, member.added_at, member.added_by,
+              member.project_id, self.get_tenant_id(), member.user_id))
+        if not added:
+            raise ValueError("User unavailable or already a member")
 
-        await self._db.execute("""
-            INSERT INTO arkham_project_members (
-                id, project_id, user_id, role, added_at, added_by
-            ) VALUES (?, ?, ?, ?, ?, ?)
-        """, (
-            member.id,
-            member.project_id,
-            member.user_id,
-            member.role.value,
-            member.added_at.isoformat(),
-            member.added_by,
-        ))
+    async def list_documents(self, project_id: str) -> List[ProjectDocument]:
+        rows = await self._db.fetch_all("""
+            SELECT d.id, d.project_id, d.id AS document_id,
+                   coalesce(a.timestamp, d.created_at) AS added_at,
+                   coalesce(a.actor_id, 'system') AS added_by
+            FROM arkham_frame.documents d
+            LEFT JOIN LATERAL (
+                SELECT timestamp, actor_id FROM arkham_frame.project_activity
+                WHERE target_id=d.id AND project_id=d.project_id AND action='document_added'
+                ORDER BY timestamp DESC LIMIT 1
+            ) a ON true
+            WHERE d.project_id=? AND d.tenant_id=? ORDER BY d.created_at
+        """, [project_id, self.get_tenant_id()])
+        return [ProjectDocument(**row) for row in rows]
 
     async def _save_project_document(self, doc: ProjectDocument) -> None:
-        """Save a project document to the database."""
-        if not self._db:
-            return
-
-        await self._db.execute("""
-            INSERT INTO arkham_project_documents (
-                id, project_id, document_id, added_at, added_by
-            ) VALUES (?, ?, ?, ?, ?)
-        """, (
-            doc.id,
-            doc.project_id,
-            doc.document_id,
-            doc.added_at.isoformat(),
-            doc.added_by,
-        ))
+        updated = await self._db.execute_affected("""
+            UPDATE arkham_frame.documents d SET project_id=p.id, updated_at=CURRENT_TIMESTAMP
+            FROM (SELECT id, tenant_id FROM arkham_frame.projects
+                  WHERE id=? AND tenant_id=? FOR KEY SHARE) p
+            WHERE d.id=? AND d.tenant_id=p.tenant_id
+        """, [doc.project_id, self.get_tenant_id(), doc.document_id])
+        if not updated:
+            raise ValueError("Document or project unavailable")
 
     async def _log_activity(
         self,
@@ -977,7 +793,7 @@ class ProjectsShard(ArkhamShard):
         activity_id = str(uuid4())
 
         await self._db.execute("""
-            INSERT INTO arkham_project_activity (
+            INSERT INTO arkham_frame.project_activity (
                 id, project_id, action, actor_id, target_type, target_id, timestamp, details
             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """, (
@@ -990,62 +806,3 @@ class ProjectsShard(ArkhamShard):
             datetime.utcnow().isoformat(),
             json.dumps(details or {}),
         ))
-
-    async def _update_project_counts(self, project_id: str) -> None:
-        """Update member and document counts for a project."""
-        if not self._db:
-            return
-
-        member_count = await self._db.fetch_one(
-            "SELECT COUNT(*) as count FROM arkham_project_members WHERE project_id = ?",
-            [project_id],
-        )
-
-        doc_count = await self._db.fetch_one(
-            "SELECT COUNT(*) as count FROM arkham_project_documents WHERE project_id = ?",
-            [project_id],
-        )
-
-        await self._db.execute("""
-            UPDATE arkham_projects SET
-                member_count = ?,
-                document_count = ?,
-                updated_at = ?
-            WHERE id = ?
-        """, [
-            member_count["count"] if member_count else 0,
-            doc_count["count"] if doc_count else 0,
-            datetime.utcnow().isoformat(),
-            project_id,
-        ])
-
-    def _row_to_project(self, row: Dict[str, Any]) -> Project:
-        """Convert database row to Project object."""
-        import json
-        return Project(
-            id=row["id"],
-            name=row["name"],
-            description=row["description"],
-            status=ProjectStatus(row["status"]),
-            owner_id=row["owner_id"],
-            created_at=datetime.fromisoformat(row["created_at"]) if row["created_at"] else datetime.utcnow(),
-            updated_at=datetime.fromisoformat(row["updated_at"]) if row["updated_at"] else datetime.utcnow(),
-            settings=json.loads(row["settings"] or "{}"),
-            metadata=json.loads(row["metadata"] or "{}"),
-            member_count=row["member_count"],
-            document_count=row["document_count"],
-        )
-
-    def _row_to_activity(self, row: Dict[str, Any]) -> ProjectActivity:
-        """Convert database row to ProjectActivity object."""
-        import json
-        return ProjectActivity(
-            id=row["id"],
-            project_id=row["project_id"],
-            action=row["action"],
-            actor_id=row["actor_id"],
-            target_type=row["target_type"],
-            target_id=row["target_id"],
-            timestamp=datetime.fromisoformat(row["timestamp"]) if row["timestamp"] else datetime.utcnow(),
-            details=json.loads(row["details"] or "{}"),
-        )

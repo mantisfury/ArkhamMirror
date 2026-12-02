@@ -14,7 +14,9 @@ The Templates shard provides template management for SHATTERED's document genera
 
 Sign in with an account in an active organization to use Templates. Viewers can read that organization's templates and versions. Analysts and administrators can also create, edit, delete, preview, render, and restore them. API clients send their existing bearer token with each request.
 
-Custom and saved templates render in an immutable Jinja sandbox using JSON data. Placeholders, loops, conditionals and ordinary filters remain available. A preview or render that calls a blocked operation returns a template error. You can edit a stored template to remove the operation and preview it again.
+Templates are checked before creation, content updates, activation, version creation and restoration. These checks reject explicit private attributes such as `item._label`, even in a branch that never runs. For JSON dictionary keys beginning with an underscore, use bracket notation such as `item['_label']`.
+
+Preview and render recheck saved source and run in an immutable Jinja sandbox using JSON data. Placeholders, loops, conditionals and ordinary filters remain available. Operations that depend on the supplied data can still be rejected at runtime. Existing templates and their history remain readable. If a template fails validation, edit its content and preview it again.
 
 ### Recover templates after upgrading
 

@@ -92,6 +92,8 @@
 
 /* Dropdown menu */
 .user-menu-dropdown {
+  max-height: calc(100vh - 5rem);
+  overflow-y: auto;
   position: absolute;
   top: calc(100% + 0.5rem);
   right: 0;
@@ -201,4 +203,18 @@
 
 .user-menu-item.logout:hover {
   background: rgba(239, 68, 68, 0.1);
+}
+
+.local-password {
+  padding: 0.75rem;
+  display: grid;
+  gap: 0.75rem;
+  color: var(--text-primary);
+  font-size: 0.875rem;
+}
+
+.local-password input {
+  display: block;
+  width: 100%;
+  padding: 0.375rem;
 }

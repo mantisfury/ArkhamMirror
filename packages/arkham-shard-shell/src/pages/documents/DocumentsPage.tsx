@@ -1,3 +1,4 @@
+import { useProject } from '../../context/ProjectContext';
 import { authenticatedFetch } from '../../utils/api';
 /**
  * DocumentsPage - Document browser and viewer
@@ -12,6 +13,7 @@ import { AIAnalystButton } from '../../components/AIAnalyst';
 import { useToast } from '../../context/ToastContext';
 import { useFetch } from '../../hooks/useFetch';
 import { usePaginatedFetch } from '../../hooks';
+import { RetryIndexButton } from './RetryIndexButton';
 import { DocumentViewer } from './DocumentViewer';
 import './DocumentsPage.css';
 
@@ -23,6 +25,7 @@ interface Document {
   file_type: string;
   file_size: number;
   status: string;
+  processing_error?: string | null;
   page_count: number;
   chunk_count: number;
   entity_count: number;
@@ -74,6 +77,11 @@ function formatDate(dateString: string): string {
 }
 
 export function DocumentsPage() {
+  const { activeProjectId } = useProject();
+  return <ProjectDocuments key={activeProjectId ?? 'global'} />;
+}
+
+function ProjectDocuments() {
   const [searchParams, setSearchParams] = useSearchParams();
   const { toast } = useToast();
   const [selectedDoc, setSelectedDoc] = useState<string | null>(null);
@@ -104,7 +112,7 @@ export function DocumentsPage() {
   );
 
   // Fetch stats
-  const { data: stats } = useFetch<DocumentStats>('/api/documents/stats');
+  const { data: stats, refetch: refetchStats } = useFetch<DocumentStats>('/api/documents/stats');
 
   // Handle document selection
   const handleSelectDocument = useCallback((docId: string) => {
@@ -299,6 +307,13 @@ export function DocumentsPage() {
                     </div>
                   </div>
 
+                  {doc.processing_error && (
+                    <p role="status" style={{ overflowWrap: 'anywhere' }}>{doc.processing_error}</p>
+                  )}
+                  <RetryIndexButton doc={doc} onRefresh={() => {
+                    refetch();
+                    refetchStats();
+                  }} />
                   <div className="document-meta">
                     <div className="meta-item">
                       <Icon name="FileType" size={12} />
@@ -388,6 +403,7 @@ export function DocumentsPage() {
       {selectedDoc && (
         <div className="documents-viewer-panel">
           <DocumentViewer
+            key={documents.find(d => d.id === selectedDoc)?.updated_at || selectedDoc}
             documentId={selectedDoc}
             onClose={() => setSelectedDoc(null)}
           />

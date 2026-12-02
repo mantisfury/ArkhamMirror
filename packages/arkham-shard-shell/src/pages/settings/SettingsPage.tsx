@@ -1275,7 +1275,7 @@ export function SettingsPage() {
                   Export Settings
                 </h3>
                 <p className="section-description">
-                  Export your settings for backup or to transfer to another instance.
+                  Download portable preferences and profiles. This excludes credentials, the LLM endpoint, and case files.
                 </p>
                 <div className="export-actions">
                   <button

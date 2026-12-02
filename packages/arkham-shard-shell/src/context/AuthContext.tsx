@@ -7,6 +7,9 @@
 
 import React, { createContext, useContext, useState, useEffect, useCallback } from 'react';
 
+import { activeToken, beginSession, endSession } from '../utils/session';
+import { SessionReminder } from './SessionReminder';
+
 // Types
 interface User {
   id: string;
@@ -47,7 +50,6 @@ interface AuthContextType extends AuthState {
 }
 
 // Constants
-const TOKEN_KEY = 'arkham_token';
 const API_BASE = '/api/auth';
 
 // Context
@@ -71,7 +73,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [state, setState] = useState<AuthState>({
     user: null,
     tenant: null,
-    token: localStorage.getItem(TOKEN_KEY),
+    token: null,
     isLoading: true,
     isAuthenticated: false,
     setupRequired: false,
@@ -96,9 +98,11 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     try {
       const [userRes, tenantRes] = await Promise.all([
         fetch(`${API_BASE}/me`, {
+          cache: 'no-store', redirect: 'error',
           headers: { Authorization: `Bearer ${token}` },
         }),
         fetch(`${API_BASE}/me/tenant`, {
+          cache: 'no-store', redirect: 'error',
           headers: { Authorization: `Bearer ${token}` },
         }),
       ]);
@@ -110,6 +114,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       const user = await userRes.json();
       const tenant = tenantRes.ok ? await tenantRes.json() : null;
 
+      if (activeToken() !== token) return false;
       setState(prev => ({
         ...prev,
         user,
@@ -122,16 +127,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
       return true;
     } catch {
-      // Token invalid or expired
-      localStorage.removeItem(TOKEN_KEY);
-      setState(prev => ({
-        ...prev,
-        user: null,
-        tenant: null,
-        token: null,
-        isAuthenticated: false,
-        isLoading: false,
-      }));
+      void endSession(token, 'Could not confirm your sign-in. Please sign in again.');
       return false;
     }
   }, []);
@@ -152,7 +148,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }
 
       // Try to restore session from stored token
-      const token = localStorage.getItem(TOKEN_KEY);
+      const token = activeToken();
       if (token) {
         await fetchUser(token);
       } else {
@@ -174,7 +170,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     formData.append('password', password);
 
     const res = await fetch(`${API_BASE}/jwt/login`, {
-      method: 'POST',
+      method: 'POST', redirect: 'error', mode: 'same-origin',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
       body: formData,
     });
@@ -187,21 +183,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     const data = await res.json();
     const token = data.access_token;
 
-    localStorage.setItem(TOKEN_KEY, token);
-    await fetchUser(token);
+    beginSession(token);
+    if (!await fetchUser(token)) throw new Error('Could not confirm the new sign-in.');
   };
 
   // Logout function
   const logout = (): void => {
-    localStorage.removeItem(TOKEN_KEY);
-    setState({
-      user: null,
-      tenant: null,
-      token: null,
-      isLoading: false,
-      isAuthenticated: false,
-      setupRequired: false,
-    });
+    void endSession(state.token);
   };
 
   // Refresh user data
@@ -237,6 +225,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       }}
     >
       {children}
+      {state.token && <SessionReminder token={state.token} />}
     </AuthContext.Provider>
   );
 }

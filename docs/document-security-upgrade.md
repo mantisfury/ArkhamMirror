@@ -48,3 +48,72 @@ psql -v kind=letter -v record_id=RECORD_ID -v tenant_id=TENANT_UUID -f scripts/r
 Recover a linked local template before its letter or report schedule. The script stops on conflicting ownership or an unresolved local template. For a packet it checks its constituent rows and assigns its unowned contents, shares and versions in the same transaction. Repeating an assignment to the verified owner is safe. A recovered report still requires a newly generated export. Shared Templates and their revisions have a [separate recovery procedure](../packages/arkham-shard-templates/README.md#recover-templates-after-upgrading).
 
 If a letter's original local template was deleted, independently verify the letter and its complete text from another authoritative record. Add `-v reviewed_missing_letter_template=true` for that letter. This preserves the historical template ID. A template that exists with an unknown or conflicting owner still blocks recovery.
+
+## Projects created before organization ownership was recorded
+
+The Projects page, upload pipeline and project selector now share
+`arkham_frame.projects`. A project without a verified organization stays in
+the database and does not appear in the app. The upgrade does not infer
+ownership from names, the active login or the number of organizations.
+Legacy records in separate `public.arkham_projects` and related shard tables,
+if present, remain untouched. Those tables are no longer the source for the
+Projects page.
+
+Back up the database, document files and configuration. Start the upgraded
+app once so it can add the ownership column, then stop the app and any
+separate workers. Keep PostgreSQL running.
+
+### Default Docker installation
+
+Run these commands from the same repository directory and Compose project
+you normally use to start the app. They work in PowerShell and POSIX shells.
+If your configuration overrides `POSTGRES_USER` or `POSTGRES_DB`, replace
+`arkham` and `arkhamdb` with your configured names. PostgreSQL can remain
+private to the Compose network.
+
+```sh
+docker compose stop app
+docker compose exec postgres psql -U arkham -d arkhamdb -c "SELECT id, name FROM arkham_frame.projects WHERE tenant_id IS NULL"
+docker compose exec postgres psql -U arkham -d arkhamdb -c "SELECT id, name FROM arkham_auth.tenants WHERE is_active"
+```
+
+Independently verify the organization for each project and its associated
+casework, including documents and vector collections. If ownership is unclear,
+leave the records unassigned. Copy the reviewed script and replace
+`PROJECT_ID` and `TENANT_UUID` with the verified IDs for one project.
+
+```sh
+docker compose cp scripts/recover_project_owner.sql postgres:/tmp/recover_project_owner.sql
+docker compose exec postgres psql -U arkham -d arkhamdb -v record_id=PROJECT_ID -v tenant_id=TENANT_UUID -f /tmp/recover_project_owner.sql
+```
+
+Check for `COMMIT` before proceeding. On error, review the message and leave
+unverified records alone. Restart the app when you finish.
+
+```sh
+docker compose start app
+```
+
+### Source installation with psql
+
+Inspect the same two queries using an operator account connected to the
+installation database. After the same ownership review, run the recovery
+script using your usual database connection parameters.
+
+```sh
+psql -v record_id=PROJECT_ID -v tenant_id=TENANT_UUID -f scripts/recover_project_owner.sql
+```
+
+### What recovery changes
+
+This operation assigns one Frame project. It refuses an existing assignment,
+an inactive or missing organization, a conflicting project name, or linked
+documents with missing or different ownership. It never reassigns documents.
+If a project exists only in the old shard tables, create a new project in the
+app and attach only the documents you have independently verified.
+
+After restarting, check the Projects page and explicitly select the case.
+The selection is shared across sessions within the organization. New uploads
+capture that selection at intake. Clearing it leaves future uploads unassigned.
+Existing documents keep their assignments. Projects organize casework within
+the local workspace. They do not restrict access between people.

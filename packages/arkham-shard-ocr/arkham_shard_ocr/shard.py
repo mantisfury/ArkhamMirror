@@ -203,6 +203,11 @@ class OCRShard(ArkhamShard):
 
     def _select_engine(self, requested):
         engine = requested or self._default_engine
+        from arkham_frame.file_worker import required
+        if required() and engine == "qwen":
+            raise ValueError("Docker supports isolated Tesseract OCR only")
+        if required() and engine == "paddle":
+            return "tesseract"
         if engine == "paddle" and find_spec("paddleocr") is None:
             return "tesseract"
         if engine not in {"tesseract", "paddle", "qwen"}:
@@ -435,7 +440,7 @@ class OCRShard(ArkhamShard):
         elif is_pdf:
             # PDF - convert to images and OCR each page
             logger.info(f"Converting PDF to images for OCR: {file_path}")
-            result = await self._ocr_pdf_file(
+            result = await self.ocr_pdf_file(
                 pdf_path=str(file_path),
                 document_id=document_id,
                 engine=selected_engine,
@@ -453,25 +458,18 @@ class OCRShard(ArkhamShard):
                 "error": f"Unsupported file type for OCR: {mime_type}",
             }
 
-        # Emit completion event
-        if event_bus:
-            await event_bus.emit(
-                "ocr.document.completed",
-                result,
-                source="ocr-shard",
-            )
-
         return result
 
-    async def _ocr_pdf_file(
+    async def ocr_pdf_file(
         self,
         pdf_path: str,
         document_id: str,
         engine: str,
         language: str,
+        native_pages: list[str] | None = None,
     ) -> dict:
         """
-        Convert a PDF to images and OCR each page.
+        Recognize PDF pages, preserving selectable text supplied by intake.
 
         Args:
             pdf_path: Path to the PDF file
@@ -483,6 +481,33 @@ class OCRShard(ArkhamShard):
             OCR results dict
         """
         import tempfile
+        from arkham_frame.file_worker import required, process_file
+        if required():
+            from arkham_frame.file_results import Scans
+            if self._select_engine(engine) != "tesseract":
+                raise ValueError("Docker supports isolated Tesseract OCR only")
+            count = None if native_pages is None else len(native_pages)
+            scans = [i for i, page in enumerate(native_pages or []) if not page.strip()]
+            if len(scans) > 100:
+                raise ValueError("PDF OCR supports up to 100 scanned pages per document")
+            async with self._pdf_render_slots:
+                reply = await asyncio.to_thread(
+                    process_file, "ocr-pdf", pdf_path, count=count, scans=scans, language=language
+                )
+            pages = Scans.model_validate(reply).model_dump(exclude_none=True)["pages"]
+            if (count is None and len(pages) > 100) or (count is not None and len(pages) != count):
+                raise ValueError("PDF page counts disagree")
+            for i, page in enumerate(pages):
+                if page["page"] != i + 1:
+                    raise ValueError("Invalid OCR page order")
+                if native_pages and native_pages[i].strip():
+                    pages[i] = {"page": i + 1, "text": native_pages[i]}
+            return {
+                "document_id": document_id, "engine": "tesseract", "status": "completed",
+                "pages_processed": len(pages), "total_pages": len(pages),
+                "total_text": "\n\n".join(p["text"] for p in pages), "page_results": pages,
+            }
+
         from pdf2image import convert_from_path, pdfinfo_from_path
 
         # Render at most one bounded page at a time. Private paths are generated
@@ -491,12 +516,20 @@ class OCRShard(ArkhamShard):
             deadline = time.monotonic() + 120
             metadata = await asyncio.to_thread(pdfinfo_from_path, pdf_path, timeout=10)
             count = int(metadata["Pages"])
-            if not 1 <= count <= 100:
-                raise ValueError("PDF OCR supports 1 to 100 pages per document")
+            if native_pages is not None and count != len(native_pages):
+                raise ValueError("PDF page counts disagree")
+            render_count = count if native_pages is None else sum(
+                not page.strip() for page in native_pages
+            )
+            if count < 1 or render_count > 100:
+                raise ValueError("PDF OCR supports up to 100 scanned pages per document")
             pages = []
             engines = set()
             with tempfile.TemporaryDirectory(prefix="arkham_ocr_") as temp:
                 for page in range(1, count + 1):
+                    if native_pages is not None and native_pages[page - 1].strip():
+                        pages.append({"page": page, "text": native_pages[page - 1]})
+                        continue
                     if time.monotonic() >= deadline:
                         raise ValueError("PDF OCR exceeded the document processing time limit")
                     files = await asyncio.to_thread(
@@ -543,16 +576,6 @@ class OCRShard(ArkhamShard):
         Returns:
             Combined OCR results for all pages
         """
-        # Emit start event
-        event_bus = self._frame.get_service("events")
-        if event_bus:
-            await event_bus.emit(
-                "ocr.document.started",
-                {"document_id": document_id, "engine": engine or self._default_engine},
-                source="ocr-shard",
-            )
-
-        # Get document pages from documents service
         doc_service = self._frame.get_service("documents")
         if not doc_service:
             raise RuntimeError("Documents service not available")
@@ -563,6 +586,15 @@ class OCRShard(ArkhamShard):
             {"id": document_id, "owner": str(self.get_tenant_id())},
         ):
             raise FileNotFoundError("Document unavailable")
+
+        # Only publish an OCR job after verifying ownership of the document.
+        event_bus = self._frame.get_service("events")
+        if event_bus:
+            await event_bus.emit(
+                "ocr.document.started",
+                {"document_id": document_id, "engine": engine or self._default_engine},
+                source="ocr-shard",
+            )
 
         # Get pages for document (returns Page objects with image_path)
         pages = await doc_service.get_document_pages(document_id)
@@ -575,13 +607,13 @@ class OCRShard(ArkhamShard):
         if not pages_with_images:
             # No page images - fall back to OCR'ing the original file
             logger.info(f"No page images for document {document_id}, falling back to original file OCR")
-            return await self._ocr_document_from_file(
+            result = await self._ocr_document_from_file(
                 document_id=document_id,
                 doc_service=doc_service,
                 engine=engine,
                 language=language,
-                event_bus=event_bus,
             )
+            return await self._save_document_ocr(doc_service, event_bus, result)
 
         # OCR pages in parallel with concurrency limit
         selected_engine = self._select_engine(engine)
@@ -634,12 +666,29 @@ class OCRShard(ArkhamShard):
             "status": "completed",
         }
 
-        # Emit completion event
-        if event_bus:
-            await event_bus.emit(
-                "ocr.document.completed",
-                result,
-                source="ocr-shard",
+        return await self._save_document_ocr(doc_service, event_bus, result)
+
+    async def _save_document_ocr(self, documents, events, result: dict) -> dict:
+        """A failed OCR pass must never replace usable text or trigger indexing."""
+        if result["status"] == "failed":
+            return result
+        pages = result["page_results"]
+        unreadable = [str(p["page"]) for p in pages if p.get("error") or not p.get("text", "").strip()]
+        if unreadable:
+            result.update(status="failed", error="No readable text on page(s) " + ", ".join(unreadable))
+            return result
+
+        from arkham_frame.services.documents import DocumentIndexError
+
+        try:
+            await documents.index_document(
+                self._frame, result["document_id"], {p["page"]: p["text"] for p in pages}
             )
+        except DocumentIndexError as exc:
+            result.update(status="failed", error=str(exc))
+            return result
+        result["index_handled"] = True
+        if events:
+            await events.emit("ocr.document.completed", result, source="ocr-shard")
 
         return result

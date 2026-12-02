@@ -1,5 +1,6 @@
 """Anomalies Shard API endpoints."""
 
+import asyncio
 import logging
 import time
 from typing import Annotated, Any, Dict, List, Optional, TYPE_CHECKING
@@ -7,6 +8,8 @@ from typing import Annotated, Any, Dict, List, Optional, TYPE_CHECKING
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
+
+from arkham_frame.document_scans import read_scan_input
 
 if TYPE_CHECKING:
     from .shard import AnomaliesShard
@@ -1190,69 +1193,13 @@ async def scan_hidden_content(
             detail="Hidden content detector not available"
         )
 
-    # Get document metadata and file path
-    if not _db:
-        raise HTTPException(status_code=503, detail="Database not available")
+    original = await read_scan_input(_db, _storage, body.doc_id)
+    from .hidden_content import HiddenContentDetector
 
-    doc_row = await _db.fetch_one(
-        """SELECT id, filename, storage_id, mime_type, file_size, metadata
-           FROM arkham_frame.documents WHERE id = :doc_id""",
-        {"doc_id": body.doc_id}
-    )
-
-    if not doc_row:
-        raise HTTPException(status_code=404, detail=f"Document {body.doc_id} not found")
-
-    # Get storage path from storage_id or metadata
-    storage_id = doc_row.get("storage_id")
-    metadata = doc_row.get("metadata") or {}
-    if isinstance(metadata, str):
-        import json
-        try:
-            metadata = json.loads(metadata)
-        except json.JSONDecodeError:
-            metadata = {}
-
-    storage_path = metadata.get("storage_path")
-    if not storage_id and not storage_path:
-        raise HTTPException(
-            status_code=400,
-            detail="Document has no associated file storage"
-        )
-
-    # Read file content using storage service
-    try:
-        if _storage and storage_id:
-            file_data = (await _storage.retrieve(storage_id))[0]
-        elif storage_path:
-            from pathlib import Path
-            file_data = Path(storage_path).read_bytes()
-        else:
-            raise ValueError("No storage path available")
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to read file: {e}"
-        )
-
-    # Get file extension
-    filename = doc_row.get("filename", "")
-    file_ext = "." + filename.rsplit(".", 1)[-1] if "." in filename else ""
-    mime_type = doc_row.get("mime_type", "")
-
-    # Configure detector if custom config provided
-    if body.config:
-        config = HiddenContentConfig(**body.config)
-        shard.hidden_detector.config = config
-
-    # Perform scan (use storage_path for file path reference)
-    file_path = storage_path or storage_id
-    scan_result = shard.hidden_detector.full_scan(
-        doc_id=body.doc_id,
-        file_path=file_path,
-        file_data=file_data,
-        file_extension=file_ext,
-        mime_type=mime_type,
+    detector = (HiddenContentDetector(HiddenContentConfig(**body.config))
+                if body.config else shard.hidden_detector)
+    scan_result = await asyncio.to_thread(
+        original.scan, detector, file_extension=original.extension
     )
 
     # Store the scan result
@@ -1380,62 +1327,15 @@ async def quick_scan_hidden_content(
 
     for doc_id in body.doc_ids:
         try:
-            # Get document file path
-            doc_row = await _db.fetch_one(
-                """SELECT storage_id, metadata FROM arkham_frame.documents WHERE id = :doc_id""",
-                {"doc_id": doc_id}
-            )
-
-            if not doc_row:
-                results.append({
-                    "doc_id": doc_id,
-                    "error": "Document not found",
-                })
-                continue
-
-            # Get storage path from storage_id or metadata
-            storage_id = doc_row.get("storage_id")
-            doc_metadata = doc_row.get("metadata") or {}
-            if isinstance(doc_metadata, str):
-                import json
-                try:
-                    doc_metadata = json.loads(doc_metadata)
-                except json.JSONDecodeError:
-                    doc_metadata = {}
-
-            storage_path = doc_metadata.get("storage_path")
-            if not storage_id and not storage_path:
-                results.append({
-                    "doc_id": doc_id,
-                    "error": "Document has no storage path",
-                })
-                continue
-
-            # Read file content
-            try:
-                if _storage and storage_id:
-                    file_data = (await _storage.retrieve(storage_id))[0]
-                elif storage_path:
-                    from pathlib import Path
-                    file_data = Path(storage_path).read_bytes()
-                else:
-                    raise ValueError("No storage path available")
-            except Exception as e:
-                results.append({
-                    "doc_id": doc_id,
-                    "error": f"Failed to read file: {e}",
-                })
-                continue
-
-            # Quick entropy scan
-            quick_result = shard.hidden_detector.quick_scan(doc_id, file_data)
-            results.append(quick_result)
-
-        except Exception as e:
-            results.append({
-                "doc_id": doc_id,
-                "error": str(e),
-            })
+            original = await read_scan_input(_db, _storage, doc_id)
+            results.append(shard.hidden_detector.quick_scan(doc_id, original.data))
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+            results.append({"doc_id": doc_id, "error": exc.detail})
+        except Exception:
+            logger.exception("Hidden content quick scan failed")
+            results.append({"doc_id": doc_id, "error": "Scan failed"})
 
     # Summary
     requires_full_scan = [r for r in results if r.get("requires_full_scan")]

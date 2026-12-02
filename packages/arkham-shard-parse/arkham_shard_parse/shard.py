@@ -1,6 +1,11 @@
 """Parse Shard - Entity extraction and NER."""
 
+import asyncio
 import logging
+from uuid import UUID
+from weakref import WeakValueDictionary
+
+from arkham_frame.middleware.tenant import get_current_tenant_id, set_current_tenant_id
 import uuid
 from pathlib import Path
 
@@ -44,6 +49,7 @@ class ParseShard(ArkhamShard):
 
         self._frame = None
         self._config = None
+        self._parse_locks = WeakValueDictionary()
 
     async def initialize(self, frame) -> None:
         """
@@ -116,6 +122,7 @@ class ParseShard(ArkhamShard):
         # Subscribe to events
         if event_bus:
             await event_bus.subscribe("ingest.job.completed", self._on_document_ingested)
+            await event_bus.subscribe("ocr.document.completed", self._on_document_ingested)
             await event_bus.subscribe("worker.job.completed", self._on_worker_completed)
 
         logger.info("Parse Shard initialized")
@@ -137,6 +144,7 @@ class ParseShard(ArkhamShard):
             event_bus = self._frame.get_service("events")
             if event_bus:
                 await event_bus.unsubscribe("ingest.job.completed", self._on_document_ingested)
+                await event_bus.unsubscribe("ocr.document.completed", self._on_document_ingested)
                 await event_bus.unsubscribe("worker.job.completed", self._on_worker_completed)
 
         self.ner_extractor = None
@@ -153,86 +161,26 @@ class ParseShard(ArkhamShard):
         """Return FastAPI router for this shard."""
         return router
 
-    async def _on_document_ingested(self, event: dict) -> None:
-        """
-        Handle document ingestion completion.
-
-        Automatically trigger parsing for newly ingested documents.
-        """
-        # EventBus wraps events: {"event_type": ..., "payload": {...}, "source": ...}
-        payload = event.get("payload", event)  # Support both wrapped and unwrapped
-        job_id = payload.get("job_id")
-        result = payload.get("result", {})
-        doc_id = result.get("document_id")
-
-        if not doc_id:
-            logger.debug(f"No document_id in ingest.job.completed event, skipping parse")
-            return
-
-        logger.info(f"Auto-parsing document {doc_id} after ingestion")
-
+    async def _notify(self, event_type: str, payload: dict, source: str):
+        """Notifications enrich the index. Their failure cannot undo stored text."""
         try:
-            # Parse document directly (extracts entities, creates and saves chunks)
-            parse_result = await self.parse_document(doc_id, save_chunks=True)
+            await self._frame.get_service("events").emit(event_type, payload, source=source)
+        except Exception:
+            logger.exception("Could not notify listeners for %s", event_type)
 
-            logger.info(
-                f"Document {doc_id} parsed: {parse_result.get('total_entities', 0)} entities, "
-                f"{parse_result.get('chunks_saved', 0)} chunks saved"
-            )
-
-            # Emit completion event with IDs for provenance tracking
-            event_bus = self._frame.get_service("events")
-            if event_bus:
-                await event_bus.emit(
-                    "parse.document.completed",
-                    {
-                        "document_id": doc_id,
-                        "entities": parse_result.get("total_entities", 0),
-                        "chunks": parse_result.get("total_chunks", 0),
-                        "chunks_saved": parse_result.get("chunks_saved", 0),
-                        "entities_saved": parse_result.get("entities_saved", 0),
-                        "chunk_ids": parse_result.get("chunk_ids", []),
-                        "entity_ids": parse_result.get("entity_ids", []),
-                        "output_ids": parse_result.get("chunk_ids", []),  # For provenance linking
-                        "output_table": "arkham_document_chunks",
-                    },
-                    source="parse-shard",
-                )
-
-        except Exception as e:
-            logger.error(f"Failed to parse document {doc_id}: {e}")
+    async def _on_document_ingested(self, event: dict) -> None:
+        """Process saved pages after ingestion or manual OCR."""
+        payload = event.get("payload", event)
+        if payload.get("index_handled"):
+            return  # Intake and manual OCR already awaited mandatory indexing.
+        doc_id = payload.get("document_id") or (payload.get("result") or {}).get("document_id")
+        if doc_id:
+            await self.parse_document(doc_id)
 
     async def _on_worker_completed(self, event: dict) -> None:
-        """Handle worker job completion."""
-        # EventBus wraps events: {"event_type": ..., "payload": {...}, "source": ...}
-        payload = event.get("payload", event)  # Support both wrapped and unwrapped
-        job_type = payload.get("job_type")
-
-        if job_type == "parse_document":
-            result = payload.get("result", {})
-            doc_id = result.get("document_id")
-
-            if doc_id:
-                logger.info(f"Document {doc_id} parsing completed")
-
-                # Emit parse completion event with IDs for provenance tracking
-                event_bus = self._frame.get_service("events")
-                if event_bus:
-                    await event_bus.emit(
-                        "parse.document.completed",
-                        {
-                            "document_id": doc_id,
-                            "entities": result.get("total_entities", 0),
-                            "chunks": result.get("total_chunks", 0),
-                            "chunks_saved": result.get("chunks_saved", 0),
-                            "entities_saved": result.get("entities_saved", 0),
-                            "chunk_ids": result.get("chunk_ids", []),
-                            "entity_ids": result.get("entity_ids", []),
-                            "output_ids": result.get("chunk_ids", []),  # For provenance linking
-                            "output_table": "arkham_document_chunks",
-                        },
-                        source="parse-shard",
-                    )
+        payload = event.get("payload", event)
+        if payload.get("job_type") == "parse_document":
+            await self._on_document_ingested(event)
 
     # --- Public API for other shards ---
 
@@ -283,17 +231,66 @@ class ParseShard(ArkhamShard):
             "processing_time_ms": processing_time,
         }
 
+    async def document_owner(self, document_id: str) -> UUID:
+        db = self._frame.get_service("database")
+        row = await db.fetch_one(
+            "SELECT tenant_id FROM arkham_frame.documents WHERE id=:id",
+            {"id": document_id},
+        )
+        current = get_current_tenant_id()
+        if not row or not row["tenant_id"] or (current and str(current) != str(row["tenant_id"])):
+            raise FileNotFoundError("Document unavailable")
+        return UUID(str(row["tenant_id"]))
+
+    async def index_local_text(self, document_id: str) -> dict:
+        """Index team uploads without models, optional extractors or downstream events."""
+        owner = await self.document_owner(document_id)
+        if owner != get_current_tenant_id():
+            raise FileNotFoundError("Document unavailable")
+        documents = self._frame.get_service("documents")
+        chunks = []
+        chunker = TextChunker(chunk_size=2048, overlap=80, method="fixed")
+        for page in await documents.get_document_pages(document_id):
+            for chunk in chunker.chunk_text(page.text or "", document_id, page.page_number):
+                chunk.chunk_index = len(chunks)
+                chunks.append(chunk)
+        count, _ = await self._save_chunks(document_id, chunks, documents, notify=False)
+        return {"chunks_saved": count, "total_chunks": len(chunks)}
+
     async def parse_document(self, document_id: str, save_chunks: bool = True) -> dict:
-        """
-        Parse a full document.
+        """Parse in the document's organization, including work dispatched after a request ends."""
+        if not self._frame.get_service("documents"):
+            raise RuntimeError("Document service not available")
+        lock = self._parse_locks.setdefault(document_id, asyncio.Lock())
+        async with lock:
+            owner = await self.document_owner(document_id)
+            previous = get_current_tenant_id()
+            set_current_tenant_id(owner)
+            try:
+                result = await self._parse_pages(document_id, save_chunks)
+                bus = self._frame.get_service("events")
+                if save_chunks and bus and result.get("pages_processed"):
+                    await self._notify(
+                        "parse.document.completed",
+                        {
+                            "document_id": document_id,
+                            "tenant_id": str(owner),
+                            "entities": result["total_entities"],
+                            "chunks": result["total_chunks"],
+                            "chunks_saved": result["chunks_saved"],
+                            "entities_saved": result["entities_saved"],
+                            "chunk_ids": result["chunk_ids"],
+                            "entity_ids": result["entity_ids"],
+                            "output_ids": result["chunk_ids"],
+                            "output_table": "arkham_document_chunks",
+                        },
+                        source="parse-shard",
+                    )
+                return result
+            finally:
+                set_current_tenant_id(previous)
 
-        Args:
-            document_id: Document to parse
-            save_chunks: Whether to persist chunks to database
-
-        Returns:
-            Parse result dict
-        """
+    async def _parse_pages(self, document_id: str, save_chunks: bool) -> dict:
         from time import time
 
         start_time = time()
@@ -306,11 +303,12 @@ class ParseShard(ArkhamShard):
         # Get all pages for the document
         pages = await doc_service.get_document_pages(document_id)
 
-        if not pages:
+        if not any(page.text and page.text.strip() for page in pages):
             logger.warning(f"No pages found for document {document_id}")
             return {
                 "document_id": document_id,
                 "entities": [],
+                "dates": [],
                 "chunks": [],
                 "total_entities": 0,
                 "total_chunks": 0,
@@ -323,57 +321,73 @@ class ParseShard(ArkhamShard):
         all_dates = []
         all_relationships = []
 
+        metadata_error = None
         for page in pages:
             if not page.text:
                 continue
 
-            # Extract entities from this page
-            entities = self.ner_extractor.extract(page.text, document_id)
-            all_entities.extend(entities)
+            try:
+                # Extract entities from this page
+                entities = self.ner_extractor.extract(page.text, document_id)
+                for entity in entities:
+                    entity.page_number = page.page_number
+                all_entities.extend(entities)
 
-            # Extract dates
-            dates = self.date_extractor.extract(page.text, document_id)
-            all_dates.extend(dates)
+                # Extract dates
+                dates = self.date_extractor.extract(page.text, document_id)
+                all_dates.extend(dates)
 
-            # Extract relationships
-            relationships = self.relation_extractor.extract(page.text, entities, document_id)
-            all_relationships.extend(relationships)
+                # Extract relationships
+                relationships = self.relation_extractor.extract(page.text, entities, document_id)
+                all_relationships.extend(relationships)
+            except Exception:
+                logger.exception("Optional extraction failed for %s page %s", document_id, page.page_number)
+                metadata_error = "Indexed text. Entity, relationship or date extraction was incomplete."
 
             # Chunk this page's text
             chunks = self.chunker.chunk_text(page.text, document_id, page.page_number)
-            all_chunks.extend(chunks)
+            for chunk in chunks:
+                chunk.chunk_index = len(all_chunks)
+                all_chunks.append(chunk)
 
         # Save chunks to database if requested
         chunks_saved = 0
         chunk_ids = []
-        if save_chunks and all_chunks:
+        if save_chunks:
             chunks_saved, chunk_ids = await self._save_chunks(document_id, all_chunks, doc_service)
 
         # Save entities to database via EntityService
         entities_saved = 0
         entity_ids = []
         entity_service = self._frame.get_service("entities")
-        if entity_service and all_entities:
-            entities_saved, entity_ids = await self._save_entities(document_id, all_entities, entity_service)
+        if save_chunks and entity_service and not metadata_error:
+            try:
+                entities_saved, entity_ids = await self._save_entities(document_id, all_entities, entity_service)
+            except Exception:
+                logger.exception("Could not save entities for %s", document_id)
+                metadata_error = "Indexed text. Saving entity data failed."
 
         # Emit entity extraction event for Entities shard to process
         event_bus = self._frame.get_service("events")
-        if event_bus and all_entities:
+        if save_chunks and event_bus and not metadata_error:
             entity_data = []
             for entity in all_entities:
                 entity_type_val = entity.entity_type.value if hasattr(entity.entity_type, 'value') else str(entity.entity_type)
                 entity_data.append({
                     "text": entity.text,
+                    "page_number": entity.page_number,
                     "entity_type": entity_type_val,
                     "start_offset": getattr(entity, 'start_char', 0),
                     "end_offset": getattr(entity, 'end_char', 0),
                     "confidence": getattr(entity, 'confidence', 0.85),
                     "sentence": getattr(entity, 'sentence', None),
                 })
-            await event_bus.emit(
+            await self._notify(
                 "parse.entity.extracted",
                 {
                     "document_id": document_id,
+                    "complete": True,
+                    "tenant_id": str(get_current_tenant_id()),
                     "entities": entity_data,
                 },
                 source="parse-shard",
@@ -381,7 +395,7 @@ class ParseShard(ArkhamShard):
             logger.debug(f"Emitted parse.entity.extracted event with {len(entity_data)} entities")
 
         # Emit relationship extraction event for Entities shard to process
-        if event_bus and all_relationships:
+        if save_chunks and event_bus and not metadata_error:
             relationship_data = []
             for rel in all_relationships:
                 relationship_data.append({
@@ -391,10 +405,12 @@ class ParseShard(ArkhamShard):
                     "confidence": rel.confidence,
                     "evidence_text": rel.evidence_text,
                 })
-            await event_bus.emit(
+            await self._notify(
                 "parse.relationships.extracted",
                 {
                     "document_id": document_id,
+                    "complete": True,
+                    "tenant_id": str(get_current_tenant_id()),
                     "relationships": relationship_data,
                 },
                 source="parse-shard",
@@ -421,10 +437,11 @@ class ParseShard(ArkhamShard):
             "chunk_ids": chunk_ids,  # For provenance tracking
             "entity_ids": entity_ids,  # For provenance tracking
             "pages_processed": len(pages),
+            "metadata_warning": metadata_error,
             "processing_time_ms": processing_time,
         }
 
-    async def _save_chunks(self, document_id: str, chunks: list, doc_service) -> tuple[int, list[str]]:
+    async def _save_chunks(self, document_id: str, chunks: list, doc_service, *, notify=True) -> tuple[int, list[str]]:
         """
         Save chunks to the database.
 
@@ -436,42 +453,25 @@ class ParseShard(ArkhamShard):
         Returns:
             Tuple of (number of chunks saved, list of chunk IDs)
         """
-        saved_count = 0
-        chunk_ids = []
-
-        for chunk in chunks:
-            try:
-                saved_chunk = await doc_service.add_chunk(
-                    doc_id=document_id,
-                    chunk_index=chunk.chunk_index,
-                    text=chunk.text,
-                    start_char=chunk.char_start,
-                    end_char=chunk.char_end,
-                    page_number=chunk.page_number,
-                    token_count=chunk.token_count,
-                    metadata={
-                        "chunk_method": chunk.chunk_method,
-                        "original_id": chunk.id,
-                    },
-                )
-                saved_count += 1
-                if saved_chunk and hasattr(saved_chunk, 'id'):
-                    chunk_ids.append(saved_chunk.id)
-            except Exception as e:
-                logger.error(f"Failed to save chunk {chunk.chunk_index}: {e}")
-
-        # Update document's chunk_count
-        if saved_count > 0:
-            await doc_service.update_chunk_count(document_id)
-
-        logger.debug(f"Saved {saved_count}/{len(chunks)} chunks for document {document_id}")
+        chunk_ids = await doc_service.replace_document_chunks(document_id, [
+            {
+                "chunk_index": chunk.chunk_index, "text": chunk.text,
+                "start_char": chunk.char_start, "end_char": chunk.char_end,
+                "page_number": chunk.page_number, "token_count": chunk.token_count,
+                "metadata": {"chunk_method": chunk.chunk_method, "original_id": chunk.id},
+            }
+            for chunk in chunks
+        ])
+        saved_count = len(chunk_ids)
+        for chunk, saved_id in zip(chunks, chunk_ids):
+            chunk.id = saved_id
 
         # Emit chunk creation events for provenance tracking
-        if chunk_ids:
+        if chunk_ids and notify:
             event_bus = self._frame.get_service("events")
             if event_bus:
                 # Emit batch event with all chunk IDs
-                await event_bus.emit(
+                await self._notify(
                     "chunks.batch.created",
                     {
                         "document_id": document_id,
@@ -482,7 +482,7 @@ class ParseShard(ArkhamShard):
                 )
                 # Also emit individual created events for each chunk (for provenance artifact creation)
                 for chunk_id in chunk_ids:
-                    await event_bus.emit(
+                    await self._notify(
                         "chunks.chunk.created",
                         {
                             "id": chunk_id,
@@ -506,9 +506,6 @@ class ParseShard(ArkhamShard):
         Returns:
             Tuple of (number of entities saved, list of entity IDs)
         """
-        saved_count = 0
-        entity_ids = []
-
         # Map parse shard EntityType to Frame EntityType
         from arkham_frame.services.entities import EntityType as FrameEntityType
 
@@ -516,6 +513,7 @@ class ParseShard(ArkhamShard):
             "PERSON": FrameEntityType.PERSON,
             "ORG": FrameEntityType.ORGANIZATION,
             "GPE": FrameEntityType.LOCATION,
+            "LOC": FrameEntityType.LOCATION,
             "FAC": FrameEntityType.LOCATION,
             "DATE": FrameEntityType.DATE,
             "TIME": FrameEntityType.DATE,
@@ -533,41 +531,30 @@ class ParseShard(ArkhamShard):
             "OTHER": FrameEntityType.OTHER,
         }
 
+        mentions = []
         for entity in entities:
-            try:
-                # Get entity type value (may be enum or string)
-                entity_type_val = entity.entity_type.value if hasattr(entity.entity_type, 'value') else str(entity.entity_type)
-
-                # Map to Frame's EntityType
-                frame_entity_type = type_mapping.get(entity_type_val, FrameEntityType.OTHER)
-
-                saved_entity = await entity_service.create_entity(
-                    text=entity.text,
-                    entity_type=frame_entity_type,
-                    document_id=document_id,
-                    chunk_id=getattr(entity, 'source_chunk_id', None),
-                    start_offset=getattr(entity, 'start_char', 0),
-                    end_offset=getattr(entity, 'end_char', 0),
-                    confidence=getattr(entity, 'confidence', 0.85),
-                    metadata={
-                        "sentence": getattr(entity, 'sentence', None),
-                        "source": "parse-shard",
-                    },
-                )
-                saved_count += 1
-                if saved_entity and hasattr(saved_entity, 'id'):
-                    entity_ids.append(saved_entity.id)
-            except Exception as e:
-                logger.error(f"Failed to save entity '{entity.text}': {e}")
-
-        logger.debug(f"Saved {saved_count}/{len(entities)} entities for document {document_id}")
+            kind = getattr(entity.entity_type, "value", entity.entity_type)
+            mentions.append({
+                "text": entity.text,
+                "entity_type": type_mapping.get(kind, FrameEntityType.OTHER).value,
+                "chunk_id": entity.source_chunk_id,
+                "start_offset": entity.start_char,
+                "end_offset": entity.end_char,
+                "confidence": entity.confidence,
+                "metadata": {
+                    "source": "parse-shard", "sentence": entity.sentence,
+                    "page_number": entity.page_number,
+                },
+            })
+        entity_ids = await entity_service.replace_parsed_mentions(document_id, mentions)
+        saved_count = len(entity_ids)
 
         # Emit entity creation events for provenance tracking
         if entity_ids:
             event_bus = self._frame.get_service("events")
             if event_bus:
                 # Emit batch event with all entity IDs
-                await event_bus.emit(
+                await self._notify(
                     "entities.batch.created",
                     {
                         "document_id": document_id,
@@ -578,7 +565,7 @@ class ParseShard(ArkhamShard):
                 )
                 # Also emit individual created events for each entity (for provenance artifact creation)
                 for entity_id in entity_ids:
-                    await event_bus.emit(
+                    await self._notify(
                         "entities.entity.created",
                         {
                             "id": entity_id,

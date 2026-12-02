@@ -4,6 +4,11 @@ Tests for the EmbeddingManager.
 These tests verify the core embedding functionality.
 """
 
+import os
+import hashlib
+import types
+import sys
+
 import pytest
 import numpy as np
 
@@ -23,8 +28,28 @@ def config():
 
 
 @pytest.fixture
-def manager(config):
-    """Create an EmbeddingManager instance."""
+def manager(config, monkeypatch):
+    """Unit tests exercise the manager offline. Opt into real MiniLM with ARKHAM_TEST_MINILM=1."""
+    if os.environ.get("ARKHAM_TEST_MINILM") != "1":
+        class TestEncoder:
+            def __init__(self, name, device):
+                assert name == config.model and device == config.device
+
+            def get_sentence_embedding_dimension(self):
+                return 384
+
+            def encode(self, inputs, normalize_embeddings, **kwargs):
+                def encode_one(text):
+                    raw = hashlib.shake_256(text.encode()).digest(384)
+                    values = np.frombuffer(raw, dtype=np.int8).astype(float)
+                    return values / np.linalg.norm(values) if normalize_embeddings else values
+
+                if isinstance(inputs, str):
+                    return encode_one(inputs)
+                return np.array([encode_one(text) for text in inputs])
+        monkeypatch.setitem(sys.modules, "sentence_transformers", types.SimpleNamespace(
+            SentenceTransformer=TestEncoder))
+
     return EmbeddingManager(config)
 
 
@@ -101,7 +126,10 @@ def test_cache_clear(manager):
 def test_similarity_cosine(manager):
     """Test cosine similarity calculation."""
     emb1 = manager.embed_text("The cat sat on the mat")
-    emb2 = manager.embed_text("A feline rested on the rug")
+    if os.environ.get("ARKHAM_TEST_MINILM") == "1":
+        emb2 = manager.embed_text("A feline rested on the rug")
+    else:
+        emb2 = [v * 2 for v in emb1]  # Same direction, different magnitude.
     emb3 = manager.embed_text("Python programming language")
 
     # Similar sentences should have high similarity

@@ -1,11 +1,12 @@
 """Tests for Summary Shard API endpoints."""
 
 import pytest
+import pytest_asyncio
 from unittest.mock import AsyncMock, Mock, patch
 from fastapi.testclient import TestClient
 
 from arkham_shard_summary import SummaryShard
-from arkham_shard_summary.api import router, init_api
+from arkham_shard_summary.api import router
 from arkham_shard_summary.models import (
     Summary,
     SummaryType,
@@ -24,13 +25,13 @@ class MockFrame:
 
     def get_service(self, name: str):
         """Get a mock service."""
-        if name == "database" or name == "db":
-            return None
+        if name in {"database", "db"}:
+            return self.services.get("database")
 
         if name == "events":
             mock_events = Mock()
-            mock_events.subscribe = Mock()
-            mock_events.unsubscribe = Mock()
+            mock_events.subscribe = AsyncMock()
+            mock_events.unsubscribe = AsyncMock()
             mock_events.emit = AsyncMock()
             return mock_events
 
@@ -46,13 +47,13 @@ class MockFrame:
         return None
 
 
-@pytest.fixture
-async def shard():
+@pytest_asyncio.fixture
+async def shard(database):
     """Create and initialize a shard for testing."""
     shard = SummaryShard()
     frame = MockFrame()
+    frame.services["database"] = database
     await shard.initialize(frame)
-    init_api(shard)
     return shard
 
 
@@ -62,6 +63,7 @@ def client(shard):
     from fastapi import FastAPI
 
     app = FastAPI()
+    app.state.summary_shard = shard
     app.include_router(router)
 
     return TestClient(app)

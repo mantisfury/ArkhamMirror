@@ -1523,7 +1523,7 @@ class ProvenanceShard(ArkhamShard):
                 """
                 SELECT c.*, COUNT(l.id) as link_count
                 FROM arkham_provenance_chains c
-                LEFT JOIN arkham_provenance_links l ON l.chain_id = c.id
+                LEFT JOIN arkham_provenance_links l ON l.chain_id = c.id AND l.tenant_id = c.tenant_id
                 WHERE c.id = :id AND c.tenant_id = :tenant_id
                 GROUP BY c.id
                 """,
@@ -1534,7 +1534,7 @@ class ProvenanceShard(ArkhamShard):
                 """
                 SELECT c.*, COUNT(l.id) as link_count
                 FROM arkham_provenance_chains c
-                LEFT JOIN arkham_provenance_links l ON l.chain_id = c.id
+                LEFT JOIN arkham_provenance_links l ON l.chain_id = c.id AND l.tenant_id = c.tenant_id
                 WHERE c.id = :id
                 GROUP BY c.id
                 """,
@@ -1548,7 +1548,9 @@ class ProvenanceShard(ArkhamShard):
         chain_type: Optional[str] = None,
         status: Optional[str] = None,
         limit: int = 50,
-        offset: int = 0
+        offset: int = 0,
+        sort: str = "created_at",
+        order: str = "desc",
     ) -> List[Dict[str, Any]]:
         """List chains with filters."""
         if not self._db:
@@ -1576,14 +1578,16 @@ class ProvenanceShard(ArkhamShard):
 
         where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
 
+        column = {"created_at": "c.created_at", "updated_at": "c.updated_at", "title": "c.title"}[sort]
+        direction = {"asc": "ASC", "desc": "DESC"}[order]
         rows = await self._db.fetch_all(
             f"""
             SELECT c.*, COUNT(l.id) as link_count
             FROM arkham_provenance_chains c
-            LEFT JOIN arkham_provenance_links l ON l.chain_id = c.id
+            LEFT JOIN arkham_provenance_links l ON l.chain_id = c.id AND l.tenant_id = c.tenant_id
             {where_clause}
             GROUP BY c.id
-            ORDER BY c.created_at DESC
+            ORDER BY {column} {direction}, c.id
             LIMIT :limit OFFSET :offset
             """,
             params
@@ -1725,13 +1729,16 @@ class ProvenanceShard(ArkhamShard):
         if tenant_id:
             params["tenant_id"] = str(tenant_id)
 
+        if not await self.get_chain_impl(chain_id):
+            raise LookupError("Chain not found")
+
         # Get all links
         links = await self._db.fetch_all(
             f"SELECT * FROM arkham_provenance_links WHERE chain_id = :chain_id{tenant_filter}",
             params
         )
 
-        issues = []
+        issues = [] if links else [{"issue": "empty_chain"}]
 
         for link in links:
             # Check source artifact exists
@@ -1804,6 +1811,9 @@ class ProvenanceShard(ArkhamShard):
 
         import uuid
         import json
+
+        if not await self.get_chain_impl(chain_id):
+            raise ValueError("Chain not found")
 
         # Validate artifacts exist
         source = await self.get_artifact(source_artifact_id)
@@ -2115,7 +2125,9 @@ class ProvenanceShard(ArkhamShard):
 
                 queue.append((source_id, depth + 1, new_path))
 
-    async def get_lineage_impl(self, artifact_id: str) -> Dict[str, Any]:
+    async def get_lineage_impl(
+        self, artifact_id: str, direction: str = "both", max_depth: int = 20
+    ) -> Dict[str, Any]:
         """Get full lineage graph for an artifact."""
         if not self._db:
             raise RuntimeError("Shard not initialized")
@@ -2131,30 +2143,32 @@ class ProvenanceShard(ArkhamShard):
             return {"nodes": [], "edges": [], "root": None}
 
         # Get all ancestors from cache
-        ancestor_params: Dict[str, Any] = {"artifact_id": artifact_id}
+        ancestor_params: Dict[str, Any] = {"artifact_id": artifact_id, "max_depth": max_depth}
         if tenant_id:
             ancestor_params["tenant_id"] = str(tenant_id)
-        ancestors = await self._db.fetch_all(
+        ancestors = [] if direction == "downstream" else await self._db.fetch_all(
             f"""
             SELECT l.*, a.title, a.artifact_type, a.entity_id
             FROM arkham_provenance_lineage l
             JOIN arkham_provenance_artifacts a ON a.id = l.ancestor_id
             WHERE l.artifact_id = :artifact_id{tenant_filter}
+            AND l.depth <= :max_depth
             ORDER BY l.depth
             """,
             ancestor_params
         )
 
         # Get all descendants (artifacts that have this one as ancestor)
-        descendant_params: Dict[str, Any] = {"artifact_id": artifact_id}
+        descendant_params: Dict[str, Any] = {"artifact_id": artifact_id, "max_depth": max_depth}
         if tenant_id:
             descendant_params["tenant_id"] = str(tenant_id)
-        descendants = await self._db.fetch_all(
+        descendants = [] if direction == "upstream" else await self._db.fetch_all(
             f"""
             SELECT l.artifact_id, l.depth, a.title, a.artifact_type, a.entity_id
             FROM arkham_provenance_lineage l
             JOIN arkham_provenance_artifacts a ON a.id = l.artifact_id
             WHERE l.ancestor_id = :artifact_id{tenant_filter}
+            AND l.depth <= :max_depth
             ORDER BY l.depth
             """,
             descendant_params
@@ -2439,7 +2453,7 @@ class ProvenanceShard(ArkhamShard):
                 "report": "arkham_reports",
                 "letter": "arkham_letters",
                 "packet": "arkham_packets",
-                "project": "arkham_projects",
+                "project": "arkham_frame.projects",
                 "timeline": "arkham_timeline_events",
             }
 
@@ -2747,7 +2761,7 @@ class ProvenanceShard(ArkhamShard):
         Returns:
             Lineage graph with nodes and edges
         """
-        return await self.get_lineage_impl(artifact_id)
+        return await self.get_lineage_impl(artifact_id, direction)
 
     async def verify_chain(self, chain_id: str) -> Dict[str, Any]:
         """

@@ -1,383 +1,40 @@
-# SHATTERED Security Guide
+# ArkhamMirror security policy
 
-**Current support scope.** This release targets one operator on a trusted local Docker host. Shared hosting and the Traefik configuration below remain experimental. [Known limitations, account restrictions and test results](docs/known-limitations.md) · [Installation and upgrade guidance](STARTUP.md#upgrading-existing-docker-installations)
+## Supported use
 
+Use the [standard local Docker launcher](STARTUP.md#quick-start-docker---recommended) on a trusted machine for one investigator. **Remote access is unsafe and unsupported**, including LAN, public hosting, proxies and tunnels. Source development is for disposable data. Upgrading cannot disable a tunnel running elsewhere on your computer.
 
-This document covers security best practices for deploying and operating SHATTERED.
+Keep Docker Engine, your operating system and the browser updated. Use a separate operating system account, a strong owner password, full-disk encryption and tested encrypted backups. Store the database, complete document volume and private configuration together. Never commit credentials or share real case records in a public issue.
 
-## Table of Contents
+## Trust boundaries
 
-- [Quick Security Checklist](#quick-security-checklist)
-- [Authentication](#authentication)
-- [Authorization & Roles](#authorization--roles)
-- [Multi-Tenancy](#multi-tenancy)
-- [Network Security](#network-security)
-- [Rate Limiting](#rate-limiting)
-- [Audit Logging](#audit-logging)
-- [Experimental reverse proxy](#production-deployment-unqualified)
-- [Security Headers](#security-headers)
-- [Data Protection](#data-protection)
-- [Reporting Vulnerabilities](#reporting-vulnerabilities)
+The operator, host, Docker daemon and locally installed software must be trusted. The application must treat files, file worker replies, saved templates, external content and browser requests as untrusted. Sensitive assets include originals, parsed text, indexes, exports, account records, credentials and background job data. A local deployment still processes material from outside sources.
 
----
+- Only the browser relay may publish a port. It binds to IPv4 loopback. The packaged UI and API expect the same local origin. The app and database have no outbound gateway by default. Optional provider mode gives the app general outbound connectivity. It never authorizes remote access.
+- Decoding supported files must use the offline file worker. It must have no case volume, database connection, provider credentials or Docker socket. If the worker cannot produce a bounded result, processing must fail without starting a decoder in the application.
+- Every application API, including newly loaded shards, must require an active account unless explicitly public. First-time setup requires a one-time token obtained on the Docker host. Concurrent requests cannot claim the installation twice.
+- Legacy casework and installation maintenance are reserved for the owner of the original single organization. Shared features must check organization ownership and role. Unknown ownership stays hidden. Maintenance must preserve accounts and installation state.
+- Password and account privilege changes must invalidate prior sign-ins. Sign-out revokes the current sign-in. Background polling must not extend the idle deadline. Protect the browser profile as well as the login password.
+- Cap expensive operations and treat user-authored templates and imported text as data. Restrict generated files and all secondary access through exports, queues and event history. Never send credentials to an unapproved destination.
 
-## Quick Security Checklist
+## Access and operation
 
-For a local installation, generate unique secrets, keep port 8100 on loopback, and back up the database, document volume and private configuration together. The setup token is available to the Docker operator through `docker compose exec app python -m arkham_frame.auth.bootstrap`. The installation owner chooses the first password in the browser.
+[Known limitations](docs/known-limitations.md) describe the four shared features available to existing accounts and the restrictions on older databases. Selecting a project in the owner workspace changes the view and upload destination. It does not create access controls between projects.
 
----
+The optional [project teams pilot](docs/project-teams.md) is off by default. Only the installation owner can permanently enable it by confirming the change with their password. On activation, other accounts must sign in again. The server limits them to personal account functions and team casework. Administrators see every active project, analysts need an explicit assignment, and viewers have read-only access to projects delegated by their supervisor. Team access never enables a network listener. Host administrators and people with access to the database, files or backups are outside these account controls.
 
-## Authentication
+Each fresh installation should generate unique secrets with `python scripts/configure_local.py`. Do not replace the database password in an existing installation without rotating it in PostgreSQL. Browser sign-ins use signed tokens and a server-side session record. Keep the signing key private. Save work before the 15-minute inactivity lock or the default one-hour expiry. The browser may show a warning before expiry.
 
-### JWT-Based Authentication
+Requests share limits by client address. Activity through the relay may count against the same limit. API responses use cache restrictions. Browser responses restrict connections and scripts to the local origin and prevent framing. See the [network guide](docs/local-network.md) for checks on a running installation.
 
-SHATTERED uses JWT (JSON Web Tokens) for stateless authentication:
+## Reportable concerns
 
-- Tokens are signed with `AUTH_SECRET_KEY`
-- Default expiration: 1 hour (configurable via `JWT_LIFETIME_SECONDS`)
-- Tokens are stored in browser localStorage
+Report loss of case data, unauthorized reads or changes, unintended external communication, exposure of credentials, or a failure of any boundary above. State the version, setup, input source, required account privileges and actual impact. Explain whether the behavior affects the default installation. Remote access is unsupported. A defect that also matters locally remains reportable.
 
-### Secret Key Requirements
-
-```bash
-# Generate a secure key (minimum 32 bytes)
-python -c "import secrets; print(secrets.token_urlsafe(32))"
-```
-
-**Important**:
-- Never use the default key in production
-- Rotate keys periodically (existing sessions will be invalidated)
-- An unset key or a shipped example value gets a random process-local key. Set a
-  unique, persistent key for multi-worker deployments and to keep sessions after restarts.
-- Keep the key secret - do not commit to version control
-
-### Initial Setup
-
-On first access, SHATTERED prompts for initial configuration:
-
-1. **Tenant Creation**: Organization name and settings
-2. **Admin Account**: Email, password, and display name
-
-This is a one-time setup. After completion, the setup endpoint is disabled.
-
-### Password Requirements
-
-- Minimum 8 characters
-- No complexity requirements enforced (users should choose strong passwords)
-- Passwords are stored using FastAPI Users’ configured password hasher
-
----
-
-## Authorization & Roles
-
-### Role Hierarchy
-
-| Role | Description | Capabilities |
-|------|-------------|--------------|
-| **Admin** | Organization administrator | Organization account management and the reviewed shared features |
-| **Analyst** | Standard user | Create and edit within supported organization-scoped features |
-| **Viewer** | Read-only access | Read supported organization-scoped records |
-
-### Role-Based Access Control
-
-Endpoints are protected by role requirements:
-
-```python
-# Admin-only endpoints
-@router.get("/users", dependencies=[Depends(require_admin)])
-
-# Any authenticated user
-@router.get("/documents", dependencies=[Depends(require_auth)])
-```
-
-### Frontend Route Protection
-
-- `ProtectedRoute`: Requires authentication
-- `AdminRoute`: Requires admin role
-
-Unauthorized access redirects to login.
-
----
-
-## Multi-Tenancy
-
-### Tenant Isolation
-
-Templates, Letters, Reports and Packets scope their reviewed operations to the authenticated organization and role. Several older investigation services use installation-wide storage. A central route check reserves those services for the installation owner on the original single-organization database. Existing multi-organization installations retain account access and those four reviewed shards. The server denies access to legacy services when ownership is ambiguous. See the [upgrade instructions](STARTUP.md#upgrading-existing-docker-installations) for the effect on historical records.
-
----
-
-## Network Security
-
-### Development vs Production
-
-| Mode | Ports Exposed | Use Case |
-|------|---------------|----------|
-| Local Docker | 8100 on IPv4 loopback. PostgreSQL has no host port | Single-machine use |
-| Experimental proxy | 80, 443 only | Shared hosting is unqualified |
-
-### Experimental proxy network isolation
-
-Use Docker Engine 28 or newer for loopback port isolation. For shared LAN access,
-bind the app to the server's LAN address with `APP_BIND_ADDRESS`. The database
-stays inside the Docker network. The HTTPS overlay requires Compose 2.24.4 or newer.
-Restrict remote deployments to trusted clients with a VPN or enforce independent
-authentication at the proxy for the entire app. The Templates role checks cover
-template operations and shared-template generation. Other shard routes have
-their own access controls.
-
-Using `docker-compose.traefik.yml`:
-
-- Only Traefik exposes ports 80/443
-- PostgreSQL is internal only
-- Application communicates via Docker network
-
-### Firewall Recommendations
-
-```bash
-# Allow only HTTP/HTTPS
-ufw allow 80/tcp
-ufw allow 443/tcp
-ufw deny 5432/tcp   # Block external PostgreSQL
-```
-
----
-
-## Rate Limiting
-
-### Configuration
-
-```env
-RATE_LIMIT_DEFAULT=100/minute    # General API endpoints
-RATE_LIMIT_UPLOAD=20/minute      # File upload endpoints
-RATE_LIMIT_AUTH=10/minute        # Login/authentication endpoints
-```
-
-Throttled API requests receive HTTP 429 with a `Retry-After` header in seconds. Each client IP has separate budgets for sign-in and setup, multipart uploads, and general API traffic.
-
----
-
-## Audit Logging
-
-### Events Logged
-
-| Event Type | Trigger |
-|------------|---------|
-| `tenant.created` | Initial setup completed |
-| `user.created` | New user created by admin |
-| `user.updated` | User profile modified |
-| `user.deleted` | User removed from system |
-| `user.deactivated` | User account disabled |
-| `user.reactivated` | User account re-enabled |
-| `user.role.changed` | User role modified |
-
-### Audit Log Contents
-
-Each entry includes:
-- Timestamp (UTC)
-- Event type
-- Actor (user who performed action)
-- Target (affected resource)
-- IP address
-- User agent
-- Additional metadata
-
-### Retention
-
-Audit logs are stored indefinitely. Consider implementing log rotation for long-running deployments.
-
-### Accessing Logs
-
-- **UI**: Settings → Audit Log (admin only)
-- **API**: `GET /api/auth/audit`
-- **Export**: CSV or JSON via API
-
----
-
-## Production Deployment (unqualified)
-
-### Traefik Configuration
-
-The repository includes an experimental Traefik configuration:
-
-```bash
-docker compose -f docker-compose.yml -f docker-compose.traefik.yml up -d
-```
-
-### Let's Encrypt Certificates
-
-- Automatic certificate provisioning
-- Automatic renewal (30 days before expiry)
-- HTTP-01 challenge (requires port 80 access)
-
-### Certificate Storage
-
-```bash
-# Create with correct permissions
-touch traefik/acme.json
-chmod 600 traefik/acme.json
-```
-
-**Important**: `acme.json` must have 600 permissions or Traefik will refuse to start.
-
-### TLS Configuration
-
-- TLS 1.2 and 1.3 only (older versions disabled)
-- Strong cipher suites
-- HSTS enabled with 1-year max-age
-
----
-
-## Security Headers
-
-### Headers Applied
-
-| Header | Value | Purpose |
-|--------|-------|---------|
-| `Strict-Transport-Security` | `max-age=31536000; includeSubDomains; preload` | Force HTTPS |
-| `X-Content-Type-Options` | `nosniff` | Prevent MIME sniffing |
-| `X-Frame-Options` | `DENY` | Prevent clickjacking |
-| `X-XSS-Protection` | `1; mode=block` | XSS filter (legacy) |
-| `Referrer-Policy` | `strict-origin-when-cross-origin` | Limit referrer info |
-| `Content-Security-Policy` | See below | Control resource loading |
-
-### Content Security Policy
-
-```
-default-src 'self';
-script-src 'self' 'unsafe-inline' 'unsafe-eval';
-style-src 'self' 'unsafe-inline';
-img-src 'self' data: blob:;
-font-src 'self' data:;
-connect-src 'self' ws: wss:;
-frame-ancestors 'none';
-```
-
-**Note**: `unsafe-inline` and `unsafe-eval` are required for React development builds. Consider removing for production builds with pre-built assets.
-
----
-
-## Data Protection
-
-### Data at Rest
-
-- Database files stored on Docker volumes
-- Consider full-disk encryption for sensitive deployments
-- Regular backups recommended
-
-### Data in Transit
-
-- HTTPS enforced via Traefik in production
-- Internal Docker network for service-to-service communication
-- No sensitive data in URLs or query parameters
-
-### Sensitive Data Handling
-
-- Passwords stored as one-way hashes
-- JWT secrets never logged
-- API keys stored in environment variables (not in database)
-
-### File Upload Security
-
-- Filename sanitization (special characters removed)
-- Path traversal prevention
-- File type validation
-- Configurable allowed directories
-
----
-
-## CORS Configuration
-
-### Development (Default)
-
-```env
-# Allows localhost variants
-CORS_ORIGINS=http://localhost:3100,http://127.0.0.1:3100
-```
-
-### Production
-
-```env
-# Restrict to your domain only
-CORS_ORIGINS=https://your-domain.com
-```
-
-### With Traefik
-
-The `docker-compose.traefik.yml` automatically sets:
-
-```env
-CORS_ORIGINS=https://${DOMAIN}
-```
-
----
-
-## Environment Security
-
-### Required Variables
-
-| Variable | Description |
-|----------|-------------|
-| `AUTH_SECRET_KEY` | JWT signing key (generate securely) |
-| `POSTGRES_PASSWORD` | Database password |
-
-### Production Variables
-
-| Variable | Description |
-|----------|-------------|
-| `DOMAIN` | Your domain name |
-| `ACME_EMAIL` | Let's Encrypt notification email |
-| `CORS_ORIGINS` | Allowed CORS origins |
-
-### Secrets Management
-
-For production:
-- Use Docker secrets or environment files
-- Never commit `.env` to version control
-- Consider HashiCorp Vault or similar for enterprise
-
----
+[Regression coverage](docs/local-security-checks.md) describes tests for earlier reports. Passing tests, an offline configuration and the worker do not guarantee safe handling of every file. Use a disposable virtual machine with minimal copies for suspected hostile material. The host, exports and backups still need independent protection.
 
 ## Reporting Vulnerabilities
 
-If you discover a security vulnerability:
+Use [Report a vulnerability](https://github.com/mantisfury/ArkhamMirror/security/advisories/new) to contact the maintainer privately on GitHub. Do not open a public issue. Include the release tag or commit, installation method, affected feature, potential impact and steps to reproduce with synthetic data. Remove passwords, tokens and case records.
 
-1. **Do not** open a public GitHub issue
-2. Email security concerns to the maintainer
-3. Include:
-   - Description of the vulnerability
-   - Steps to reproduce
-   - Potential impact
-   - Suggested fix (if any)
-
-We aim to respond within 48 hours and provide a fix within 7 days for critical issues.
-
----
-
-## Security Roadmap
-
-### Implemented
-
-- [x] JWT authentication
-- [x] Role-based access control
-- [x] Multi-tenant data isolation
-- [x] Rate limiting
-- [x] CORS configuration
-- [x] Security headers
-- [x] XSS prevention (DOMPurify)
-- [x] Path traversal protection
-- [x] Audit logging
-- [x] HTTPS via Traefik
-
-### Planned
-
-- [ ] Login attempt logging
-- [ ] Session management (logout all devices)
-- [ ] Two-factor authentication (2FA)
-- [ ] API key authentication
-- [ ] IP allowlisting
-- [ ] Automated security scanning
-
----
-
-*Last updated: January 2026*
+We aim to acknowledge reports within 48 hours and address critical issues within 7 days. Timing depends on the scope of the fix and testing. We will coordinate disclosure and credit with the reporter.

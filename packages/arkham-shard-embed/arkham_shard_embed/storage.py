@@ -7,6 +7,9 @@ from uuid import uuid4
 logger = logging.getLogger(__name__)
 
 
+from arkham_frame.services.vectors import DistanceMetric, VectorPoint
+
+
 class VectorStore:
     """
     Wrapper for pgvector storage operations.
@@ -53,7 +56,7 @@ class VectorStore:
             await self.vectors_service.create_collection(
                 name=collection_name,
                 vector_size=vector_size,
-                distance=distance,
+                distance=DistanceMetric(distance.lower()),
             )
 
             logger.info(
@@ -108,12 +111,8 @@ class VectorStore:
 
         try:
             await self.vectors_service.upsert(
-                collection_name=collection_name,
-                points=[{
-                    "id": vector_id,
-                    "vector": vector,
-                    "payload": payload or {}
-                }]
+                collection=collection_name,
+                points=[VectorPoint(id=vector_id, vector=vector, payload=payload or {})]
             )
 
             logger.debug(f"Upserted vector {vector_id} to '{collection_name}'")
@@ -160,16 +159,12 @@ class VectorStore:
 
         try:
             points = [
-                {
-                    "id": vid,
-                    "vector": vec,
-                    "payload": pay
-                }
+                VectorPoint(id=vid, vector=vec, payload=pay)
                 for vid, vec, pay in zip(vector_ids, vectors, payloads)
             ]
 
             await self.vectors_service.upsert(
-                collection_name=collection_name,
+                collection=collection_name,
                 points=points
             )
 
@@ -215,7 +210,7 @@ class VectorStore:
                 f"(limit={limit})"
             )
 
-            return results
+            return [result.to_dict() for result in results]
 
         except Exception as e:
             logger.error(f"Search failed in '{collection_name}': {e}")
@@ -240,8 +235,8 @@ class VectorStore:
             return True
 
         try:
-            await self.vectors_service.delete(
-                collection_name=collection_name,
+            await self.vectors_service.delete_vectors(
+                collection=collection_name,
                 ids=vector_ids
             )
 
@@ -268,8 +263,8 @@ class VectorStore:
             True if successful, False otherwise
         """
         try:
-            await self.vectors_service.delete(
-                collection_name=collection_name,
+            await self.vectors_service.delete_by_filter(
+                collection=collection_name,
                 filter=filters
             )
 
@@ -291,8 +286,8 @@ class VectorStore:
             Dictionary with collection info, or None if not found
         """
         try:
-            info = await self.vectors_service.get_collection_info(collection_name)
-            return info
+            info = await self.vectors_service.get_collection(collection_name)
+            return info.to_dict()
         except Exception as e:
             logger.error(f"Failed to get info for '{collection_name}': {e}")
             return None
@@ -306,7 +301,7 @@ class VectorStore:
         """
         try:
             collections = await self.vectors_service.list_collections()
-            return collections
+            return [c.name for c in collections]
         except Exception as e:
             logger.error(f"Failed to list collections: {e}")
             return []

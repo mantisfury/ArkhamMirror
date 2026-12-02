@@ -129,6 +129,9 @@ class QwenWorker(BaseWorker):
             raise ValueError("Set VLM_ENDPOINT on the installation to authorize this provider")
         model = payload.get("model", DEFAULT_MODEL)
         prompt = payload.get("prompt", DEFAULT_OCR_PROMPT)
+        from arkham_frame.file_worker import required
+        if required():
+            raise ValueError("Docker supports isolated Tesseract OCR only")
         temperature = payload.get("temperature", 0.1)  # Low temp for OCR
         max_tokens = payload.get("max_tokens", 4096)
         extract_tables = payload.get("extract_tables", False)
