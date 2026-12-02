@@ -71,12 +71,12 @@ def call(client, path, method="GET", **kwargs):
     return request(client, method, path, **kwargs).json()
 
 
-def wait_job(client, job_id, name):
+def wait_job(client, job_id, name, *, expect_failure=False):
     deadline = time.monotonic() + 180
     while time.monotonic() < deadline:
         job = call(client, f"ingest/job/{job_id}")
         if job["status"] in {"failed", "dead", "completed"}:
-            if name == "blank.png":
+            if name == "blank.png" or expect_failure:
                 assert job["status"] == "failed" and job["error"], (name, job)
             else:
                 assert job["status"] == "completed", (name, job)
@@ -108,6 +108,17 @@ def create(client):
     for name, job_id in jobs.items():
         wait_job(client, job_id, name)
     assert upload("photo.png") == jobs["photo.png"]
+    # Do this before ANY manual OCR or parse. A retry could conceal a broken
+    # automatic extraction, parse subscription or timeline handoff.
+    ids = documents(client)
+    expected = {ids[name] for name in NAMES}
+    hits = call(client, "search/", "POST", json={"mode": "keyword", "query": "marigold"})
+    assert {row["doc_id"] for row in hits["items"]} == expected, hits
+    for name in sorted(NAMES):
+        events = call(client, f"timeline/document/{ids[name]}")["events"]
+        assert len(events) == 1 and events[0]["date_start"].startswith("2024-04-15"), (name, events)
+    print("Automatic search and timeline passed for all six documents before retries.")
+
     # Reprocessing must replace existing data without duplicating it.
     scan = documents(client)["scan.pdf"]
     manual = call(client, "ocr/document", "POST", json={"document_id": scan, "engine": "tesseract"})
@@ -181,6 +192,52 @@ def verify(client):
         assert NAMES <= found, (fmt, NAMES - found)
 
 
+def indexing_outage(client, phase):
+    """Fail a real upload before restart and repair the saved document afterward."""
+    project = call(client, "projects/active")["project_id"]
+    call(client, "projects/active", "PUT", json={"project_id": None})
+    name, marker = "index-retry.txt", "cloverfield"
+    original = (f"Delivery route {marker} resumed this morning. "
+                "The distribution center reopened after the repairs and sent two trucks to the next depot.")
+
+    def upload():
+        return call(client, "ingest/upload", "POST", files={
+            "file": (name, original.encode(), "text/plain"),
+        })["job_id"]
+
+    try:
+        if phase == "create":
+            call(client, "shards/parse/unload", "POST")
+            try:
+                failed_job = upload()
+                wait_job(client, failed_job, name, expect_failure=True)
+            finally:
+                call(client, "shards/load", "POST", json={"name": "parse"})
+
+        matches = [d for d in call(client, "documents/items")["items"] if d["filename"] == name]
+        assert len(matches) == 1, matches
+        doc = matches[0]
+        assert doc["status"] == "failed" and "index" in doc["processing_error"].lower(), doc
+        doc_id = doc["id"]
+        assert original in call(client, f"documents/{doc_id}/content")["content"]
+        job_id = upload()
+        job = call(client, f"ingest/job/{job_id}")
+        assert job["status"] == "failed" and job["error"], job
+        if phase == "create":
+            assert job_id == failed_job
+        else:
+            result = call(client, f"documents/items/{doc_id}/retry-index", "POST")
+            assert result["chunks_saved"] == 1, result
+            job = call(client, f"ingest/job/{job_id}")
+            assert job["status"] == "completed" and not job["error"], job
+            hits = call(client, "search/", "POST", json={"query": marker, "mode": "keyword"})
+            assert hits["total"] == 1 and hits["items"][0]["doc_id"] == doc_id, hits
+            assert upload() == job_id
+            print("Index outage remained visible after restart. Retry repaired the original upload.")
+    finally:
+        call(client, "projects/active", "PUT", json={"project_id": project})
+
+
 if __name__ == "__main__":
     phase = sys.argv[1]
     assert phase in {"create", "restart"}
@@ -192,4 +249,5 @@ if __name__ == "__main__":
         if phase == "create":
             create(client)
         verify(client)
+        indexing_outage(client, phase)
         print(f"Casework {phase} passed for six documents, search, entities, timeline and exports.")

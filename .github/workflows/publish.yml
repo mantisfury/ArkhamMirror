@@ -1,0 +1,122 @@
+name: Publish reviewed Docker images
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing stable Git tag on main (e.g. v2.3.0)
+        required: true
+        type: string
+      reviewed_run:
+        description: Successful Docker Build run ID/attempt from its summary
+        required: true
+        type: string
+      publish:
+        description: I reviewed both image advisory reports and approve updating latest
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: publish-reviewed-images
+  cancel-in-progress: false
+
+jobs:
+  promote:
+    if: github.ref == 'refs/heads/main'
+    name: Verify and promote the reviewed pair
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+      packages: write
+      attestations: write
+      id-token: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ inputs.release_tag }}
+      REVIEWED_RUN: ${{ inputs.reviewed_run }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify release eligibility and reload the exact tested builds
+        shell: bash
+        run: |
+          python3 .github/tests/promotion.py
+          gh run download "${REVIEWED_RUN%/*}" --repo "$GITHUB_REPOSITORY" \
+            --name "tested-images-${REVIEWED_RUN#*/}" --dir "$RUNNER_TEMP/candidate"
+          bash .github/tests/load_images.sh "$RUNNER_TEMP/candidate" "$GITHUB_SHA"
+          echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+          echo "VERSION=${RELEASE_TAG#v}" >> "$GITHUB_ENV"
+
+      - name: Dry run
+        if: ${{ !inputs.publish }}
+        run: echo 'Validated both local images. No registry changes.' >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: docker/login-action@v3
+        if: inputs.publish
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Publish versioned images before moving any defaults
+        if: inputs.publish
+        id: versions
+        shell: bash
+        run: |
+          python3 .github/tests/promotion.py
+          for part in db app; do
+            if [[ $part == db ]]; then
+              tag="$IMAGE:$VERSION-postgres"
+              local_image=shattered-postgres:local
+            else
+              tag="$IMAGE:$VERSION"
+              local_image=shattered:local
+            fi
+            docker tag "$local_image" "$tag"
+            docker push "$tag" | tee "$RUNNER_TEMP/push.log"
+            digest=$(awk '$2 == "digest:" {print $3}' "$RUNNER_TEMP/push.log")
+            [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+            echo "$part=$digest" >> "$GITHUB_OUTPUT"
+            echo "$tag at $digest" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Attest application image
+        if: inputs.publish
+        uses: actions/attest-build-provenance@v1
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.versions.outputs.app }}
+          push-to-registry: true
+
+      - name: Attest PostgreSQL image
+        if: inputs.publish
+        uses: actions/attest-build-provenance@v1
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.versions.outputs.db }}
+          push-to-registry: true
+
+      - name: Move the default tags last
+        if: inputs.publish
+        shell: bash
+        env:
+          APP_DIGEST: ${{ steps.versions.outputs.app }}
+          DB_DIGEST: ${{ steps.versions.outputs.db }}
+        run: |
+          python3 .github/tests/promotion.py
+          verify_pair() {
+            test "$(docker buildx imagetools inspect "$IMAGE:$1-postgres" --format '{{.Manifest.Digest}}')" = "$DB_DIGEST"
+            test "$(docker buildx imagetools inspect "$IMAGE:$1" --format '{{.Manifest.Digest}}')" = "$APP_DIGEST"
+          }
+          verify_pair "$VERSION"
+          for alias in "${GITHUB_SHA:0:7}" "${VERSION%.*}" main latest; do
+            docker buildx imagetools create --prefer-index=false --tag "$IMAGE:$alias-postgres" "$IMAGE@$DB_DIGEST"
+            docker buildx imagetools create --prefer-index=false --tag "$IMAGE:$alias" "$IMAGE@$APP_DIGEST"
+            verify_pair "$alias"
+          done

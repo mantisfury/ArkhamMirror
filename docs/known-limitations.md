@@ -22,7 +22,7 @@ Using a cloud model or an external image service can send case material to that 
 
 - Project selection persists across restarts and applies to the whole organization. A new upload uses the project selected when intake begins. Ask AI searches that case. Switch the header to Global to choose a different case in the chat panel. Older projects with no recorded owner stay hidden. [Review the recovery procedure](document-security-upgrade.md) before assigning a project. Records in older shard tables may need to be recreated.
 - Check the document status, page count and text against the original. Automatic PDF OCR runs only on pages without extracted text. A page with a text header and an image of the body can still require manual OCR. Automatic PDF OCR supports up to 100 scanned pages and has a time limit. An unreadable page, including a truly blank one, flags the job for review. Existing scans are not reprocessed during upgrade. Run document OCR on those you need to recover.
-- Repeating a parse refreshes derived text and mentions. Timeline entries from older versions or changed text can remain alongside new entries. Check for duplicates. Unowned analysis records stay hidden.
+- If the file or OCR text was saved but indexing failed, use Retry indexing in Documents after restoring the Parse shard. Older passages keep their original positions until reindexed. Passage sizes are measured in characters. Model token limits still apply. Repeating a parse refreshes derived text and mentions. Timeline entries from older versions or changed text can remain alongside new entries. Check for duplicates. Unowned analysis records stay hidden.
 - Keyword search works without a model. Hybrid search reports when it falls back to keywords. Vector search requires compatible embeddings. Rebuild older indexes if the model changed. Search performance on large collections has not been measured. API clients should send regular expressions to `POST /api/search/regex`.
 - Check extracted dates, claims and summaries against the original. A project summary uses up to ten documents. Graph and the curated entity list use different records. Provenance verification checks record links and cannot establish a file's authenticity.
 - Rapid navigation or multiple clients can exhaust the request limit. If the app reports HTTP 429, wait one minute and retry.
@@ -30,7 +30,20 @@ Using a cloud model or an external image service can send case material to that 
 
 ## Release checks
 
-The Docker workflow runs each backend package in a separate process against disposable PostgreSQL databases. A failure, collection error or skipped test stops publication. The installed app must also process a six-document case, flag a blank image, and retain the searchable documents, project and exports after restart. The automated check runs offline. Tests for optional model and provider integrations use substitutes where needed.
+The required **Release checks** job runs each backend package against disposable PostgreSQL databases. A failure, collection error or skipped test stops the build. Before manual reprocessing, the installed app must find all six test documents and their dates. It must flag an unreadable image and recover a failed indexing job across restart. The 2.2.0 upgrade test uses a browser to find and repair an older scan. An additional test checks backup restoration.
+
+Model downloads are disabled during casework checks. Some integrations use test substitutes. Browser checks of the Ask AI project picker do not send questions to an LLM. A clean test run cannot establish the accuracy or completeness of OCR, searches, dates or AI output.
+
+### Publishing images
+
+A pull request runs the checks. Merging to main runs them again. Neither action updates the container registry. The successful main run keeps the tested image pair for three days.
+
+1. Review the main run summary and both reports in its `release-image-audit` artifact. The job blocks Critical and High matches with vendor fixes. Other findings still need review.
+2. Create a new stable Git tag on that exact commit, such as `v2.3.0`. Never reuse a version. Run **Publish reviewed Docker images** on main with the tag and the reviewed run ID and attempt from the summary. Leave the approval box clear for a dry run.
+3. To publish, repeat with the approval box checked. The workflow loads the tested images, checks their identities, publishes both versioned tags and verifies the registry digests. It moves `latest` and `latest-postgres` last. Record both digests in the release notes.
+4. Registry writes happen separately. If interrupted, check both tags and retry using the same run. If the images expire before publication, rerun **Docker Build** on main and review the new reports. If main has advanced, start a new release from the current tested commit.
+
+## Prior candidate checks
 
 On December 2, 2026, the Linux amd64 image built locally from `caa9e3d` passed 2,857 tests across 27 packages with no failures, errors or skips. Additional checks covered the browser project picker, upload and search, the same case with a cached MiniLM model, recovery of a scanned PDF from 2.2.0, an older backup restore and the shared document workflows. Testing used synthetic data. Live LLM responses, GPU OCR and large case collections remain outside this coverage.
 
