@@ -1,6 +1,5 @@
 """Quick verification test for Timeline Shard functionality."""
 
-import sys
 from datetime import datetime
 
 from arkham_shard_timeline.extraction import DateExtractor
@@ -15,7 +14,6 @@ from arkham_shard_timeline.models import (
 
 def test_date_extraction():
     """Test date extraction with various formats."""
-    print("\n=== Date Extraction Test ===")
 
     extractor = DateExtractor()
 
@@ -32,18 +30,17 @@ def test_date_extraction():
 
     context = ExtractionContext(reference_date=datetime(2024, 12, 15))
 
-    for text in test_texts:
+    expected = [
+        "2024-01-15", "2024-12-12", "2023-07-01", "2020-06-30",
+        "2024-12-10", "2024-12-31", "2024-06-30", "1990-01-01",
+    ]
+    for text, date in zip(test_texts, expected, strict=True):
         events = extractor.extract_events(text, "test-doc", context)
-        print(f"\nText: {text}")
-        for event in events:
-            print(f"  -> {event.date_start.date()} ({event.precision.value}, confidence: {event.confidence:.2f})")
-
-    return True
+        assert [e.date_start.date().isoformat() for e in events] == [date]
 
 
 def test_date_normalization():
     """Test date normalization."""
-    print("\n=== Date Normalization Test ===")
 
     extractor = DateExtractor()
 
@@ -59,19 +56,17 @@ def test_date_normalization():
 
     context = ExtractionContext(reference_date=datetime(2024, 12, 15))
 
-    for date_str in dates_to_normalize:
+    expected = [
+        "2024-01-15", "2024-01-15", "2024-01-15", "2024-06-30",
+        "2024-07-01", "2024-12-14", "2020-06-30",
+    ]
+    for date_str, date in zip(dates_to_normalize, expected, strict=True):
         normalized = extractor.normalize_date(date_str, context)
-        if normalized:
-            print(f"{date_str:20s} -> {normalized.normalized.date()} ({normalized.precision.value})")
-        else:
-            print(f"{date_str:20s} -> FAILED TO PARSE")
-
-    return True
+        assert normalized.normalized.date().isoformat() == date
 
 
 def test_timeline_merging():
     """Test timeline merging."""
-    print("\n=== Timeline Merging Test ===")
 
     from arkham_shard_timeline.models import TimelineEvent, EventType, DatePrecision
     import uuid
@@ -90,7 +85,7 @@ def test_timeline_merging():
         TimelineEvent(
             id=str(uuid.uuid4()),
             document_id="doc2",
-            text="Meeting on January 15",
+            text="Meeting on Jan 15",
             date_start=datetime(2024, 1, 15),
             precision=DatePrecision.DAY,
             confidence=0.90,
@@ -111,18 +106,17 @@ def test_timeline_merging():
 
     # Test chronological merge
     result = merger.merge(events, strategy=MergeStrategy.CHRONOLOGICAL)
-    print(f"\nChronological merge: {result.count} events")
+
+    assert result.count == 3
 
     # Test deduplicated merge
     result = merger.merge(events, strategy=MergeStrategy.DEDUPLICATED)
-    print(f"Deduplicated merge: {result.count} events (removed {result.duplicates_removed} duplicates)")
 
-    return True
+    assert (result.count, result.duplicates_removed) == (2, 1)
 
 
 def test_conflict_detection():
     """Test conflict detection."""
-    print("\n=== Conflict Detection Test ===")
 
     from arkham_shard_timeline.models import TimelineEvent, EventType, DatePrecision
     import uuid
@@ -155,54 +149,5 @@ def test_conflict_detection():
 
     conflicts = detector.detect_conflicts(events, conflict_types=[ConflictType.CONTRADICTION])
 
-    print(f"\nDetected {len(conflicts)} conflicts")
-    for conflict in conflicts:
-        print(f"  - {conflict.type.value} ({conflict.severity.value}): {conflict.description}")
-
-    return True
-
-
-def main():
-    """Run all tests."""
-    print("=" * 60)
-    print("Timeline Shard Verification Tests")
-    print("=" * 60)
-
-    tests = [
-        ("Date Extraction", test_date_extraction),
-        ("Date Normalization", test_date_normalization),
-        ("Timeline Merging", test_timeline_merging),
-        ("Conflict Detection", test_conflict_detection),
-    ]
-
-    results = []
-
-    for name, test_func in tests:
-        try:
-            success = test_func()
-            results.append((name, success))
-            print(f"\n[OK] {name}")
-        except Exception as e:
-            results.append((name, False))
-            print(f"\n[FAIL] {name}: {e}")
-            import traceback
-            traceback.print_exc()
-
-    print("\n" + "=" * 60)
-    print("Test Results Summary")
-    print("=" * 60)
-
-    passed = sum(1 for _, success in results if success)
-    total = len(results)
-
-    for name, success in results:
-        status = "PASS" if success else "FAIL"
-        print(f"  [{status}] {name}")
-
-    print(f"\nTotal: {passed}/{total} tests passed")
-
-    return 0 if passed == total else 1
-
-
-if __name__ == "__main__":
-    sys.exit(main())
+    assert len(conflicts) == 1
+    assert conflicts[0].type == ConflictType.CONTRADICTION

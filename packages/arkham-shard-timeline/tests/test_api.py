@@ -110,6 +110,7 @@ def mock_event_bus():
 
 @pytest.fixture
 def initialized_api(
+    app,
     mock_extractor,
     mock_merger,
     mock_conflict_detector,
@@ -117,7 +118,16 @@ def initialized_api(
     mock_documents_service,
     mock_event_bus,
 ):
-    """Initialize API with mocks."""
+    """Mount the same shard instance on app state as the frame."""
+    from arkham_shard_timeline import TimelineShard
+
+    shard = TimelineShard()
+    shard.merger = mock_merger
+    shard.conflict_detector = mock_conflict_detector
+    shard.database_service = mock_database_service
+    shard.database_service.fetch_all = AsyncMock(return_value=[])
+    shard.database_service.fetch_one = AsyncMock(return_value={"count": 0})
+    app.state.timeline_shard = shard
     init_api(
         extractor=mock_extractor,
         merger=mock_merger,
@@ -170,13 +180,13 @@ class TestDocumentTimelineEndpoint:
         """Test get timeline fails when not initialized."""
         init_api(None, None, None, None, None, None, None)
 
-        response = client.get("/api/timeline/doc-123")
+        response = client.get("/api/timeline/document/doc-123")
 
         assert response.status_code == 503
 
     def test_get_document_timeline(self, client, initialized_api):
         """Test getting document timeline."""
-        response = client.get("/api/timeline/doc-123")
+        response = client.get("/api/timeline/document/doc-123")
 
         assert response.status_code == 200
         data = response.json()
@@ -187,7 +197,7 @@ class TestDocumentTimelineEndpoint:
     def test_get_document_timeline_with_filters(self, client, initialized_api):
         """Test getting document timeline with filters."""
         response = client.get(
-            "/api/timeline/doc-123",
+            "/api/timeline/document/doc-123",
             params={
                 "start_date": "2024-01-01",
                 "end_date": "2024-12-31",

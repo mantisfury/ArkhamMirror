@@ -56,7 +56,7 @@ class DateExtractor:
     YEAR_ONLY_PATTERN = re.compile(r'\b(19\d{2}|20\d{2})\b')
 
     QUARTER_PATTERN = re.compile(
-        r'\b(Q[1-4]|first|second|third|fourth)\s+quarter\s+(?:of\s+)?(\d{4})\b',
+        r'\b(Q[1-4]|(?:first|second|third|fourth)(?=\s+quarter))(?:\s+quarter)?\s+(?:of\s+)?(\d{4})\b',
         re.IGNORECASE
     )
 
@@ -87,7 +87,7 @@ class DateExtractor:
     )
 
     APPROXIMATE_PATTERN = re.compile(
-        r'\b(around|circa|about|approximately|roughly)\s+(\d{4})\b',
+        r'\b(around|circa|about|approximately|roughly|mid)[\s-]+(\d{4})\b',
         re.IGNORECASE
     )
 

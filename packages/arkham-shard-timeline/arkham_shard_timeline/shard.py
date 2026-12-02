@@ -1,6 +1,8 @@
 """Timeline Shard - Temporal event extraction and visualization."""
 
+import json
 import logging
+from uuid import NAMESPACE_URL, uuid5
 from datetime import datetime
 from typing import Optional
 
@@ -95,7 +97,7 @@ class TimelineShard(ArkhamShard):
 
         # Subscribe to document events
         if event_bus:
-            await event_bus.subscribe("documents.indexed", self._on_document_indexed)
+            await event_bus.subscribe("parse.document.completed", self._on_document_indexed)
             await event_bus.subscribe("documents.deleted", self._on_document_deleted)
             await event_bus.subscribe("entities.created", self._on_entity_created)
 
@@ -117,7 +119,7 @@ class TimelineShard(ArkhamShard):
         if self.frame:
             event_bus = self.frame.get_service("events")
             if event_bus:
-                await event_bus.unsubscribe("documents.indexed", self._on_document_indexed)
+                await event_bus.unsubscribe("parse.document.completed", self._on_document_indexed)
                 await event_bus.unsubscribe("documents.deleted", self._on_document_deleted)
                 await event_bus.unsubscribe("entities.created", self._on_entity_created)
 
@@ -265,6 +267,7 @@ class TimelineShard(ArkhamShard):
 
         Automatically extract timeline when documents are indexed.
         """
+        event = event.get("payload", event)
         doc_id = event.get("doc_id") or event.get("document_id") or event.get("id")
         if not doc_id:
             logger.warning("Document indexed event missing document ID")
@@ -294,6 +297,7 @@ class TimelineShard(ArkhamShard):
 
         Clean up timeline events when documents are deleted.
         """
+        event = event.get("payload", event)
         doc_id = event.get("doc_id") or event.get("document_id") or event.get("id")
         if not doc_id:
             logger.warning("Document deleted event missing document ID")
@@ -305,8 +309,8 @@ class TimelineShard(ArkhamShard):
             try:
                 # Delete timeline events for this document
                 await self.database_service.execute(
-                    "DELETE FROM arkham_timeline_events WHERE document_id = :doc_id",
-                    {"doc_id": doc_id}
+                    "DELETE FROM arkham_timeline_events WHERE document_id = :doc_id AND tenant_id = :tenant",
+                    {"doc_id": doc_id, "tenant": str(self.get_tenant_id())}
                 )
                 logger.info(f"Cleaned up timeline events for {doc_id}")
             except Exception as e:
@@ -348,26 +352,17 @@ class TimelineShard(ArkhamShard):
         if context is None:
             context = ExtractionContext(reference_date=datetime.now())
 
-        # Get document text from chunks (preferred) or documents table
-        doc_text = ""
-        try:
-            # First try to get text from chunks table
-            rows = await self.database_service.fetch_all(
-                """
-                SELECT text FROM arkham_frame.chunks
-                WHERE document_id = :document_id
-                ORDER BY chunk_index
-                """,
-                {"document_id": document_id}
-            )
-            if rows:
-                doc_text = " ".join(row["text"] for row in rows if row.get("text"))
-                logger.debug(f"Got {len(rows)} chunks for document {document_id}")
-            else:
-                logger.warning(f"No chunks found for document {document_id}")
-        except Exception as e:
-            logger.error(f"Failed to get text for document {document_id}: {e}")
-            return []
+        tenant = str(self.get_tenant_id())
+        rows = await self.database_service.fetch_all(
+            """
+            SELECT c.text FROM arkham_frame.chunks c
+            JOIN arkham_frame.documents d ON d.id = c.document_id
+            WHERE d.id = :document_id AND d.tenant_id = :tenant
+            ORDER BY c.chunk_index
+            """,
+            {"document_id": document_id, "tenant": tenant},
+        )
+        doc_text = " ".join(row["text"] for row in rows if row.get("text"))
 
         if not doc_text:
             logger.warning(f"No text found for document {document_id}")
@@ -382,12 +377,11 @@ class TimelineShard(ArkhamShard):
         if events:
             events = await self._link_entities_to_events(events)
 
-        # Store events if database available
-        if self.database_service and events:
-            try:
-                await self._store_events(events)
-            except Exception as e:
-                logger.error(f"Failed to store timeline events: {e}")
+        # Replaying a parse must preserve analyst edits and notes on the same span.
+        for event in events:
+            key = [tenant, document_id, event.span, event.metadata.get("date_text")]
+            event.id = str(uuid5(NAMESPACE_URL, json.dumps(key)))
+        await self._store_events(events)
 
         return events
 
@@ -581,8 +575,9 @@ class TimelineShard(ArkhamShard):
                 """
                 SELECT id, name, aliases, entity_type
                 FROM arkham_entities
-                WHERE name IS NOT NULL AND name != ''
-                """
+                WHERE tenant_id = :tenant AND name != ''
+                """,
+                {"tenant": str(self.get_tenant_id())}
             )
 
             if not rows:
@@ -671,7 +666,7 @@ class TimelineShard(ArkhamShard):
         import json
 
         # Get tenant_id if available for INSERT operations
-        tenant_id = self.get_tenant_id_or_none()
+        tenant_id = self.get_tenant_id()
 
         for event in events:
             params = {
@@ -687,7 +682,7 @@ class TimelineShard(ArkhamShard):
                 "span_start": event.span[0] if event.span else None,
                 "span_end": event.span[1] if event.span else None,
                 "metadata": json.dumps(event.metadata),
-                "tenant_id": str(tenant_id) if tenant_id else None,
+                "tenant_id": str(tenant_id),
             }
 
             await self.database_service.execute(
@@ -697,18 +692,7 @@ class TimelineShard(ArkhamShard):
                  entities, event_type, span_start, span_end, metadata, tenant_id)
                 VALUES (:id, :document_id, :text, :date_start, :date_end, :precision,
                         :confidence, :entities, :event_type, :span_start, :span_end, :metadata, :tenant_id)
-                ON CONFLICT (id) DO UPDATE SET
-                    text = EXCLUDED.text,
-                    date_start = EXCLUDED.date_start,
-                    date_end = EXCLUDED.date_end,
-                    precision = EXCLUDED.precision,
-                    confidence = EXCLUDED.confidence,
-                    entities = EXCLUDED.entities,
-                    event_type = EXCLUDED.event_type,
-                    span_start = EXCLUDED.span_start,
-                    span_end = EXCLUDED.span_end,
-                    metadata = EXCLUDED.metadata,
-                    tenant_id = EXCLUDED.tenant_id
+                ON CONFLICT (id) DO NOTHING
                 """,
                 params
             )
@@ -723,7 +707,7 @@ class TimelineShard(ArkhamShard):
         import json
 
         # Get tenant_id if available for INSERT operations
-        tenant_id = self.get_tenant_id_or_none()
+        tenant_id = self.get_tenant_id()
 
         for conflict in conflicts:
             params = {
@@ -735,7 +719,7 @@ class TimelineShard(ArkhamShard):
                 "document_ids": json.dumps(conflict.documents),
                 "suggested_resolution": conflict.suggested_resolution,
                 "metadata": json.dumps(conflict.metadata),
-                "tenant_id": str(tenant_id) if tenant_id else None,
+                "tenant_id": str(tenant_id),
             }
 
             await self.database_service.execute(
@@ -752,8 +736,8 @@ class TimelineShard(ArkhamShard):
                     description = EXCLUDED.description,
                     document_ids = EXCLUDED.document_ids,
                     suggested_resolution = EXCLUDED.suggested_resolution,
-                    metadata = EXCLUDED.metadata,
-                    tenant_id = EXCLUDED.tenant_id
+                    metadata = EXCLUDED.metadata
+                    WHERE arkham_timeline_conflicts.tenant_id = EXCLUDED.tenant_id
                 """,
                 params
             )
@@ -769,7 +753,7 @@ class TimelineShard(ArkhamShard):
         params = {"document_id": document_id}
 
         # Add tenant filtering if tenant context is available
-        tenant_id = self.get_tenant_id_or_none()
+        tenant_id = self.get_tenant_id()
         if tenant_id:
             query += " AND tenant_id = :tenant_id"
             params["tenant_id"] = str(tenant_id)
@@ -788,12 +772,12 @@ class TimelineShard(ArkhamShard):
         # Query events where entity_id is in the entities JSONB array
         query = """
             SELECT * FROM arkham_timeline_events
-            WHERE entities::jsonb @> :entity_array::jsonb
+            WHERE entities::jsonb @> CAST(:entity_array AS JSONB)
         """
-        params = {"entity_array": f'["{entity_id}"]'}
+        params = {"entity_array": json.dumps([entity_id])}
 
         # Add tenant filtering if tenant context is available
-        tenant_id = self.get_tenant_id_or_none()
+        tenant_id = self.get_tenant_id()
         if tenant_id:
             query += " AND tenant_id = :tenant_id"
             params["tenant_id"] = str(tenant_id)

@@ -128,3 +128,45 @@ async def test_claim_and_pattern_visibility_after_creation(case_database):
     finally:
         set_current_tenant_id(original)
         await db.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_completed_parse_timeline_replay_and_ownership(case_database):
+    from arkham_shard_timeline import TimelineShard
+    from arkham_shard_timeline.extraction import DateExtractor
+
+    db = case_database
+    await db.initialize()
+    original = get_current_tenant_id()
+    try:
+        owner = uuid4()
+        set_current_tenant_id(owner)
+        await db.execute("CREATE SCHEMA arkham_frame")
+        await db.execute("CREATE TABLE arkham_frame.documents (id TEXT PRIMARY KEY, tenant_id UUID)")
+        await db.execute("CREATE TABLE arkham_frame.chunks (document_id TEXT, chunk_index INT, text TEXT)")
+        await db.execute("INSERT INTO arkham_frame.documents VALUES ('a', :owner)", {"owner": str(owner)})
+        await db.execute("INSERT INTO arkham_frame.chunks VALUES ('a', 0, 'London on April 15, 2024.')")
+        entities = EntitiesShard()
+        entities._db = db
+        await entities._create_schema()
+        await entities._on_entity_extracted({
+            "document_id": "a", "entities": [{"text": "London", "label": "GPE"}],
+        })
+        timeline = TimelineShard()
+        timeline.frame = SimpleNamespace(get_service=lambda _: None)
+        timeline.database_service = db
+        timeline.extractor = DateExtractor()
+        await timeline._create_schema()
+        for _ in range(2):
+            await timeline._on_document_indexed({"payload": {"document_id": "a"}})
+        event, = await timeline._get_events_for_document("a")
+        assert event.date_start.date().isoformat() == "2024-04-15"
+        assert len(event.entities) == 1
+        assert (await timeline._get_events_for_entity(event.entities[0]))[0].id == event.id
+        set_current_tenant_id(uuid4())
+        assert await timeline._get_events_for_document("a") == []
+        assert await timeline.extract_timeline("a") == []
+        assert await timeline._get_events_for_entity(event.entities[0]) == []
+    finally:
+        set_current_tenant_id(original)
+        await db.shutdown()

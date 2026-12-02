@@ -90,8 +90,8 @@ class TestISODateExtraction:
         text = "From 2024-01-01 to 2024-12-31."
         events = extractor.extract_events(text, "doc-1")
 
-        iso_events = [e for e in events if "-" in e.text and len(e.text) == 10]
-        assert len(iso_events) >= 2
+        dates = {e.metadata.get("date_text") for e in events}
+        assert {"2024-01-01", "2024-12-31"} <= dates
 
 
 class TestNaturalDateExtraction:
@@ -546,8 +546,8 @@ class TestMultipleEventsExtraction:
         events = extractor.extract_events(text, "doc-1")
 
         # Should find at least the two ISO dates
-        iso_events = [e for e in events if "-" in e.text and len(e.text) == 10]
-        assert len(iso_events) >= 2
+        dates = {e.metadata.get("date_text") for e in events}
+        assert {"2024-01-01", "2024-03-31"} <= dates
 
     def test_mixed_formats(self, extractor):
         """Test extracting mixed date formats."""

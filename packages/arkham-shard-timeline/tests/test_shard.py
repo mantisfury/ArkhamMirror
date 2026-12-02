@@ -51,8 +51,8 @@ class TestShardInitialization:
     def mock_event_bus(self):
         """Create mock event bus."""
         mock = MagicMock()
-        mock.subscribe = MagicMock()
-        mock.unsubscribe = MagicMock()
+        mock.subscribe = AsyncMock()
+        mock.unsubscribe = AsyncMock()
         return mock
 
     @pytest.mark.asyncio
@@ -84,7 +84,7 @@ class TestShardInitialization:
         """Test initialization gets Frame services."""
         mock_frame.get_service.side_effect = lambda name: {
             "events": mock_event_bus,
-            "database": MagicMock(),
+            "database": MagicMock(execute=AsyncMock()),
             "documents": MagicMock(),
         }.get(name)
 
@@ -145,8 +145,8 @@ class TestShardShutdown:
     async def test_shutdown_unsubscribes_events(self, mock_frame):
         """Test shutdown unsubscribes from events."""
         mock_event_bus = MagicMock()
-        mock_event_bus.subscribe = MagicMock()
-        mock_event_bus.unsubscribe = MagicMock()
+        mock_event_bus.subscribe = AsyncMock()
+        mock_event_bus.unsubscribe = AsyncMock()
 
         mock_frame.get_service.side_effect = lambda name: {
             "events": mock_event_bus,
@@ -222,7 +222,7 @@ class TestPublicExtractTimelineAPI:
         shard.extractor.extract_events = MagicMock(return_value=[])
         shard.merger = MagicMock()
         shard.conflict_detector = MagicMock()
-        shard.database_service = None
+        shard.database_service = MagicMock(fetch_all=AsyncMock(return_value=[{"text": "Test text"}]))
         shard.documents_service = MagicMock()
         shard.documents_service.get_document = AsyncMock(return_value={"text": "Test text"})
         return shard
@@ -244,9 +244,9 @@ class TestPublicExtractTimelineAPI:
         assert events == []
 
     @pytest.mark.asyncio
-    async def test_extract_timeline_no_documents_service(self, initialized_shard):
-        """Test extract_timeline without documents service."""
-        initialized_shard.documents_service = None
+    async def test_extract_timeline_no_database_service(self, initialized_shard):
+        """Test extract_timeline without database service."""
+        initialized_shard.database_service = None
 
         events = await initialized_shard.extract_timeline("doc-123")
 
