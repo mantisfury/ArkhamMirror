@@ -77,6 +77,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setupRequired: false,
   });
 
+  // Authentication is shared across tabs. Discard the previous account's
+  // mounted screens instead of issuing requests with a different identity.
+  useEffect(() => {
+    function sessionChanged(event: StorageEvent) {
+      if (event.key === TOKEN_KEY || event.key === null) window.location.replace('/');
+    }
+    window.addEventListener('storage', sessionChanged);
+    return () => window.removeEventListener('storage', sessionChanged);
+  }, []);
+
   // Check if initial setup is required
   const checkSetupRequired = useCallback(async (): Promise<boolean> => {
     try {

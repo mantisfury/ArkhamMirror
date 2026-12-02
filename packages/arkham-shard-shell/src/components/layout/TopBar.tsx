@@ -4,6 +4,8 @@
  * Shows current shard info, connection status, project selector, and quick actions.
  */
 
+import { Link } from 'react-router-dom';
+import { useTeam } from '../../pages/team/api';
 import { useShell } from '../../context/ShellContext';
 import { Icon } from '../common/Icon';
 import { ProjectSelector } from '../common/ProjectSelector';
@@ -26,6 +28,7 @@ export function TopBar() {
     return { icon: 'WifiOff', className: 'disconnected', title: 'Not connected', spin: false };
   };
 
+  const { status: team } = useTeam();
   const status = getConnectionStatus();
 
   return (
@@ -45,7 +48,10 @@ export function TopBar() {
 
       <div className="topbar-right">
         {/* Project selector */}
-        <ProjectSelector />
+        {team.owner && (team.can_enable || team.enabled) && (
+          <Link className="team-link" to="/team">Project teams</Link>
+        )}
+        {team.owner && team.eligible && <ProjectSelector />}
 
         {/* Connection status indicator */}
         <div className="topbar-status">
