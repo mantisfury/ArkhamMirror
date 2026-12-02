@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * Documents API Service
  *
@@ -126,7 +127,7 @@ export interface MergeRequest {
 // --- API Functions ---
 
 async function fetchAPI<T>(endpoint: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_PREFIX}${endpoint}`, {
+  const response = await authenticatedFetch(`${API_PREFIX}${endpoint}`, {
     ...options,
   });
 

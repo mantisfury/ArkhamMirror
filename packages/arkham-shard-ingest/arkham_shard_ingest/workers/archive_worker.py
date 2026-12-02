@@ -7,7 +7,10 @@ file archive operations.
 """
 
 import asyncio
+from contextlib import closing, contextmanager
 import gzip
+import lzma
+from arkham_frame.file_limits import copy_limited
 import bz2
 import logging
 import os
@@ -21,12 +24,27 @@ from arkham_frame.workers.base import BaseWorker
 logger = logging.getLogger(__name__)
 
 
+class _ArchiveReadBudget:
+    """Bound the decompressed tar stream, including skipped entries and headers."""
+    def __init__(self, source, limit):
+        self.source = source
+        self.remaining = limit
+
+    def read(self, size):
+        limit = self.remaining + 1
+        block = self.source.read(limit if size < 0 else min(size, limit))
+        self.remaining -= len(block)
+        if self.remaining < 0:
+            raise ValueError("Archive exceeds its expansion budget")
+        return block
+
+
 class ArchiveWorker(BaseWorker):
     """
     Worker for archive file operations.
 
-    Supports ZIP, TAR (including compressed variants), GZIP, BZ2, 7z, and RAR
-    formats. Provides extraction, listing, creation, and integrity testing.
+    Reads ZIP, TAR (including compressed variants), GZIP, BZ2 and optional RAR.
+    The optional 7z backend supports archive creation only.
 
     Security features:
     - Path traversal prevention
@@ -48,7 +66,7 @@ class ArchiveWorker(BaseWorker):
 
     # Security limits
     MAX_FILES = 10000  # Max files in archive
-    MAX_UNCOMPRESSED_SIZE = 10 * 1024 * 1024 * 1024  # 10GB total uncompressed
+    MAX_UNCOMPRESSED_SIZE = 512 * 1024 * 1024  # Total expanded bytes per operation
     MAX_COMPRESSION_RATIO = 1000  # Detect zip bombs
 
     def __init__(self, *args, **kwargs):
@@ -79,7 +97,7 @@ class ArchiveWorker(BaseWorker):
         try:
             import py7zr
             self._has_py7zr = True
-            logger.info("py7zr available - 7z format supported")
+            logger.info("py7zr available for 7z archive creation")
         except ImportError:
             logger.warning("py7zr not installed - 7z extraction unavailable")
 
@@ -255,383 +273,110 @@ class ArchiveWorker(BaseWorker):
 
         return final_path
 
-    def _check_zip_bomb(self, archive_path: Path, format_type: str) -> None:
-        """
-        Check for zip bomb (excessive compression ratio).
+    def _expanded_limit(self, archive_path: Path) -> int:
+        return min(self.MAX_UNCOMPRESSED_SIZE, archive_path.stat().st_size * self.MAX_COMPRESSION_RATIO)
 
-        Args:
-            archive_path: Path to archive
-            format_type: Archive format
+    @contextmanager
+    def _tar_members(self, path: Path, format_type: str):
+        opener = {"tar": open, "tar.gz": gzip.open, "tar.bz2": bz2.open, "tar.xz": lzma.open}[format_type]
+        limit = self._expanded_limit(path)
+        with opener(path, "rb") as raw:
+            with tarfile.open(fileobj=_ArchiveReadBudget(raw, limit), mode="r|") as archive:
+                def members():
+                    for number, member in enumerate(archive, 1):
+                        if number > self.MAX_FILES or member.size > limit:
+                            raise ValueError("Archive exceeds its entry or expansion budget")
+                        yield archive, member
+                yield members()
 
-        Raises:
-            ValueError: If archive appears to be a zip bomb
-        """
-        compressed_size = archive_path.stat().st_size
-
-        # Get uncompressed size estimate
-        uncompressed_size = 0
-        file_count = 0
-
-        try:
+    def _members(self, archive_path: Path, format_type: str, password):
+        """Yield one regular member at a time while its input stream is open."""
+        if format_type in ("zip", "rar"):
             if format_type == "zip":
-                with zipfile.ZipFile(archive_path, "r") as zf:
-                    for info in zf.infolist():
-                        if not info.is_dir():
-                            uncompressed_size += info.file_size
-                            file_count += 1
-            elif format_type.startswith("tar"):
-                with tarfile.open(archive_path, "r") as tf:
-                    for member in tf.getmembers():
-                        if member.isfile():
-                            uncompressed_size += member.size
-                            file_count += 1
+                container = zipfile.ZipFile(archive_path)
+                if password:
+                    container.setpassword(password.encode("utf-8"))
             else:
-                # Can't check other formats easily
-                return
+                if not self._has_rarfile:
+                    raise ImportError("RAR support is unavailable")
+                import rarfile
+                container = rarfile.RarFile(archive_path)
+                if password:
+                    container.setpassword(password)
+            with container:
+                members = container.infolist()
+                if len(members) > self.MAX_FILES:
+                    raise ValueError("Archive contains too many entries")
+                if sum(m.file_size for m in members) > self._expanded_limit(archive_path):
+                    raise ValueError("Archive exceeds its expansion budget")
+                for member in members:
+                    directory = member.is_dir() if format_type == "zip" else member.isdir()
+                    if not directory:
+                        with container.open(member) as source:
+                            yield member.filename, source
+        elif format_type.startswith("tar"):
+            with self._tar_members(archive_path, format_type) as members:
+                for archive, member in members:
+                    if member.isfile():
+                        with archive.extractfile(member) as source:
+                            yield member.name, source
+        elif format_type in ("gz", "bz2"):
+            opener = gzip.open if format_type == "gz" else bz2.open
+            with opener(archive_path, "rb") as source:
+                yield archive_path.stem, source
+        else:
+            # The optional 7z reader materializes solid blocks before returning
+            # the first file. Until that decoder is isolated it cannot honor the budget.
+            raise ValueError(f"Bounded extraction is unavailable for {format_type}")
 
-            # Check file count limit
-            if file_count > self.MAX_FILES:
-                raise ValueError(
-                    f"Archive contains too many files: {file_count} > {self.MAX_FILES}"
-                )
-
-            # Check total size limit
-            if uncompressed_size > self.MAX_UNCOMPRESSED_SIZE:
-                raise ValueError(
-                    f"Archive uncompressed size too large: "
-                    f"{uncompressed_size / (1024**3):.1f}GB > "
-                    f"{self.MAX_UNCOMPRESSED_SIZE / (1024**3):.1f}GB"
-                )
-
-            # Check compression ratio (avoid division by zero)
-            if compressed_size > 0:
-                ratio = uncompressed_size / compressed_size
-                if ratio > self.MAX_COMPRESSION_RATIO:
-                    raise ValueError(
-                        f"Suspicious compression ratio: {ratio:.0f}x "
-                        f"(possible zip bomb)"
-                    )
-
-        except zipfile.BadZipFile as e:
-            raise ValueError(f"Corrupt archive: {e}")
-        except tarfile.TarError as e:
-            raise ValueError(f"Corrupt archive: {e}")
+    def _extract(self, archive_path, output_dir, password, flatten, selected=None, output_path=None):
+        format_type = self._detect_format(archive_path)
+        limit = self._expanded_limit(archive_path)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        created = []
+        total = 0
+        try:
+            for name, source in self._members(archive_path, format_type, password):
+                if selected is not None and name != selected:
+                    continue
+                if selected is None:
+                    dest = self._sanitize_path(output_dir, Path(name).name if flatten else name)
+                else:
+                    dest = output_path
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                # Never overwrite evidence or follow a destination symlink.
+                with dest.open("xb") as target:
+                    created.append(dest)
+                    total += copy_limited(source, target, limit - total)
+                if selected is not None:
+                    break
+            if selected is not None and not created:
+                raise FileNotFoundError("Archive member not found")
+        except BaseException:
+            for dest in created:
+                dest.unlink(missing_ok=True)
+            raise
+        return created, total
 
     async def _extract_archive(self, payload: Dict[str, Any], job_id: str) -> Dict[str, Any]:
-        """
-        Extract all files from archive.
-
-        Payload:
-            archive_path: str - Path to archive
-            output_dir: str - Output directory
-            password: str - Optional password
-            flatten: bool - Flatten directory structure (default: False)
-
-        Returns:
-            dict with files list, count, total_size, success
-        """
-        archive_path = payload.get("archive_path")
-        output_dir = payload.get("output_dir")
-        password = payload.get("password")
-        flatten = payload.get("flatten", False)
-
-        if not archive_path:
-            raise ValueError("Missing required parameter: archive_path")
-        if not output_dir:
-            raise ValueError("Missing required parameter: output_dir")
-
-        # Resolve relative paths using DATA_SILO_PATH
-        archive_path = self._resolve_path(archive_path)
-        output_dir = self._resolve_path(output_dir)
-
-        if not archive_path.exists():
-            raise FileNotFoundError(f"Archive not found: {archive_path}")
-
-        # Detect format
-        format_type = self._detect_format(archive_path)
-        logger.info(f"Extracting {format_type} archive: {archive_path.name} (job {job_id})")
-
-        # Check for zip bomb
-        self._check_zip_bomb(archive_path, format_type)
-
-        # Create output directory
-        output_dir.mkdir(parents=True, exist_ok=True)
-
-        # Run extraction in executor
-        def extract():
-            extracted_files = []
-            total_size = 0
-
-            if format_type == "zip":
-                with zipfile.ZipFile(archive_path, "r") as zf:
-                    if password:
-                        zf.setpassword(password.encode("utf-8"))
-
-                    for member in zf.namelist():
-                        # Skip directories
-                        if member.endswith("/"):
-                            continue
-
-                        # Determine output path
-                        if flatten:
-                            out_path = output_dir / Path(member).name
-                        else:
-                            out_path = self._sanitize_path(output_dir, member)
-
-                        # Create parent directories
-                        out_path.parent.mkdir(parents=True, exist_ok=True)
-
-                        # Extract file
-                        with zf.open(member) as source, open(out_path, "wb") as target:
-                            data = source.read()
-                            target.write(data)
-                            total_size += len(data)
-
-                        extracted_files.append(str(out_path))
-
-            elif format_type.startswith("tar"):
-                mode = "r"
-                if format_type == "tar.gz":
-                    mode = "r:gz"
-                elif format_type == "tar.bz2":
-                    mode = "r:bz2"
-                elif format_type == "tar.xz":
-                    mode = "r:xz"
-
-                with tarfile.open(archive_path, mode) as tf:
-                    for member in tf.getmembers():
-                        # Skip non-files
-                        if not member.isfile():
-                            continue
-
-                        # Determine output path
-                        if flatten:
-                            out_path = output_dir / Path(member.name).name
-                        else:
-                            out_path = self._sanitize_path(output_dir, member.name)
-
-                        # Create parent directories
-                        out_path.parent.mkdir(parents=True, exist_ok=True)
-
-                        # Extract file
-                        with tf.extractfile(member) as source, open(out_path, "wb") as target:
-                            data = source.read()
-                            target.write(data)
-                            total_size += len(data)
-
-                        extracted_files.append(str(out_path))
-
-            elif format_type == "gz":
-                # Single file GZIP
-                out_path = output_dir / archive_path.stem
-                with gzip.open(archive_path, "rb") as source, open(out_path, "wb") as target:
-                    data = source.read()
-                    target.write(data)
-                    total_size = len(data)
-                extracted_files.append(str(out_path))
-
-            elif format_type == "bz2":
-                # Single file BZ2
-                out_path = output_dir / archive_path.stem
-                with bz2.open(archive_path, "rb") as source, open(out_path, "wb") as target:
-                    data = source.read()
-                    target.write(data)
-                    total_size = len(data)
-                extracted_files.append(str(out_path))
-
-            elif format_type == "7z":
-                if not self._has_py7zr:
-                    raise ImportError("py7zr not installed. Install with: pip install py7zr")
-
-                import py7zr
-
-                with py7zr.SevenZipFile(archive_path, mode="r", password=password) as archive:
-                    for name, bio in archive.read().items():
-                        # Determine output path
-                        if flatten:
-                            out_path = output_dir / Path(name).name
-                        else:
-                            out_path = self._sanitize_path(output_dir, name)
-
-                        # Create parent directories
-                        out_path.parent.mkdir(parents=True, exist_ok=True)
-
-                        # Write file
-                        data = bio.read()
-                        with open(out_path, "wb") as target:
-                            target.write(data)
-                            total_size += len(data)
-
-                        extracted_files.append(str(out_path))
-
-            elif format_type == "rar":
-                if not self._has_rarfile:
-                    raise ImportError("rarfile not installed. Install with: pip install rarfile")
-
-                import rarfile
-
-                with rarfile.RarFile(archive_path, "r") as rf:
-                    if password:
-                        rf.setpassword(password)
-
-                    for member in rf.infolist():
-                        # Skip directories
-                        if member.isdir():
-                            continue
-
-                        # Determine output path
-                        if flatten:
-                            out_path = output_dir / Path(member.filename).name
-                        else:
-                            out_path = self._sanitize_path(output_dir, member.filename)
-
-                        # Create parent directories
-                        out_path.parent.mkdir(parents=True, exist_ok=True)
-
-                        # Extract file
-                        with rf.open(member) as source, open(out_path, "wb") as target:
-                            data = source.read()
-                            target.write(data)
-                            total_size += len(data)
-
-                        extracted_files.append(str(out_path))
-
-            else:
-                raise ValueError(f"Unsupported format for extraction: {format_type}")
-
-            return extracted_files, total_size
-
-        loop = asyncio.get_event_loop()
-        files, size = await loop.run_in_executor(None, extract)
-
-        logger.info(
-            f"Extracted {len(files)} files ({size / (1024**2):.1f}MB) from {archive_path.name}"
+        if not payload.get("archive_path") or not payload.get("output_dir"):
+            raise ValueError("An archive and output directory are required")
+        path = self._resolve_path(payload["archive_path"])
+        directory = self._resolve_path(payload["output_dir"])
+        files, size = await asyncio.to_thread(
+            self._extract, path, directory, payload.get("password"), payload.get("flatten", False)
         )
-
-        return {
-            "files": files,
-            "count": len(files),
-            "total_size": size,
-            "success": True,
-        }
+        return {"files": [str(p) for p in files], "count": len(files), "total_size": size, "success": True}
 
     async def _extract_single_file(self, payload: Dict[str, Any], job_id: str) -> Dict[str, Any]:
-        """
-        Extract a single file from archive.
-
-        Payload:
-            archive_path: str - Path to archive
-            file_name: str - File to extract
-            output_path: str - Output file path
-            password: str - Optional password
-
-        Returns:
-            dict with path, size, success
-        """
-        archive_path = payload.get("archive_path")
-        file_name = payload.get("file_name")
-        output_path = payload.get("output_path")
-        password = payload.get("password")
-
-        if not archive_path:
-            raise ValueError("Missing required parameter: archive_path")
-        if not file_name:
-            raise ValueError("Missing required parameter: file_name")
-        if not output_path:
-            raise ValueError("Missing required parameter: output_path")
-
-        # Resolve relative paths using DATA_SILO_PATH
-        archive_path = self._resolve_path(archive_path)
-        output_path = self._resolve_path(output_path)
-
-        if not archive_path.exists():
-            raise FileNotFoundError(f"Archive not found: {archive_path}")
-
-        format_type = self._detect_format(archive_path)
-        logger.info(
-            f"Extracting '{file_name}' from {format_type} archive: "
-            f"{archive_path.name} (job {job_id})"
+        if not all(payload.get(key) for key in ("archive_path", "file_name", "output_path")):
+            raise ValueError("An archive, member name and output file are required")
+        src = self._resolve_path(payload["archive_path"])
+        dest = self._resolve_path(payload["output_path"])
+        _, size = await asyncio.to_thread(
+            self._extract, src, dest.parent, payload.get("password"), False, payload["file_name"], dest
         )
-
-        # Run extraction in executor
-        def extract():
-            if format_type == "zip":
-                with zipfile.ZipFile(archive_path, "r") as zf:
-                    if password:
-                        zf.setpassword(password.encode("utf-8"))
-
-                    with zf.open(file_name) as source:
-                        data = source.read()
-                        output_path.parent.mkdir(parents=True, exist_ok=True)
-                        with open(output_path, "wb") as target:
-                            target.write(data)
-                        return len(data)
-
-            elif format_type.startswith("tar"):
-                mode = "r"
-                if format_type == "tar.gz":
-                    mode = "r:gz"
-                elif format_type == "tar.bz2":
-                    mode = "r:bz2"
-                elif format_type == "tar.xz":
-                    mode = "r:xz"
-
-                with tarfile.open(archive_path, mode) as tf:
-                    member = tf.getmember(file_name)
-                    with tf.extractfile(member) as source:
-                        data = source.read()
-                        output_path.parent.mkdir(parents=True, exist_ok=True)
-                        with open(output_path, "wb") as target:
-                            target.write(data)
-                        return len(data)
-
-            elif format_type == "7z":
-                if not self._has_py7zr:
-                    raise ImportError("py7zr not installed")
-
-                import py7zr
-
-                with py7zr.SevenZipFile(archive_path, mode="r", password=password) as archive:
-                    data_dict = archive.read(targets=[file_name])
-                    if file_name not in data_dict:
-                        raise FileNotFoundError(f"File not found in archive: {file_name}")
-
-                    data = data_dict[file_name].read()
-                    output_path.parent.mkdir(parents=True, exist_ok=True)
-                    with open(output_path, "wb") as target:
-                        target.write(data)
-                    return len(data)
-
-            elif format_type == "rar":
-                if not self._has_rarfile:
-                    raise ImportError("rarfile not installed")
-
-                import rarfile
-
-                with rarfile.RarFile(archive_path, "r") as rf:
-                    if password:
-                        rf.setpassword(password)
-
-                    with rf.open(file_name) as source:
-                        data = source.read()
-                        output_path.parent.mkdir(parents=True, exist_ok=True)
-                        with open(output_path, "wb") as target:
-                            target.write(data)
-                        return len(data)
-
-            else:
-                raise ValueError(f"Single file extraction not supported for: {format_type}")
-
-        loop = asyncio.get_event_loop()
-        size = await loop.run_in_executor(None, extract)
-
-        logger.info(f"Extracted '{file_name}' ({size / 1024:.1f}KB)")
-
-        return {
-            "path": str(output_path),
-            "size": size,
-            "success": True,
-        }
+        return {"path": str(dest), "size": size, "success": True}
 
     async def _list_archive(self, payload: Dict[str, Any], job_id: str) -> Dict[str, Any]:
         """
@@ -663,6 +408,8 @@ class ArchiveWorker(BaseWorker):
 
             if format_type == "zip":
                 with zipfile.ZipFile(archive_path, "r") as zf:
+                    if len(zf.infolist()) > self.MAX_FILES:
+                        raise ValueError("Archive contains too many entries")
                     for info in zf.infolist():
                         files.append({
                             "name": info.filename,
@@ -672,16 +419,8 @@ class ArchiveWorker(BaseWorker):
                         })
 
             elif format_type.startswith("tar"):
-                mode = "r"
-                if format_type == "tar.gz":
-                    mode = "r:gz"
-                elif format_type == "tar.bz2":
-                    mode = "r:bz2"
-                elif format_type == "tar.xz":
-                    mode = "r:xz"
-
-                with tarfile.open(archive_path, mode) as tf:
-                    for member in tf.getmembers():
+                with self._tar_members(archive_path, format_type) as members:
+                    for _, member in members:
                         files.append({
                             "name": member.name,
                             "size": member.size,
@@ -708,19 +447,7 @@ class ArchiveWorker(BaseWorker):
                 })
 
             elif format_type == "7z":
-                if not self._has_py7zr:
-                    raise ImportError("py7zr not installed")
-
-                import py7zr
-
-                with py7zr.SevenZipFile(archive_path, mode="r") as archive:
-                    for name, info in archive.list():
-                        files.append({
-                            "name": name,
-                            "size": info.uncompressed,
-                            "compressed": info.compressed,
-                            "is_dir": info.is_directory,
-                        })
+                raise ValueError("Bounded archive inspection is unavailable for 7z")
 
             elif format_type == "rar":
                 if not self._has_rarfile:
@@ -729,6 +456,8 @@ class ArchiveWorker(BaseWorker):
                 import rarfile
 
                 with rarfile.RarFile(archive_path, "r") as rf:
+                    if len(rf.infolist()) > self.MAX_FILES:
+                        raise ValueError("Archive contains too many entries")
                     for info in rf.infolist():
                         files.append({
                             "name": info.filename,
@@ -785,6 +514,8 @@ class ArchiveWorker(BaseWorker):
 
             if format_type == "zip":
                 with zipfile.ZipFile(archive_path, "r") as zf:
+                    if len(zf.infolist()) > self.MAX_FILES:
+                        raise ValueError("Archive contains too many entries")
                     for info in zf.infolist():
                         if not info.is_dir():
                             file_count += 1
@@ -794,16 +525,8 @@ class ArchiveWorker(BaseWorker):
                             is_encrypted = True
 
             elif format_type.startswith("tar"):
-                mode = "r"
-                if format_type == "tar.gz":
-                    mode = "r:gz"
-                elif format_type == "tar.bz2":
-                    mode = "r:bz2"
-                elif format_type == "tar.xz":
-                    mode = "r:xz"
-
-                with tarfile.open(archive_path, mode) as tf:
-                    for member in tf.getmembers():
+                with self._tar_members(archive_path, format_type) as members:
+                    for _, member in members:
                         if member.isfile():
                             file_count += 1
                             total_size += member.size
@@ -813,18 +536,7 @@ class ArchiveWorker(BaseWorker):
                 # Size unknown without decompression
 
             elif format_type == "7z":
-                if not self._has_py7zr:
-                    raise ImportError("py7zr not installed")
-
-                import py7zr
-
-                with py7zr.SevenZipFile(archive_path, mode="r") as archive:
-                    for name, info in archive.list():
-                        if not info.is_directory:
-                            file_count += 1
-                            total_size += info.uncompressed
-                    # Check for encryption
-                    is_encrypted = archive.password_protected
+                raise ValueError("Bounded archive inspection is unavailable for 7z")
 
             elif format_type == "rar":
                 if not self._has_rarfile:
@@ -833,6 +545,8 @@ class ArchiveWorker(BaseWorker):
                 import rarfile
 
                 with rarfile.RarFile(archive_path, "r") as rf:
+                    if len(rf.infolist()) > self.MAX_FILES:
+                        raise ValueError("Archive contains too many entries")
                     for info in rf.infolist():
                         if not info.isdir():
                             file_count += 1
@@ -992,73 +706,15 @@ class ArchiveWorker(BaseWorker):
 
         # Run test in executor
         def test():
-            errors = []
-            valid = True
-
+            limit = self._expanded_limit(archive_path)
             try:
-                if format_type == "zip":
-                    with zipfile.ZipFile(archive_path, "r") as zf:
-                        bad_file = zf.testzip()
-                        if bad_file:
-                            errors.append(f"Corrupt file: {bad_file}")
-                            valid = False
-
-                elif format_type.startswith("tar"):
-                    mode = "r"
-                    if format_type == "tar.gz":
-                        mode = "r:gz"
-                    elif format_type == "tar.bz2":
-                        mode = "r:bz2"
-                    elif format_type == "tar.xz":
-                        mode = "r:xz"
-
-                    with tarfile.open(archive_path, mode) as tf:
-                        # Try to read all members
-                        for member in tf.getmembers():
-                            if member.isfile():
-                                try:
-                                    tf.extractfile(member).read(1)
-                                except Exception as e:
-                                    errors.append(f"Corrupt file {member.name}: {e}")
-                                    valid = False
-
-                elif format_type == "7z":
-                    if not self._has_py7zr:
-                        raise ImportError("py7zr not installed")
-
-                    import py7zr
-
-                    with py7zr.SevenZipFile(archive_path, mode="r") as archive:
-                        if not archive.testzip():
-                            errors.append("Archive test failed")
-                            valid = False
-
-                elif format_type == "rar":
-                    if not self._has_rarfile:
-                        raise ImportError("rarfile not installed")
-
-                    import rarfile
-
-                    with rarfile.RarFile(archive_path, "r") as rf:
-                        bad_file = rf.testrar()
-                        if bad_file:
-                            errors.append(f"Test failed: {bad_file}")
-                            valid = False
-
-                else:
-                    # For GZ/BZ2, just try to open
-                    if format_type == "gz":
-                        with gzip.open(archive_path, "rb") as f:
-                            f.read(1)
-                    elif format_type == "bz2":
-                        with bz2.open(archive_path, "rb") as f:
-                            f.read(1)
-
-            except Exception as e:
-                errors.append(str(e))
-                valid = False
-
-            return valid, errors
+                with open(os.devnull, "wb") as sink:
+                    with closing(self._members(archive_path, format_type, payload.get("password"))) as members:
+                        for _, source in members:
+                            limit -= copy_limited(source, sink, limit)
+                return True, []
+            except (ValueError, OSError, tarfile.TarError, zipfile.BadZipFile) as exc:
+                return False, [str(exc)]
 
         loop = asyncio.get_event_loop()
         is_valid, error_list = await loop.run_in_executor(None, test)

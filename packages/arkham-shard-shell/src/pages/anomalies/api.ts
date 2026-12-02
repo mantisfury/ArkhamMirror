@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * Anomalies API Service
  *
@@ -20,7 +21,7 @@ const API_PREFIX = '/api/anomalies';
 
 // Generic fetch wrapper with error handling
 async function fetchAPI<T>(endpoint: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_PREFIX}${endpoint}`, {
+  const response = await authenticatedFetch(`${API_PREFIX}${endpoint}`, {
     headers: {
       'Content-Type': 'application/json',
       ...options?.headers,

@@ -4,6 +4,7 @@ Dashboard Shard - System monitoring and controls.
 
 from typing import Dict, Any, List, Optional
 import logging
+from urllib.parse import urlsplit
 
 from arkham_frame.shard_interface import ArkhamShard
 
@@ -192,7 +193,7 @@ class DashboardShard(ArkhamShard):
     async def reset_llm_config(self) -> Dict[str, Any]:
         """Reset LLM configuration to defaults."""
         # Use environment-aware default endpoint
-        default_endpoint = self.frame.config.get_local_llm_default()
+        default_endpoint = self.frame.config.configured_llm_endpoint or self.frame.config.get_local_llm_default()
         default_model = "local-model"
 
         self.frame.config.set("llm_endpoint", default_endpoint)
@@ -278,9 +279,17 @@ class DashboardShard(ArkhamShard):
         connected = await self.frame.db.is_connected()
         schemas = await self.frame.db.list_schemas() if connected else []
 
+        address = None
+        if connected:
+            url = urlsplit(self.frame.config.database_url)
+            host = url.hostname or ""
+            if ":" in host:
+                host = f"[{host}]"
+            address = f"{host}:{url.port}" if url.port else host
+            address += url.path
         return {
             "available": connected,
-            "url": self.frame.config.database_url.split("@")[-1] if connected else None,
+            "url": address,
             "schemas": schemas,
         }
 

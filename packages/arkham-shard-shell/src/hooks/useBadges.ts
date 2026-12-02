@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../utils/api';
 /**
  * useBadges - Badge polling hook with error tracking
  *
@@ -31,7 +32,7 @@ export function useBadges(): UseBadgesResult {
   useEffect(() => {
     async function fetchBadges() {
       try {
-        const response = await fetch('/api/frame/badges');
+        const response = await authenticatedFetch('/api/frame/badges');
         if (response.ok) {
           const data = await response.json();
           // SUCCESS: update badges and clear error state

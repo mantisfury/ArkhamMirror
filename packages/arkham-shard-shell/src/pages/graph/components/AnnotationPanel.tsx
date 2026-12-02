@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../../utils/api';
 /**
  * AnnotationPanel - Manage and display graph annotations
  *
@@ -131,7 +132,7 @@ export function AnnotationPanel({
     try {
       if (modal.mode === 'add') {
         // Create new annotation
-        const response = await fetch('/api/graph/annotations', {
+        const response = await authenticatedFetch('/api/graph/annotations', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -151,7 +152,7 @@ export function AnnotationPanel({
         }
       } else if (modal.annotation) {
         // Update existing annotation
-        const response = await fetch(`/api/graph/annotations/${modal.annotation.id}`, {
+        const response = await authenticatedFetch(`/api/graph/annotations/${modal.annotation.id}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -179,7 +180,7 @@ export function AnnotationPanel({
     if (!window.confirm('Delete this annotation?')) return;
 
     try {
-      const response = await fetch(`/api/graph/annotations/${annotationId}`, {
+      const response = await authenticatedFetch(`/api/graph/annotations/${annotationId}`, {
         method: 'DELETE',
       });
 
@@ -454,7 +455,7 @@ export function useAnnotations(projectId: string, graphId: string | null) {
 
     setLoading(true);
     try {
-      const response = await fetch(`/api/graph/annotations/${projectId}?graph_id=${graphId}`);
+      const response = await authenticatedFetch(`/api/graph/annotations/${projectId}?graph_id=${graphId}`);
       if (!response.ok) {
         throw new Error('Failed to load annotations');
       }

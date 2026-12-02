@@ -160,6 +160,7 @@ class IngestJob:
     error: str | None = None
     retry_count: int = 0
     max_retries: int = 3
+    tenant_id: str | None = None
 
     @property
     def can_retry(self) -> bool:

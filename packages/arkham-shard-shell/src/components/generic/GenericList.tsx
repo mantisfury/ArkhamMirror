@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * GenericList - Data-driven list component
  *
@@ -202,7 +203,7 @@ export function GenericList({ apiPrefix, ui }: GenericListProps) {
 
     setBulkLoading(true);
     try {
-      const response = await fetch(`${apiPrefix}${action.endpoint}`, {
+      const response = await authenticatedFetch(`${apiPrefix}${action.endpoint}`, {
         method: action.method,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ ids: Array.from(selectedIds) }),
@@ -247,7 +248,7 @@ export function GenericList({ apiPrefix, ui }: GenericListProps) {
 
       try {
         const endpoint = action.endpoint.replace('{id}', itemId);
-        const response = await fetch(`${apiPrefix}${endpoint}`, {
+        const response = await authenticatedFetch(`${apiPrefix}${endpoint}`, {
           method: action.method || 'POST',
           headers: { 'Content-Type': 'application/json' },
         });

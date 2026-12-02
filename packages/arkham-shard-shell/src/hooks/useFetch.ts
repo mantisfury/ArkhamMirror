@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../utils/api';
 /**
  * useFetch - Generic data fetching hook
  *
@@ -33,7 +34,7 @@ export function useFetch<T>(url: string | null, options?: UseFetchOptions): UseF
   const timeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const timeout = options?.timeout ?? DEFAULT_TIMEOUT;
-  const request = options?.request ?? fetch;
+  const request = options?.request ?? authenticatedFetch;
 
   const fetchData = useCallback(async () => {
     if (!url) {

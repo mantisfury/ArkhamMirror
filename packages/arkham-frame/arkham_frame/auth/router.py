@@ -1,6 +1,7 @@
 """Authentication routes."""
 
 import logging
+import secrets
 from datetime import datetime
 from typing import List, Optional
 
@@ -17,7 +18,8 @@ from .dependencies import (
     require_admin,
     get_async_session,
 )
-from .models import User, Tenant
+from .models import Installation, User, Tenant
+from .manager import token_digest
 from .schemas import (
     UserRead,
     UserCreate,
@@ -95,9 +97,10 @@ async def update_current_user(
 @router.get("/setup-required")
 async def check_setup_required(session: AsyncSession = Depends(get_async_session)):
     """Check if initial setup is needed (no tenants exist)."""
-    result = await session.execute(select(func.count(Tenant.id)))
-    count = result.scalar()
-    return {"setup_required": count == 0}
+    installation = await session.get(Installation, 1)
+    if installation is None:
+        raise HTTPException(status_code=503, detail="Installation state is unavailable")
+    return {"setup_required": not installation.claimed and not await session.scalar(select(Tenant.id).limit(1))}
 
 
 @router.post("/setup", response_model=SetupResponse)
@@ -111,13 +114,20 @@ async def initial_setup(
 
     This endpoint only works when no tenants exist yet.
     """
-    # Check if setup already completed
-    result = await session.execute(select(func.count(Tenant.id)))
-    if result.scalar() > 0:
+    # Serialize all first-owner claims on a durable row, including independent
+    # processes. Commit consumption in the transaction that creates the owner.
+    installation = await session.get(Installation, 1, with_for_update=True)
+    if installation is None:
+        raise HTTPException(status_code=503, detail="Installation state is unavailable")
+    if installation.claimed or await session.scalar(select(Tenant.id).limit(1)):
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Setup already completed"
         )
+    if not installation.token_digest or not secrets.compare_digest(
+        installation.token_digest, token_digest(request.setup_token.get_secret_value())
+    ):
+        raise HTTPException(status_code=403, detail="A current operator setup token is required")
 
     # Check if slug is valid
     existing_slug = await session.execute(
@@ -150,6 +160,9 @@ async def initial_setup(
         is_verified=True,
     )
     session.add(admin)
+    installation.claimed = True
+    installation.token_digest = None
+    installation.legacy_tenant_id = tenant.id
 
     await session.commit()
     await session.refresh(tenant)
@@ -184,11 +197,11 @@ async def list_tenants(
     user: User = Depends(require_admin),
     session: AsyncSession = Depends(get_async_session),
 ):
-    """List all tenants (superuser only)."""
+    """Show the installation owner's own organization."""
     if not user.is_superuser:
         raise HTTPException(status_code=403, detail="Superuser required")
 
-    result = await session.execute(select(Tenant))
+    result = await session.execute(select(Tenant).where(Tenant.id == user.tenant_id))
     return result.scalars().all()
 
 
@@ -202,19 +215,9 @@ async def create_tenant(
     if not user.is_superuser:
         raise HTTPException(status_code=403, detail="Superuser required")
 
-    # Check slug uniqueness
-    existing = await session.execute(
-        select(Tenant).where(Tenant.slug == data.slug)
-    )
-    if existing.scalar():
-        raise HTTPException(status_code=400, detail="Tenant slug already exists")
-
-    tenant = Tenant(name=data.name, slug=data.slug)
-    session.add(tenant)
-    await session.commit()
-    await session.refresh(tenant)
-
-    return TenantRead.model_validate(tenant)
+    # Legacy data and queued jobs on a single-organization installation have
+    # no verified owner to migrate when introducing a second organization.
+    raise HTTPException(status_code=409, detail="Creating additional organizations is unavailable in this release")
 
 
 # --- User Management within Tenant ---
@@ -313,6 +316,8 @@ async def update_tenant_user(
 
     if not target_user:
         raise HTTPException(status_code=404, detail="User not found")
+    if target_user.is_superuser and not user.is_superuser:
+        raise HTTPException(status_code=403, detail="Installation owner required")
 
     # Track changes for audit
     changes = {}
@@ -408,6 +413,8 @@ async def delete_tenant_user(
 
     if not target_user:
         raise HTTPException(status_code=404, detail="User not found")
+    if target_user.is_superuser:
+        raise HTTPException(status_code=403, detail="Installation owners cannot be deleted here")
 
     # Store info for audit before deletion
     deleted_email = target_user.email

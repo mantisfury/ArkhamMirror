@@ -239,61 +239,43 @@ class DatabaseService:
             logger.error(f"VACUUM ANALYZE failed: {e}")
             return {"success": False, "error": str(e)}
 
-    async def reset_database(self) -> Dict[str, Any]:
-        """Drop and recreate all arkham schemas and public arkham_* tables. DANGEROUS!"""
+    async def reset_database(self, *, include_public: bool = True) -> Dict[str, Any]:
+        """Clear application data atomically, keeping identity, audit and configuration intact."""
         if not self._connected:
             return {"success": False, "error": "Database not connected"}
 
+        from sqlalchemy import text
+
         try:
-            from sqlalchemy import text
-
-            schemas = await self.list_schemas()
-            dropped = []
-            dropped_tables = []
-
-            with self._engine.connect() as conn:
-                # Drop arkham_* schemas
-                for schema in schemas:
-                    try:
-                        conn.execute(text(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE'))
-                        conn.commit()
-                        dropped.append(schema)
-                        logger.info(f"Dropped schema: {schema}")
-                    except Exception as e:
-                        logger.error(f"Failed to drop schema {schema}: {e}")
-
-                # Also drop arkham_* tables in public schema (e.g., arkham_entities)
-                try:
-                    result = conn.execute(text(
-                        "SELECT table_name FROM information_schema.tables "
-                        "WHERE table_schema = 'public' AND table_name LIKE 'arkham_%'"
-                    ))
-                    public_tables = [row[0] for row in result.fetchall()]
-
-                    for table in public_tables:
-                        try:
-                            conn.execute(text(f'DROP TABLE IF EXISTS "public"."{table}" CASCADE'))
-                            conn.commit()
-                            dropped_tables.append(table)
-                            logger.info(f"Dropped public table: {table}")
-                        except Exception as e:
-                            logger.error(f"Failed to drop table {table}: {e}")
-                except Exception as e:
-                    logger.error(f"Failed to list public arkham tables: {e}")
-
-            message = f"Dropped {len(dropped)} schemas: {', '.join(dropped)}"
-            if dropped_tables:
-                message += f"; {len(dropped_tables)} public tables: {', '.join(dropped_tables)}"
-
+            with self._engine.begin() as conn:
+                # PostgreSQL quotes each catalog identifier. ONLY and RESTRICT
+                # prevent the reset from following dependencies outside this list.
+                tables = list(conn.execute(text("""
+                    SELECT format('%I.%I', table_schema, table_name)
+                    FROM information_schema.tables
+                    WHERE table_type = 'BASE TABLE'
+                      AND (starts_with(table_schema, 'arkham_') OR
+                           (:include_public AND table_schema = 'public' AND starts_with(table_name, 'arkham_')))
+                      AND table_schema NOT IN ('arkham_auth', 'arkham_settings')
+                      AND NOT (table_schema = 'public' AND starts_with(table_name, 'arkham_settings'))
+                      AND table_name NOT IN ('settings', 'settings_profiles')
+                      AND (table_schema, table_name) NOT IN (
+                          ('arkham_frame', 'rate_limits'), ('arkham_frame', 'maintenance_settings'),
+                          ('arkham_jobs', 'workers')
+                      )
+                    ORDER BY table_schema, table_name
+                """), {"include_public": include_public}).scalars())
+                if tables:
+                    targets = ", ".join(f"ONLY {table}" for table in tables)
+                    conn.exec_driver_sql(f"TRUNCATE TABLE {targets} RESTRICT")
             return {
                 "success": True,
-                "message": message,
-                "schemas_dropped": dropped,
-                "tables_dropped": dropped_tables,
+                "message": f"Cleared {len(tables)} database table(s)",
+                "tables_cleared": len(tables),
             }
-        except Exception as e:
-            logger.error(f"Database reset failed: {e}")
-            return {"success": False, "error": str(e)}
+        except Exception:
+            logger.exception("Application data reset failed and was rolled back")
+            return {"success": False, "error": "Database reset failed. No database changes were committed."}
 
     def _convert_params(self, query: str, params) -> tuple[str, Dict[str, Any]]:
         """Convert list-style params (?) to named params (:param_N) for SQLAlchemy."""
@@ -330,6 +312,24 @@ class DatabaseService:
                 return result.rowcount
         except Exception as e:
             raise QueryExecutionError(str(e), query)
+
+    async def fetch_all_with_timeout(self, query: str, params, timeout_ms: int) -> List[Dict[str, Any]]:
+        """Run a bounded read. PostgreSQL's timeout applies only to this transaction."""
+        import asyncio
+        from sqlalchemy import text
+
+        if timeout_ms <= 0:
+            raise TimeoutError("Search deadline exceeded")
+        if not self._connected:
+            raise DatabaseError("Database not connected")
+
+        def read():
+            with self._engine.begin() as conn:
+                conn.execute(text("SELECT set_config('statement_timeout', :timeout, true)"),
+                             {"timeout": f"{timeout_ms}ms"})
+                return [dict(row._mapping) for row in conn.execute(text(query), params)]
+
+        return await asyncio.to_thread(read)
 
     async def fetch_one(self, query: str, params=None) -> Optional[Dict[str, Any]]:
         """Fetch a single row."""

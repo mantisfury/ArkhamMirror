@@ -9,6 +9,8 @@ from typing import Annotated
 from fastapi import APIRouter, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel
 
+from arkham_frame.file_limits import SizeLimitExceeded
+from .intake import IntakeManager, ValidationError
 from .models import JobPriority, JobStatus
 
 
@@ -189,12 +191,14 @@ async def upload_file(
     if ocr_mode not in valid_ocr_modes:
         ocr_mode = "auto"
 
-    job = await _intake_manager.receive_file(
-        file=file.file,
-        filename=file.filename,
-        priority=job_priority,
-        ocr_mode=ocr_mode,
-    )
+    try:
+        job = await _intake_manager.receive_file(
+            file=file.file, filename=file.filename, priority=job_priority, ocr_mode=ocr_mode,
+        )
+    except SizeLimitExceeded as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    except ValidationError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
     # Dispatch to workers
     await _job_dispatcher.dispatch(job)
@@ -261,6 +265,14 @@ async def upload_batch(
     if ocr_mode not in valid_ocr_modes:
         ocr_mode = "auto"
 
+    if len(files) > IntakeManager.MAX_BATCH_FILES:
+        raise HTTPException(status_code=413, detail="Too many files in one batch")
+    # Starlette counts each part while reading it. This is the real part size,
+    # independent of any Content-Length supplied by the caller.
+    if any(f.size is None for f in files):
+        raise HTTPException(status_code=400, detail="Missing upload size")
+    if sum(f.size for f in files) > _intake_manager.max_file_size:
+        raise HTTPException(status_code=413, detail="Batch exceeds the configured ingestion limit")
     file_tuples = [(f.file, f.filename) for f in files]
     batch = await _intake_manager.receive_batch(file_tuples, job_priority, ocr_mode=ocr_mode)
 

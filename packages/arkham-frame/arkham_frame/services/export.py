@@ -6,7 +6,7 @@ in various formats: PDF, HTML, Markdown, JSON, CSV.
 """
 
 import json
-import csv
+from arkham_frame.spreadsheet import SpreadsheetWriter, SpreadsheetDictWriter
 import io
 import logging
 from abc import ABC, abstractmethod
@@ -183,16 +183,16 @@ class CSVExporter(BaseExporter):
             # Assume list of dicts
             if isinstance(data[0], dict):
                 fieldnames = list(data[0].keys())
-                writer = csv.DictWriter(output, fieldnames=fieldnames)
+                writer = SpreadsheetDictWriter(output, fieldnames=fieldnames)
                 writer.writeheader()
                 writer.writerows(data)
             else:
                 # List of lists
-                writer = csv.writer(output)
+                writer = SpreadsheetWriter(output)
                 writer.writerows(data)
         elif isinstance(data, dict):
             # Single dict - export as key-value pairs
-            writer = csv.writer(output)
+            writer = SpreadsheetWriter(output)
             writer.writerow(["key", "value"])
             for key, value in data.items():
                 writer.writerow([key, value])

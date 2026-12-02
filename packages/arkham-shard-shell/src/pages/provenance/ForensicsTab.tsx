@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * ForensicsTab - Metadata Forensics Analysis
  *
@@ -142,7 +143,7 @@ export function ForensicsTab({ onScanComplete }: ForensicsTabProps) {
 
     setScanning(true);
     try {
-      const response = await fetch('/api/provenance/forensics/scan', {
+      const response = await authenticatedFetch('/api/provenance/forensics/scan', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ doc_id: selectedDocId }),
@@ -180,7 +181,7 @@ export function ForensicsTab({ onScanComplete }: ForensicsTabProps) {
 
     setComparing(true);
     try {
-      const response = await fetch('/api/provenance/forensics/compare', {
+      const response = await authenticatedFetch('/api/provenance/forensics/compare', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

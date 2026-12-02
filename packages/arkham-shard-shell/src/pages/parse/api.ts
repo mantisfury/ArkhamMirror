@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * Parse API Service
  *
@@ -24,7 +25,7 @@ const API_PREFIX = '/api/parse';
 // --- API Functions ---
 
 async function fetchAPI<T>(endpoint: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_PREFIX}${endpoint}`, {
+  const response = await authenticatedFetch(`${API_PREFIX}${endpoint}`, {
     headers: {
       'Content-Type': 'application/json',
       ...options?.headers,
@@ -250,7 +251,7 @@ export interface ChunkingConfig {
 }
 
 export async function getChunkingConfig(): Promise<ChunkingConfig> {
-  const response = await fetch(`${API_PREFIX}/config/chunking`);
+  const response = await authenticatedFetch(`${API_PREFIX}/config/chunking`);
   if (!response.ok) {
     throw new Error('Failed to fetch chunking config');
   }
@@ -262,7 +263,7 @@ export async function updateChunkingConfig(config: {
   chunk_overlap?: number;
   chunk_method?: string;
 }): Promise<ChunkingConfig> {
-  const response = await fetch(`${API_PREFIX}/config/chunking`, {
+  const response = await authenticatedFetch(`${API_PREFIX}/config/chunking`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(config),

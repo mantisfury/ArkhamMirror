@@ -9,6 +9,7 @@ requires-python = ">=3.10"
 dependencies = [
     "arkham-frame>=0.1.0",
     "numpy>=1.24.0",
+    "regex>=2025.11.3",
 ]
 
 [project.optional-dependencies]

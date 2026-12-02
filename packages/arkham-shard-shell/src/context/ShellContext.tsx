@@ -8,6 +8,7 @@
 import { createContext, useContext, useState, useCallback, useEffect, useMemo, ReactNode } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import type { ShardManifest } from '../types';
+import { useAuth } from './AuthContext';
 import { useFetch } from '../hooks/useFetch';
 
 // API response type
@@ -31,45 +32,19 @@ interface ShellContextValue {
 
 const ShellContext = createContext<ShellContextValue | null>(null);
 
-// Fallback shards for offline mode or when Frame is unavailable
-const FALLBACK_SHARDS: ShardManifest[] = [
-  {
-    name: 'dashboard',
-    version: '0.1.0',
-    description: 'System monitoring and status dashboard',
-    entry_point: 'arkham_shard_dashboard:DashboardShard',
-    api_prefix: '/api/dashboard',
-    requires_frame: '>=0.1.0',
-    navigation: {
-      category: 'System',
-      order: 0,
-      icon: 'LayoutDashboard',
-      label: 'Dashboard',
-      route: '/dashboard',
-    },
-    ui: {
-      has_custom_ui: false,
-    },
-  },
-];
-
 export function ShellProvider({ children }: { children: ReactNode }) {
   const navigate = useNavigate();
   const location = useLocation();
 
-  // Fetch shards from Frame API
-  const { data: shardsData, loading, error, refetch: refetchShards } = useFetch<ShardsApiResponse>('/api/shards/');
+  const { isAuthenticated } = useAuth();
 
-  // Filter shards that have navigation config (can be displayed in sidebar)
-  // Use fallback shards if API fails or returns empty
-  const shards = useMemo(() => {
-    if (shardsData?.shards && shardsData.shards.length > 0) {
-      // Filter to only shards with navigation
-      return shardsData.shards.filter(s => s.navigation && s.navigation.route);
-    }
-    // Use fallback when API unavailable
-    return FALLBACK_SHARDS;
-  }, [shardsData]);
+  // Fetch shards from Frame API
+  const { data: shardsData, loading, error, refetch: refetchShards } = useFetch<ShardsApiResponse>(isAuthenticated ? '/api/shards/' : null);
+
+  const shards = useMemo(
+    () => (shardsData?.shards || []).filter(shard => shard.navigation?.route),
+    [shardsData],
+  );
 
   // Connection status - true if we successfully got data from API
   const connected = !loading && !error && !!shardsData;

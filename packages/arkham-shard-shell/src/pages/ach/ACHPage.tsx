@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * ACHPage - Analysis of Competing Hypotheses shard
  *
@@ -1010,7 +1011,7 @@ function MatrixDetailView({ matrixId }: { matrixId: string }) {
   const handleExportPDF = async () => {
     try {
       // Fetch PDF as blob directly from API
-      const response = await fetch(`/api/ach/export/${matrixId}?format=pdf`);
+      const response = await authenticatedFetch(`/api/ach/export/${matrixId}?format=pdf`);
       if (!response.ok) {
         throw new Error(`Export failed: ${response.statusText}`);
       }

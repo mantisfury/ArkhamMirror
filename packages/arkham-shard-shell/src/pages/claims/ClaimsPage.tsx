@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * ClaimsPage - Claims management and verification
  *
@@ -110,7 +111,7 @@ export function ClaimsPage() {
   const fetchDocuments = async () => {
     setDocumentsLoading(true);
     try {
-      const response = await fetch('/api/documents/items?limit=100&status=processed');
+      const response = await authenticatedFetch('/api/documents/items?limit=100&status=processed');
       if (!response.ok) throw new Error('Failed to fetch documents');
       const data = await response.json();
       setDocuments(data.items || []);
@@ -159,7 +160,7 @@ export function ClaimsPage() {
       setExtractionProgress({ current: i + 1, total: docIds.length });
 
       try {
-        const response = await fetch(`/api/claims/extract-from-document/${docIds[i]}`, {
+        const response = await authenticatedFetch(`/api/claims/extract-from-document/${docIds[i]}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
         });
@@ -205,7 +206,7 @@ export function ClaimsPage() {
 
   const handleStatusChange = async (claimId: string, newStatus: string) => {
     try {
-      const response = await fetch(`/api/claims/${claimId}/status`, {
+      const response = await authenticatedFetch(`/api/claims/${claimId}/status`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ status: newStatus }),

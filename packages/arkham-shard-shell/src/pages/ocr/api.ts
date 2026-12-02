@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * OCR API Service
  *
@@ -23,7 +24,7 @@ export interface DocumentInfo {
 
 // Generic fetch wrapper with error handling
 async function fetchAPI<T>(endpoint: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_PREFIX}${endpoint}`, {
+  const response = await authenticatedFetch(`${API_PREFIX}${endpoint}`, {
     headers: {
       'Content-Type': 'application/json',
       ...options?.headers,
@@ -60,7 +61,7 @@ export async function ocrPage(data: {
     method: 'POST',
     body: JSON.stringify({
       image_path: data.image_path,
-      engine: data.engine || 'paddle',
+      engine: data.engine || 'tesseract',
       language: data.language || 'en',
     }),
   });
@@ -75,7 +76,7 @@ export async function ocrDocument(data: {
     method: 'POST',
     body: JSON.stringify({
       document_id: data.document_id,
-      engine: data.engine || 'paddle',
+      engine: data.engine || 'tesseract',
       language: data.language || 'en',
     }),
   });
@@ -83,13 +84,13 @@ export async function ocrDocument(data: {
 
 export async function ocrUpload(
   file: File,
-  engine: OCREngine = 'paddle',
+  engine: OCREngine = 'tesseract',
   language: string = 'en'
 ): Promise<OCRResponse> {
   const formData = new FormData();
   formData.append('file', file);
 
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `${API_PREFIX}/upload?engine=${engine}&language=${language}`,
     {
       method: 'POST',
@@ -111,7 +112,7 @@ export async function ocrUpload(
 
 export async function getDocumentsForOCR(): Promise<DocumentInfo[]> {
   // Fetch documents that can be OCR'd (images, scanned PDFs)
-  const response = await fetch('/api/documents/items?limit=100');
+  const response = await authenticatedFetch('/api/documents/items?limit=100');
 
   if (!response.ok) {
     throw new Error(`Failed to fetch documents: ${response.statusText}`);

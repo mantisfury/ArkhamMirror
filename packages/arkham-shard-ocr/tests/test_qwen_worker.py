@@ -184,7 +184,7 @@ class TestQwenWorkerProcessJob:
             await worker.process_job("job-123", payload)
 
     @pytest.mark.asyncio
-    async def test_process_job_custom_endpoint(self):
+    async def test_process_job_custom_endpoint(self, monkeypatch):
         """Test processing with custom endpoint."""
         worker = QwenWorker(database_url="postgresql://localhost/test")
 
@@ -205,6 +205,7 @@ class TestQwenWorkerProcessJob:
             mock_open.return_value.__enter__.return_value = mock_file
 
             custom_endpoint = "http://custom-server:8000/v1"
+            monkeypatch.setattr("arkham_shard_ocr.workers.qwen_worker.DEFAULT_ENDPOINT", custom_endpoint)
             payload = {
                 "image_path": "/test.png",
                 "endpoint": custom_endpoint,
@@ -217,6 +218,13 @@ class TestQwenWorkerProcessJob:
             mock_client.post.assert_called_once()
             call_args = mock_client.post.call_args
             assert custom_endpoint in call_args[0][0]
+
+    @pytest.mark.asyncio
+    async def test_only_installation_provider_may_receive_job(self, monkeypatch):
+        worker = QwenWorker(database_url="postgresql://localhost/test")
+        monkeypatch.setattr("arkham_shard_ocr.workers.qwen_worker.DEFAULT_ENDPOINT", "https://primary.invalid/v1")
+        with pytest.raises(ValueError, match="VLM_ENDPOINT"):
+            await worker.process_job("test", {"endpoint": "https://secondary.invalid/v1"})
 
     @pytest.mark.asyncio
     async def test_process_job_custom_model(self):

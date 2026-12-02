@@ -15,6 +15,8 @@
 
 </div>
 
+**Deployment scope for this revision:** Use the default local Docker installation for one operator on a trusted machine. Shared LAN, public proxy, and multi-organization hosting remain unqualified. Existing accounts retain their data. The legacy investigation and administration features require the installation owner on a single-organization database. See [installation and upgrade instructions](STARTUP.md#upgrading-existing-docker-installations).
+
 <details>
 <summary><strong>Screenshots</strong> (click to expand)</summary>
 
@@ -192,7 +194,7 @@ SHATTERED uses the **Voltron** architectural philosophy: a modular, plug-and-pla
 | Stage | Capabilities |
 |-------|-------------|
 | **Ingest** | Multi-format support (PDF, DOCX, images, HTML, TXT), batch processing, duplicate detection, job queue management |
-| **OCR** | PaddleOCR for standard OCR, Vision LLM for complex documents (supports local Qwen-VL or cloud APIs like GPT-4o), language detection, confidence scoring |
+| **OCR** | Local Tesseract for standard OCR, Vision LLM for complex documents (supports local Qwen-VL or cloud APIs like GPT-4o), language detection, confidence scoring |
 | **Parse** | 8 chunking strategies, metadata extraction, relations extraction, table detection |
 | **Embed** | Multiple embedding models, batch processing, incremental updates |
 | **Entity Extraction** | spaCy-powered NER (PERSON, ORG, GPE, DATE, etc.), relationship detection, duplicate merging |
@@ -264,7 +266,7 @@ The Frame provides 17 core services available to all shards:
 | **Documents** | Document management | CRUD operations, content access, metadata, batch operations |
 | **Parse** | Document parsing | 8 chunking strategies, relations extraction, table detection |
 | **Embed** | Vector embeddings | Multiple models, batch processing, incremental updates |
-| **OCR** | Text extraction | PaddleOCR, Vision LLM (local or cloud), language detection, confidence scoring |
+| **OCR** | Text extraction | Tesseract, optional PaddleOCR, Vision LLM (local or cloud), language detection, confidence scoring |
 | **Entities** | Entity management | NER extraction, relationships, deduplication, type management |
 
 ### Search (1 shard)
@@ -338,7 +340,7 @@ For the permissions, export changes and recovery procedure in the document secur
 |-----------|---------|
 | **LLM Inference** | LM Studio, Ollama, vLLM, OpenAI API |
 | **NER** | spaCy (en_core_web_sm/lg/trf) |
-| **OCR** | PaddleOCR, Vision LLM (Qwen-VL local, or cloud GPT-4o/Claude) |
+| **OCR** | Tesseract, optional PaddleOCR, Vision LLM (Qwen-VL local, or cloud GPT-4o/Claude) |
 | **Embeddings** | sentence-transformers, OpenAI |
 | **Reverse Image Search** | TinEye, Google Vision, SerpAPI (optional APIs for Media Forensics) |
 
@@ -349,7 +351,7 @@ For the permissions, export changes and recovery procedure in the document secur
 ### Prerequisites
 
 - Python 3.10+
-- Node.js 18+ (for local UI development only)
+- Node.js 22+ (for local UI development only)
 - PostgreSQL 14+ with pgvector extension
 
 ### Installation
@@ -431,21 +433,15 @@ cp .env.example .env
 python -c "import secrets; print('AUTH_SECRET_KEY=' + secrets.token_urlsafe(32))"
 # Add the output to your .env file
 
-# Start all services (PostgreSQL + App)
-docker compose up -d
+# Start and obtain the first owner token
+docker compose up -d --build --wait
+docker compose exec app python -m arkham_frame.auth.bootstrap
 
 # Access the application
 open http://localhost:8100
 ```
 
-Docker binds the app and PostgreSQL to the host's IPv4 loopback address by default.
-When upgrading a shared installation that uses the app port directly, set
-`APP_BIND_ADDRESS` in `.env` to the server's LAN IPv4 address before running
-`docker compose up -d --build`. Users can then use the server's address and their
-existing accounts. Keep the existing `.env`, PostgreSQL volume and document volume.
-For remote access, restrict the installation to trusted users behind a VPN or an
-independently authenticated proxy. The HTTPS overlay below provides transport
-security. Access controls vary across shards.
+Docker publishes the app on 127.0.0.1 and keeps the database inside the Compose network. Open http://localhost:8100, enter the locally issued setup token, and create your owner account. Existing installations follow the [upgrade and backup instructions](STARTUP.md#upgrading-existing-docker-installations).
 
 **Upgrading saved templates:** Back up PostgreSQL before upgrading. Templates and
 versions without a recorded organization stay in the database and are hidden until
@@ -453,7 +449,7 @@ the operator confirms ownership. See [recovering saved templates](packages/arkha
 Scripts that use the Templates API must send an existing user's bearer token.
 
 The Docker setup includes:
-- PostgreSQL 14 with pgvector extension pre-installed
+- PostgreSQL 15 with pgvector extension pre-installed
 - All shards and the UI bundled in a single container
 - Automatic database migrations on startup
 - No external dependencies (Redis, Qdrant not required)
@@ -522,7 +518,7 @@ View the audit log at **Settings → Audit Log** (admin only).
 
 ## Production Deployment
 
-For production deployments with HTTPS, SHATTERED includes Traefik integration.
+The Traefik configuration below is retained for development. Shared or internet-facing hosting is outside the qualified deployment scope of this revision.
 
 ### Prerequisites
 
@@ -655,7 +651,7 @@ VLM_ENDPOINT=http://localhost:1234/v1
 | Feature | Air-Gap Status | Notes |
 |---------|----------------|-------|
 | Document Processing | Full | PDF, DOCX, images, etc. |
-| OCR | Full | PaddleOCR works offline |
+| OCR | Full | Tesseract works offline with bundled English language data |
 | Vision LLM OCR | Full | Requires local VLM (e.g., Qwen-VL) |
 | Embeddings | Full | Pre-cache models first |
 | Semantic Search | Full | pgvector is fully local |

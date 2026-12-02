@@ -14,6 +14,7 @@ from enum import Enum
 import logging
 import uuid
 import json
+from arkham_frame.provider_urls import embedding_credential
 
 logger = logging.getLogger(__name__)
 
@@ -374,13 +375,12 @@ class VectorService:
 
     async def _load_cloud_embedding_model(self, model_name: str) -> None:
         """Configure cloud API embedding model."""
-        import os
-
-        # Check for API key
-        api_key = os.environ.get("OPENAI_API_KEY") or os.environ.get("LLM_API_KEY")
+        endpoint, api_key = embedding_credential(self.config.configured_llm_endpoint)
+        if not api_key:
+            _, api_key = llm_credential(endpoint, self.config.configured_llm_endpoint)
         if not api_key:
             logger.warning(
-                f"Cloud embedding model '{model_name}' requires OPENAI_API_KEY or LLM_API_KEY. "
+                f"Cloud embedding model '{model_name}' requires a key for the configured provider. "
                 "Falling back to local model."
             )
             await self._load_embedding_model("all-MiniLM-L6-v2")
@@ -393,10 +393,7 @@ class VectorService:
 
         # Configure cloud embedding
         self._cloud_api_key = api_key
-        # No default - must be explicitly configured for cloud embeddings
-        self._cloud_api_url = os.environ.get("EMBED_API_URL", "")
-        if not self._cloud_api_url:
-            raise ValueError("EMBED_API_URL environment variable required for cloud embeddings")
+        self._cloud_api_url = endpoint
         self._cloud_embedding_model = model_name
         self._default_dimension = dims
         self._use_cloud_embeddings = True
@@ -1046,7 +1043,7 @@ class VectorService:
             raise EmbeddingError("Cloud API key not configured")
 
         try:
-            async with httpx.AsyncClient(timeout=60) as client:
+            async with httpx.AsyncClient(timeout=60, follow_redirects=False) as client:
                 response = await client.post(
                     f"{self._cloud_api_url}/embeddings",
                     headers={

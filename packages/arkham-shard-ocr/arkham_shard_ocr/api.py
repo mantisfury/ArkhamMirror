@@ -3,7 +3,13 @@
 from fastapi import APIRouter, HTTPException, UploadFile, File
 from pydantic import BaseModel
 from typing import Optional
+from importlib.util import find_spec
+from . import tesseract
 import logging
+from starlette.concurrency import run_in_threadpool
+from arkham_frame.file_limits import (
+    MAX_UPLOAD_BYTES, SizeLimitExceeded, confined_file, copy_limited, tenant_media_directory,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -70,7 +76,7 @@ def _build_response(result: dict, pages: int = 1) -> OCRResponse:
         success=True,
         text=text,
         pages_processed=pages,
-        engine=result.get("engine", "paddle"),
+        engine=result.get("engine", ""),
         confidence=result.get("confidence"),
         lines=lines,
         from_cache=result.get("from_cache", False),
@@ -97,7 +103,8 @@ async def health():
     return {
         "status": "ok",
         "shard": "ocr",
-        "paddle_available": paddle_available,
+        "tesseract_available": tesseract.executable() is not None,
+        "paddle_available": paddle_available and find_spec("paddleocr") is not None,
         "qwen_available": qwen_available,
     }
 
@@ -112,8 +119,13 @@ async def ocr_page(request: OCRRequest):
         raise HTTPException(status_code=400, detail="image_path required")
 
     try:
+        directory = tenant_media_directory(_shard._frame, _shard.get_tenant_id())
+        image_path = confined_file(directory, request.image_path)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Image file unavailable") from exc
+    try:
         result = await _shard.ocr_page(
-            image_path=request.image_path,
+            image_path=str(image_path),
             engine=request.engine,
             language=request.language,
         )
@@ -144,7 +156,7 @@ async def ocr_document(request: OCRRequest):
             return OCRResponse(
                 success=False,
                 error=result.get("error", "OCR processing failed"),
-                engine=result.get("engine", "paddle"),
+                engine=result.get("engine", ""),
             )
 
         # For document OCR, use total_text
@@ -154,7 +166,7 @@ async def ocr_document(request: OCRRequest):
             success=True,
             text=text,
             pages_processed=pages,
-            engine=result.get("engine", "paddle"),
+            engine=result.get("engine", ""),
             char_count=len(text),
             word_count=len(text.split()) if text else 0,
         )
@@ -164,7 +176,7 @@ async def ocr_document(request: OCRRequest):
 
 
 @router.post("/upload", response_model=OCRResponse)
-async def ocr_upload(file: UploadFile = File(...), engine: str = "paddle", language: str = "en"):
+async def ocr_upload(file: UploadFile = File(...), engine: str | None = None, language: str = "en"):
     """Upload and OCR an image file."""
     if not _shard:
         raise HTTPException(status_code=503, detail="OCR shard not initialized")
@@ -175,18 +187,19 @@ async def ocr_upload(file: UploadFile = File(...), engine: str = "paddle", langu
 
     suffix = os.path.splitext(file.filename)[1] if file.filename else ".png"
 
-    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
-        content = await file.read()
-        tmp.write(content)
-        tmp_path = tmp.name
-
+    tmp = tempfile.NamedTemporaryFile(delete=False, suffix=suffix)
+    tmp_path = tmp.name
     try:
+        with tmp:
+            await run_in_threadpool(copy_limited, file.file, tmp, MAX_UPLOAD_BYTES)
         result = await _shard.ocr_page(
             image_path=tmp_path,
             engine=engine,
             language=language,
         )
         return _build_response(result, pages=1)
+    except SizeLimitExceeded as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
     except Exception as e:
         logger.error(f"OCR upload failed: {e}")
         return OCRResponse(success=False, error=str(e))
@@ -194,5 +207,5 @@ async def ocr_upload(file: UploadFile = File(...), engine: str = "paddle", langu
         # Clean up temp file
         try:
             os.unlink(tmp_path)
-        except:
+        except FileNotFoundError:
             pass

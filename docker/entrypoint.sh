@@ -5,6 +5,7 @@
 # =============================================================================
 
 set -e
+umask 077
 
 echo "=============================================="
 echo "  SHATTERED KANDOR - Starting Up"
@@ -13,13 +14,17 @@ echo "=============================================="
 # -----------------------------------------------------------------------------
 # Wait for PostgreSQL
 # -----------------------------------------------------------------------------
+if [ -z "${DATABASE_URL:-}" ] && [ -n "${PGHOST:-}" ]; then
+    DATABASE_URL=$(python -c 'from arkham_frame.database_url import database_url; print(database_url(""))')
+    export DATABASE_URL
+fi
 if [ -n "$DATABASE_URL" ]; then
     echo "Waiting for PostgreSQL..."
 
     # Extract host and port from DATABASE_URL
     # Format: postgresql://user:pass@host:port/db
-    DB_HOST=$(echo $DATABASE_URL | sed -E 's/.*@([^:]+):.*/\1/')
-    DB_PORT=$(echo $DATABASE_URL | sed -E 's/.*:([0-9]+)\/.*/\1/')
+    DB_HOST=$(python -c 'import os, urllib.parse; print(urllib.parse.urlsplit(os.environ["DATABASE_URL"]).hostname or "localhost")')
+    DB_PORT=$(python -c 'import os, urllib.parse; print(urllib.parse.urlsplit(os.environ["DATABASE_URL"]).port or 5432)')
 
     # Default port if not specified
     DB_PORT=${DB_PORT:-5432}
@@ -35,7 +40,8 @@ if [ -n "$DATABASE_URL" ]; then
     done
 
     if ! pg_isready -h "$DB_HOST" -p "$DB_PORT" > /dev/null 2>&1; then
-        echo "Warning: PostgreSQL not ready after 60 seconds, continuing anyway..."
+        echo "PostgreSQL did not become ready" >&2
+        exit 1
     fi
 
     # -------------------------------------------------------------------------
@@ -66,7 +72,7 @@ fi
 echo ""
 echo "Configuration:"
 echo "  DATABASE_URL: ${DATABASE_URL:+[configured]}"
-echo "  LLM_ENDPOINT: ${LLM_ENDPOINT:-${LM_STUDIO_URL:-[not set]}}"
+if [ -n "${LLM_ENDPOINT:-${LM_STUDIO_URL:-}}" ]; then echo "  LLM endpoint configured"; fi
 echo "  EMBED_MODEL: ${EMBED_MODEL:-[not set - semantic search disabled]}"
 echo "  ARKHAM_SERVE_SHELL: ${ARKHAM_SERVE_SHELL:-false}"
 echo ""
@@ -74,6 +80,10 @@ echo ""
 # -----------------------------------------------------------------------------
 # Start the application
 # -----------------------------------------------------------------------------
+if [ ! -w /app/data_silo ]; then
+    echo "Data volume needs ownership for UID 10001. See STARTUP.md, Upgrading existing Docker installations." >&2
+    exit 1
+fi
 echo "Starting ArkhamFrame..."
 echo ""
 

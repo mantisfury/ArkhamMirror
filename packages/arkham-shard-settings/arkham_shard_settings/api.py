@@ -5,13 +5,15 @@ FastAPI router for settings management.
 """
 
 from typing import Any, Dict, List, Optional, TYPE_CHECKING
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from arkham_frame.auth.dependencies import require_local_installation_owner
+from arkham_frame.provider_urls import embedding_credential
 from pydantic import BaseModel, Field
 
 if TYPE_CHECKING:
     from .shard import SettingsShard
 
-router = APIRouter(prefix="/api/settings", tags=["settings"])
+router = APIRouter(prefix="/api/settings", tags=["settings"], dependencies=[Depends(require_local_installation_owner)])
 
 
 # === Helper to get shard instance ===
@@ -117,15 +119,12 @@ class ValidationResponse(BaseModel):
 # === Endpoints ===
 
 
-def _check_cloud_api_available() -> bool:
-    """Check if a cloud API key is configured for embeddings."""
-    import os
-    # Check for API keys that would enable cloud embeddings
-    return bool(
-        os.environ.get("OPENAI_API_KEY") or
-        os.environ.get("LLM_API_KEY") or
-        os.environ.get("ANTHROPIC_API_KEY")
-    )
+def _check_cloud_api_available(shard: "SettingsShard") -> bool:
+    try:
+        _, key = embedding_credential(shard._frame.config.configured_llm_endpoint)
+        return bool(key)
+    except ValueError:
+        return False
 
 
 def _filter_embedding_options(options: list, api_available: bool) -> list:
@@ -141,7 +140,7 @@ def _filter_embedding_options(options: list, api_available: bool) -> list:
             filtered.append({
                 **opt,
                 "disabled": True,
-                "disabledReason": "Requires API key (OPENAI_API_KEY or LLM_API_KEY)",
+                "disabledReason": "Configure EMBED_API_URL and a key for that provider",
             })
         else:
             filtered.append(opt)
@@ -211,7 +210,7 @@ async def list_settings(
         search=search,
         modified_only=modified_only
     )
-    cloud_api_available = _check_cloud_api_available()
+    cloud_api_available = _check_cloud_api_available(shard)
     return [setting_to_response(s, cloud_api_available) for s in settings]
 
 
@@ -317,34 +316,12 @@ async def clear_database(request: Request):
     if not db:
         raise HTTPException(status_code=503, detail="Database service not available")
 
-    try:
-        # Get all arkham schemas
-        schemas = await db.list_schemas()
-        tables_cleared = 0
-
-        for schema in schemas:
-            # Get tables in this schema
-            tables = await db.fetch_all(
-                "SELECT table_name FROM information_schema.tables "
-                "WHERE table_schema = :schema AND table_type = 'BASE TABLE'",
-                {"schema": schema}
-            )
-
-            for table in tables:
-                table_name = table["table_name"]
-                # Skip settings tables to preserve user preferences
-                if table_name in ("settings", "settings_profiles"):
-                    continue
-                await db.execute(f'TRUNCATE TABLE "{schema}"."{table_name}" CASCADE')
-                tables_cleared += 1
-
-        return DataActionResponse(
-            success=True,
-            message=f"Cleared {tables_cleared} database table(s)",
-            details={"tables_cleared": tables_cleared, "schemas": schemas},
-        )
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Failed to clear database: {str(e)}")
+    result = await db.reset_database(include_public=False)
+    if not result["success"]:
+        raise HTTPException(status_code=500, detail=result["error"])
+    return DataActionResponse(
+        success=True, message=result["message"], details={"tables_cleared": result["tables_cleared"]},
+    )
 
 
 @router.post("/data/clear-temp", response_model=DataActionResponse)
@@ -558,25 +535,12 @@ async def reset_all_data(request: Request):
 
     # Clear database
     db = frame.get_service("database")
-    if db:
-        try:
-            schemas = await db.list_schemas()
-            tables_cleared = 0
-            for schema in schemas:
-                tables = await db.fetch_all(
-                    "SELECT table_name FROM information_schema.tables "
-                    "WHERE table_schema = :schema AND table_type = 'BASE TABLE'",
-                    {"schema": schema}
-                )
-                for table in tables:
-                    table_name = table["table_name"]
-                    if table_name in ("settings", "settings_profiles"):
-                        continue
-                    await db.execute(f'TRUNCATE TABLE "{schema}"."{table_name}" CASCADE')
-                    tables_cleared += 1
-            results["database"] = {"success": True, "message": f"Cleared {tables_cleared} tables"}
-        except Exception as e:
-            results["database"] = {"success": False, "message": str(e)}
+    if not db:
+        raise HTTPException(status_code=503, detail="Database service not available")
+    result = await db.reset_database(include_public=False)
+    if not result["success"]:
+        raise HTTPException(status_code=500, detail=result["error"])
+    results["database"] = {"success": True, "message": result["message"]}
 
     # Clear vectors
     vectors = frame.get_service("vectors")
@@ -846,7 +810,7 @@ async def get_setting(key: str, request: Request):
     setting = await shard.get_setting(key)
     if not setting:
         raise HTTPException(status_code=404, detail=f"Setting not found: {key}")
-    cloud_api_available = _check_cloud_api_available()
+    cloud_api_available = _check_cloud_api_available(shard)
     return setting_to_response(setting, cloud_api_available)
 
 
@@ -858,7 +822,7 @@ async def update_setting(key: str, body: SettingUpdateRequest, request: Request)
         setting = await shard.update_setting(key, body.value)
         if not setting:
             raise HTTPException(status_code=404, detail=f"Setting not found: {key}")
-        cloud_api_available = _check_cloud_api_available()
+        cloud_api_available = _check_cloud_api_available(shard)
         return setting_to_response(setting, cloud_api_available)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -872,7 +836,7 @@ async def reset_setting(key: str, request: Request):
         setting = await shard.reset_setting(key)
         if not setting:
             raise HTTPException(status_code=404, detail=f"Setting not found: {key}")
-        cloud_api_available = _check_cloud_api_available()
+        cloud_api_available = _check_cloud_api_available(shard)
         return setting_to_response(setting, cloud_api_available)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
@@ -886,7 +850,7 @@ async def get_category_settings(category: str, request: Request):
     """Get all settings in a category."""
     shard = get_shard(request)
     settings = await shard.get_category_settings(category)
-    cloud_api_available = _check_cloud_api_available()
+    cloud_api_available = _check_cloud_api_available(shard)
     return [setting_to_response(s, cloud_api_available) for s in settings]
 
 

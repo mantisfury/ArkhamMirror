@@ -5,7 +5,7 @@ Data export for ArkhamFrame - export documents, entities, claims, and
 analysis results in various formats.
 """
 
-import csv
+from arkham_frame.spreadsheet import SpreadsheetDictWriter
 import io
 import json
 import logging
@@ -18,6 +18,7 @@ from uuid import uuid4
 import httpx
 
 from arkham_frame import ArkhamShard
+from arkham_frame.sibling_api import sibling_api_client
 
 from .models import (
     ExportFilter,
@@ -33,9 +34,6 @@ from .models import (
 )
 
 logger = logging.getLogger(__name__)
-
-# Base URL for internal API calls
-INTERNAL_API_BASE = "http://127.0.0.1:8100"
 
 
 class ExportShard(ArkhamShard):
@@ -181,6 +179,8 @@ class ExportShard(ArkhamShard):
         filters: Optional[Dict[str, Any]] = None,
         options: Optional[ExportOptions] = None,
         created_by: str = "system",
+        *,
+        authorization: Optional[str] = None,
     ) -> ExportJob:
         """Create a new export job."""
         job_id = str(uuid4())
@@ -222,7 +222,7 @@ class ExportShard(ArkhamShard):
 
         # Start processing asynchronously (in real implementation)
         # For now, we'll process immediately
-        await self._process_job(job)
+        await self._process_job(job, authorization=authorization)
 
         return job
 
@@ -231,18 +231,10 @@ class ExportShard(ArkhamShard):
         if not self._db:
             return None
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            row = await self._db.fetch_one(
-                "SELECT * FROM arkham_export_jobs WHERE id = ? AND tenant_id = ?",
-                [job_id, str(tenant_id)],
-            )
-        else:
-            row = await self._db.fetch_one(
-                "SELECT * FROM arkham_export_jobs WHERE id = ?",
-                [job_id],
-            )
+        row = await self._db.fetch_one(
+            "SELECT * FROM arkham_export_jobs WHERE id = ? AND tenant_id = ?",
+            [job_id, str(self.get_tenant_id())],
+        )
         return self._row_to_job(row) if row else None
 
     async def list_jobs(
@@ -255,14 +247,8 @@ class ExportShard(ArkhamShard):
         if not self._db:
             return []
 
-        query = "SELECT * FROM arkham_export_jobs WHERE 1=1"
-        params = []
-
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            query += " AND tenant_id = ?"
-            params.append(str(tenant_id))
+        query = "SELECT * FROM arkham_export_jobs WHERE tenant_id = ?"
+        params = [str(self.get_tenant_id())]
 
         if filter:
             if filter.status:
@@ -328,81 +314,48 @@ class ExportShard(ArkhamShard):
         if not self._db:
             return ExportStatistics()
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-        tenant_filter = ""
-        tenant_params = []
-        if tenant_id:
-            tenant_filter = " WHERE tenant_id = ?"
-            tenant_params = [str(tenant_id)]
+        tenant_params = [str(self.get_tenant_id())]
 
         # Total jobs
         total = await self._db.fetch_one(
-            f"SELECT COUNT(*) as count FROM arkham_export_jobs{tenant_filter}",
+            "SELECT COUNT(*) as count FROM arkham_export_jobs WHERE tenant_id = ?",
             tenant_params,
         )
         total_jobs = total["count"] if total else 0
 
         # By status
         status_rows = await self._db.fetch_all(
-            f"SELECT status, COUNT(*) as count FROM arkham_export_jobs{tenant_filter} GROUP BY status",
+            "SELECT status, COUNT(*) as count FROM arkham_export_jobs WHERE tenant_id = ? GROUP BY status",
             tenant_params,
         )
         by_status = {row["status"]: row["count"] for row in status_rows}
 
         # By format
         format_rows = await self._db.fetch_all(
-            f"SELECT format, COUNT(*) as count FROM arkham_export_jobs{tenant_filter} GROUP BY format",
+            "SELECT format, COUNT(*) as count FROM arkham_export_jobs WHERE tenant_id = ? GROUP BY format",
             tenant_params,
         )
         by_format = {row["format"]: row["count"] for row in format_rows}
 
         # By target
         target_rows = await self._db.fetch_all(
-            f"SELECT target, COUNT(*) as count FROM arkham_export_jobs{tenant_filter} GROUP BY target",
+            "SELECT target, COUNT(*) as count FROM arkham_export_jobs WHERE tenant_id = ? GROUP BY target",
             tenant_params,
         )
         by_target = {row["target"]: row["count"] for row in target_rows}
 
-        # Aggregates
-        if tenant_id:
-            totals = await self._db.fetch_one(
-                """
-                SELECT
-                    SUM(record_count) as total_records,
-                    SUM(file_size) as total_size,
-                    AVG(processing_time_ms) as avg_time
-                FROM arkham_export_jobs
-                WHERE status = 'completed' AND tenant_id = ?
-                """,
-                [str(tenant_id)],
-            )
-        else:
-            totals = await self._db.fetch_one("""
-                SELECT
-                    SUM(record_count) as total_records,
-                    SUM(file_size) as total_size,
-                    AVG(processing_time_ms) as avg_time
-                FROM arkham_export_jobs
-                WHERE status = 'completed'
-            """)
-
-        # Oldest pending
-        if tenant_id:
-            oldest = await self._db.fetch_one(
-                """
-                SELECT MIN(created_at) as oldest
-                FROM arkham_export_jobs
-                WHERE status = 'pending' AND tenant_id = ?
-                """,
-                [str(tenant_id)],
-            )
-        else:
-            oldest = await self._db.fetch_one("""
-                SELECT MIN(created_at) as oldest
-                FROM arkham_export_jobs
-                WHERE status = 'pending'
-            """)
+        totals = await self._db.fetch_one(
+            """
+            SELECT SUM(record_count) as total_records, SUM(file_size) as total_size,
+                   AVG(processing_time_ms) as avg_time
+            FROM arkham_export_jobs WHERE status = 'completed' AND tenant_id = ?
+            """,
+            tenant_params,
+        )
+        oldest = await self._db.fetch_one(
+            "SELECT MIN(created_at) as oldest FROM arkham_export_jobs WHERE status = 'pending' AND tenant_id = ?",
+            tenant_params,
+        )
 
         return ExportStatistics(
             total_jobs=total_jobs,
@@ -424,31 +377,10 @@ class ExportShard(ArkhamShard):
         if not self._db:
             return 0
 
-        # Filter by tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
-
-        if status:
-            if tenant_id:
-                result = await self._db.fetch_one(
-                    "SELECT COUNT(*) as count FROM arkham_export_jobs WHERE status = ? AND tenant_id = ?",
-                    [status, str(tenant_id)],
-                )
-            else:
-                result = await self._db.fetch_one(
-                    "SELECT COUNT(*) as count FROM arkham_export_jobs WHERE status = ?",
-                    [status],
-                )
-        else:
-            if tenant_id:
-                result = await self._db.fetch_one(
-                    "SELECT COUNT(*) as count FROM arkham_export_jobs WHERE status = 'pending' AND tenant_id = ?",
-                    [str(tenant_id)],
-                )
-            else:
-                result = await self._db.fetch_one(
-                    "SELECT COUNT(*) as count FROM arkham_export_jobs WHERE status = 'pending'"
-                )
-
+        result = await self._db.fetch_one(
+            "SELECT COUNT(*) as count FROM arkham_export_jobs WHERE status = ? AND tenant_id = ?",
+            [status or "pending", str(self.get_tenant_id())],
+        )
         return result["count"] if result else 0
 
     def get_supported_formats(self) -> List[FormatInfo]:
@@ -539,7 +471,7 @@ class ExportShard(ArkhamShard):
 
     # === Private Helper Methods ===
 
-    async def _process_job(self, job: ExportJob) -> ExportResult:
+    async def _process_job(self, job: ExportJob, *, authorization: Optional[str] = None) -> ExportResult:
         """Process an export job."""
         import time
         start_time = time.time()
@@ -558,7 +490,7 @@ class ExportShard(ArkhamShard):
                 )
 
             # Generate export file with real data
-            file_path, record_count = await self._generate_export_file(job)
+            file_path, record_count = await self._generate_export_file(job, authorization=authorization)
 
             # Update job
             job.status = ExportStatus.COMPLETED
@@ -626,10 +558,10 @@ class ExportShard(ArkhamShard):
                 processing_time_ms=(time.time() - start_time) * 1000,
             )
 
-    async def _generate_export_file(self, job: ExportJob) -> tuple[Optional[str], int]:
+    async def _generate_export_file(self, job: ExportJob, *, authorization: Optional[str] = None) -> tuple[Optional[str], int]:
         """Generate export file with real data."""
         # Fetch data based on target
-        data = await self._fetch_data(job.target, job.filters, job.options)
+        data = await self._fetch_data(job.target, job.filters, job.options, authorization=authorization)
         # Calculate record count - handle timeline dict format
         if isinstance(data, list):
             record_count = len(data)
@@ -664,10 +596,13 @@ class ExportShard(ArkhamShard):
         target: ExportTarget,
         filters: Dict[str, Any],
         options: Optional[ExportOptions],
+        *,
+        authorization: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
-        """Fetch data from appropriate shard API."""
+        """Recheck the initiating user's permissions inside this installation."""
+        app = getattr(self.frame, "app", None)
         try:
-            async with httpx.AsyncClient(timeout=60.0) as client:
+            async with sibling_api_client(app, authorization, timeout=60.0) as client:
                 if target == ExportTarget.DOCUMENTS:
                     return await self._fetch_documents(client, filters, options)
                 elif target == ExportTarget.ENTITIES:
@@ -706,10 +641,8 @@ class ExportShard(ArkhamShard):
             if filters.get("status"):
                 params["status"] = filters["status"]
 
-            response = await client.get(f"{INTERNAL_API_BASE}/api/documents/items", params=params)
-            if response.status_code != 200:
-                logger.error(f"Documents API error: {response.status_code}")
-                break
+            response = await client.get("/api/documents/items", params=params)
+            response.raise_for_status()
 
             data = response.json()
             items = data.get("items", [])
@@ -750,10 +683,8 @@ class ExportShard(ArkhamShard):
             if options and options.entity_types:
                 params["filter"] = options.entity_types[0]  # API only supports one type
 
-            response = await client.get(f"{INTERNAL_API_BASE}/api/entities/items", params=params)
-            if response.status_code != 200:
-                logger.error(f"Entities API error: {response.status_code}")
-                break
+            response = await client.get("/api/entities/items", params=params)
+            response.raise_for_status()
 
             data = response.json()
             items = data.get("items", [])
@@ -776,7 +707,7 @@ class ExportShard(ArkhamShard):
             for entity in entities:
                 try:
                     rel_response = await client.get(
-                        f"{INTERNAL_API_BASE}/api/entities/{entity['id']}/relationships"
+                        f"/api/entities/{entity['id']}/relationships"
                     )
                     if rel_response.status_code == 200:
                         entity["relationships"] = rel_response.json()
@@ -804,10 +735,8 @@ class ExportShard(ArkhamShard):
             if filters.get("document_id"):
                 params["document_id"] = filters["document_id"]
 
-            response = await client.get(f"{INTERNAL_API_BASE}/api/claims/", params=params)
-            if response.status_code != 200:
-                logger.error(f"Claims API error: {response.status_code}")
-                break
+            response = await client.get("/api/claims/", params=params)
+            response.raise_for_status()
 
             data = response.json()
             items = data.get("items", [])
@@ -830,7 +759,7 @@ class ExportShard(ArkhamShard):
             for claim in claims:
                 try:
                     ev_response = await client.get(
-                        f"{INTERNAL_API_BASE}/api/claims/{claim['id']}/evidence"
+                        f"/api/claims/{claim['id']}/evidence"
                     )
                     if ev_response.status_code == 200:
                         claim["evidence"] = ev_response.json()
@@ -859,10 +788,8 @@ class ExportShard(ArkhamShard):
             params["limit"] = min(max_records, 1000)
 
         # Fetch events
-        response = await client.get(f"{INTERNAL_API_BASE}/api/timeline/events", params=params)
-        if response.status_code != 200:
-            logger.error(f"Timeline API error: {response.status_code}")
-            return {"events": [], "gaps": [], "conflicts": [], "entities": {}}
+        response = await client.get("/api/timeline/events", params=params)
+        response.raise_for_status()
 
         data = response.json()
         events = data.get("events", [])
@@ -889,7 +816,7 @@ class ExportShard(ArkhamShard):
                     gap_params["start_date"] = options.date_range_start.isoformat()
                 if options.date_range_end:
                     gap_params["end_date"] = options.date_range_end.isoformat()
-                gaps_response = await client.get(f"{INTERNAL_API_BASE}/api/timeline/gaps", params=gap_params)
+                gaps_response = await client.get("/api/timeline/gaps", params=gap_params)
                 if gaps_response.status_code == 200:
                     gaps_data = gaps_response.json()
                     result["gaps"] = gaps_data.get("gaps", [])
@@ -900,7 +827,7 @@ class ExportShard(ArkhamShard):
         # Fetch conflicts if requested
         if options and options.include_conflicts:
             try:
-                conflicts_response = await client.get(f"{INTERNAL_API_BASE}/api/timeline/conflicts/analyze")
+                conflicts_response = await client.get("/api/timeline/conflicts/analyze")
                 if conflicts_response.status_code == 200:
                     conflicts_data = conflicts_response.json()
                     result["conflicts"] = conflicts_data.get("conflicts", [])
@@ -917,7 +844,7 @@ class ExportShard(ArkhamShard):
         if entity_ids:
             try:
                 for eid in list(entity_ids)[:50]:  # Limit to 50 entities
-                    ent_response = await client.get(f"{INTERNAL_API_BASE}/api/entities/{eid}")
+                    ent_response = await client.get(f"/api/entities/{eid}")
                     if ent_response.status_code == 200:
                         ent_data = ent_response.json()
                         result["entities"][eid] = {
@@ -990,10 +917,8 @@ class ExportShard(ArkhamShard):
         """Fetch graph data from the graph shard."""
         project_id = filters.get("project_id", "default")
 
-        response = await client.get(f"{INTERNAL_API_BASE}/api/graph/{project_id}")
-        if response.status_code != 200:
-            logger.error(f"Graph API error: {response.status_code}")
-            return {"nodes": [], "edges": []}
+        response = await client.get(f"/api/graph/{project_id}")
+        response.raise_for_status()
 
         return response.json()
 
@@ -1008,10 +933,8 @@ class ExportShard(ArkhamShard):
         if filters.get("project_id"):
             params["project_id"] = filters["project_id"]
 
-        response = await client.get(f"{INTERNAL_API_BASE}/api/ach/matrices", params=params)
-        if response.status_code != 200:
-            logger.error(f"ACH API error: {response.status_code}")
-            return []
+        response = await client.get("/api/ach/matrices", params=params)
+        response.raise_for_status()
 
         data = response.json()
         matrices = data.get("matrices", [])
@@ -1021,7 +944,7 @@ class ExportShard(ArkhamShard):
         for matrix_summary in matrices:
             try:
                 detail_response = await client.get(
-                    f"{INTERNAL_API_BASE}/api/ach/matrix/{matrix_summary['id']}"
+                    f"/api/ach/matrix/{matrix_summary['id']}"
                 )
                 if detail_response.status_code == 200:
                     detailed_matrices.append(detail_response.json())
@@ -1087,7 +1010,7 @@ class ExportShard(ArkhamShard):
         fieldnames = sorted(all_keys)
 
         with open(file_path, "w", newline="", encoding="utf-8") as f:
-            writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+            writer = SpreadsheetDictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
             writer.writeheader()
             writer.writerows(flat_data)
 
@@ -1131,6 +1054,20 @@ class ExportShard(ArkhamShard):
                 f.write(b"PDF generation requires reportlab library")
             return
 
+        # ReportLab treats paragraph strings as markup. Escape case-controlled
+        # values and field names before placing them in the trusted report layout.
+        from html import escape
+
+        def paragraph_data(value):
+            if isinstance(value, str):
+                return escape(value)
+            if isinstance(value, list):
+                return [paragraph_data(item) for item in value]
+            if isinstance(value, dict):
+                return {paragraph_data(k): paragraph_data(v) for k, v in value.items()}
+            return value
+
+        data = paragraph_data(data)
         doc = SimpleDocTemplate(file_path, pagesize=letter)
         styles = getSampleStyleSheet()
         story = []
@@ -1452,14 +1389,8 @@ class ExportShard(ArkhamShard):
         job: ExportJob,
     ) -> None:
         """Generate XLSX export file using openpyxl."""
-        try:
-            from openpyxl import Workbook
-            from openpyxl.styles import Font, Alignment, PatternFill
-        except ImportError:
-            logger.error("openpyxl not installed")
-            with open(file_path, "wb") as f:
-                f.write(b"XLSX generation requires openpyxl library")
-            return
+        from openpyxl import Workbook
+        from openpyxl.styles import Font, PatternFill
 
         wb = Workbook()
         ws = wb.active
@@ -1493,6 +1424,7 @@ class ExportShard(ArkhamShard):
         # Write headers
         for col, header in enumerate(fieldnames, 1):
             cell = ws.cell(row=1, column=col, value=header)
+            cell.data_type = "s"
             cell.font = header_font
             cell.fill = header_fill
 
@@ -1503,7 +1435,9 @@ class ExportShard(ArkhamShard):
                 # Truncate very long strings
                 if isinstance(value, str) and len(value) > 32000:
                     value = value[:32000] + "..."
-                ws.cell(row=row_idx, column=col_idx, value=value)
+                cell = ws.cell(row=row_idx, column=col_idx, value=value)
+                if isinstance(value, str):
+                    cell.data_type = "s"
 
         # Auto-adjust column widths (approximate)
         for col_idx, header in enumerate(fieldnames, 1):
@@ -1533,7 +1467,7 @@ class ExportShard(ArkhamShard):
             return
 
         # Get tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
+        tenant_id = self.get_tenant_id()
 
         # Serialize options
         options_json = "{}"
@@ -1573,31 +1507,19 @@ class ExportShard(ArkhamShard):
             job.processing_time_ms,
             job.created_by,
             json.dumps(job.metadata),
-            str(tenant_id) if tenant_id else None,
         )
 
         if update:
-            # For updates, also filter by tenant_id
-            if tenant_id:
-                await self._db.execute("""
-                    UPDATE arkham_export_jobs SET
-                        format=?, target=?, status=?, created_at=?, started_at=?,
-                        completed_at=?, file_path=?, file_size=?, download_url=?,
-                        expires_at=?, error=?, filters=?, options=?,
-                        record_count=?, processing_time_ms=?, created_by=?, metadata=?,
-                        tenant_id=?
-                    WHERE id=? AND tenant_id=?
-                """, data[1:] + (job.id, str(tenant_id)))
-            else:
-                await self._db.execute("""
-                    UPDATE arkham_export_jobs SET
-                        format=?, target=?, status=?, created_at=?, started_at=?,
-                        completed_at=?, file_path=?, file_size=?, download_url=?,
-                        expires_at=?, error=?, filters=?, options=?,
-                        record_count=?, processing_time_ms=?, created_by=?, metadata=?,
-                        tenant_id=?
-                    WHERE id=?
-                """, data[1:] + (job.id,))
+            affected = await self._db.execute_affected("""
+                UPDATE arkham_export_jobs SET
+                    format=?, target=?, status=?, created_at=?, started_at=?,
+                    completed_at=?, file_path=?, file_size=?, download_url=?,
+                    expires_at=?, error=?, filters=?, options=?,
+                    record_count=?, processing_time_ms=?, created_by=?, metadata=?
+                WHERE id=? AND tenant_id=?
+            """, data[1:] + (job.id, str(tenant_id)))
+            if not affected:
+                raise ValueError("Export job is unavailable in this organization")
         else:
             await self._db.execute("""
                 INSERT INTO arkham_export_jobs (
@@ -1607,7 +1529,7 @@ class ExportShard(ArkhamShard):
                     record_count, processing_time_ms, created_by, metadata,
                     tenant_id
                 ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """, data)
+            """, data + (str(tenant_id),))
 
     def _row_to_job(self, row: Dict[str, Any]) -> ExportJob:
         """Convert database row to ExportJob object."""

@@ -2,14 +2,18 @@
 
 import logging
 import os
-import shutil
 import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Optional
 
 from fastapi import APIRouter, File, HTTPException, Query, Request, UploadFile
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
+from arkham_frame.file_limits import (
+    MAX_UPLOAD_BYTES, SizeLimitExceeded, confined_file, copy_limited,
+    tenant_media_directory,
+)
 from pydantic import BaseModel, Field
 
 if TYPE_CHECKING:
@@ -67,7 +71,7 @@ class AnalyzeRequest(BaseModel):
 
 class BatchAnalyzeRequest(BaseModel):
     """Request to analyze multiple documents."""
-    document_ids: list[str]
+    document_ids: list[str] = Field(max_length=100)
 
 
 class ELARequest(BaseModel):
@@ -312,68 +316,31 @@ async def upload_and_analyze(
     """
     shard = get_shard(request)
 
-    # Validate file type
-    allowed_types = {
-        "image/jpeg", "image/png", "image/tiff", "image/webp",
-        "image/gif", "image/bmp", "image/jpg"
+    filename = file.filename or "upload"
+    extension_by_type = {
+        "image/jpeg": ".jpg", "image/jpg": ".jpg", "image/png": ".png", "image/tiff": ".tiff",
+        "image/webp": ".webp", "image/gif": ".gif", "image/bmp": ".bmp",
     }
-    content_type = file.content_type or ""
-    filename = file.filename or "unknown"
-
-    # Check by extension if content_type is generic
     ext = Path(filename).suffix.lower()
-    ext_to_mime = {
-        ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
-        ".tiff": "image/tiff", ".tif": "image/tiff", ".webp": "image/webp",
-        ".gif": "image/gif", ".bmp": "image/bmp"
-    }
-
-    if content_type not in allowed_types:
-        if ext in ext_to_mime:
-            content_type = ext_to_mime[ext]
-        else:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Unsupported file type: {content_type}. Supported: JPEG, PNG, TIFF, WebP, GIF, BMP"
-            )
-
+    if ext not in {".jpg", ".jpeg", ".png", ".tiff", ".tif", ".webp", ".gif", ".bmp"}:
+        ext = extension_by_type.get(file.content_type or "")
+    if not ext:
+        raise HTTPException(status_code=400, detail="Unsupported image format")
+    media_dir = tenant_media_directory(shard._frame, shard.get_tenant_id())
+    media_dir.mkdir(parents=True, exist_ok=True)
+    stored_path = media_dir / f"{uuid.uuid4()}{ext}"
     try:
-        # Save uploaded file to persistent location (not temp, since ELA needs it later)
-        upload_id = str(uuid.uuid4())
-
-        # Get storage path from frame config
-        storage_path = "data_silo"
-        if hasattr(shard._frame, 'config'):
-            config = shard._frame.config
-            if hasattr(config, 'get'):
-                storage_path = config.get("storage_path", "data_silo")
-            elif hasattr(config, 'storage_path'):
-                storage_path = config.storage_path or "data_silo"
-
-        # Store in media_forensics subdirectory (persistent for ELA)
-        media_dir = Path(storage_path) / "media_forensics"
-        media_dir.mkdir(parents=True, exist_ok=True)
-
-        # Preserve original extension with unique ID
-        stored_path = media_dir / f"{upload_id}{ext}"
-
-        with open(stored_path, "wb") as f:
-            shutil.copyfileobj(file.file, f)
-
-        logger.info(f"Saved uploaded file to {stored_path}")
-
-        # Run analysis directly on file (file_path stored for future ELA)
-        result = await shard.analyze_file(
-            file_path=stored_path,
-            filename=filename,
-            run_ela=run_ela,
+        with stored_path.open("xb") as dest:
+            await run_in_threadpool(copy_limited, file.file, dest, MAX_UPLOAD_BYTES)
+        return await shard.analyze_file(
+            file_path=stored_path, filename=filename, run_ela=run_ela,
         )
-
-        return result
-
-    except Exception as e:
-        logger.error(f"Upload analysis failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Analysis failed: {str(e)}")
+    except SizeLimitExceeded as exc:
+        stored_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    except BaseException:
+        stored_path.unlink(missing_ok=True)
+        raise
 
 
 @router.post("/analyze/path")
@@ -397,12 +364,11 @@ async def analyze_file_path(
     """
     shard = get_shard(request)
 
-    path = Path(file_path)
-    if not path.exists():
-        raise HTTPException(status_code=404, detail=f"File not found: {file_path}")
-
-    if not path.is_file():
-        raise HTTPException(status_code=400, detail=f"Not a file: {file_path}")
+    try:
+        directory = tenant_media_directory(shard._frame, shard.get_tenant_id())
+        path = confined_file(directory, file_path)
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Image file unavailable") from exc
 
     # Check extension
     ext = path.suffix.lower()
@@ -907,13 +873,10 @@ async def serve_analysis_image(request: Request, analysis_id: str):
         if not analysis:
             raise HTTPException(status_code=404, detail="Analysis not found")
 
-        file_path = analysis.get("file_path")
-        if not file_path:
-            raise HTTPException(status_code=404, detail="No file path in analysis")
-
-        path = Path(file_path)
-        if not path.exists():
-            raise HTTPException(status_code=404, detail="Image file not found")
+        try:
+            path = await shard.analysis_file(analysis)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="Image file unavailable") from exc
 
         # Determine content type from extension
         ext_to_mime = {
@@ -939,7 +902,7 @@ async def serve_analysis_image(request: Request, analysis_id: str):
             media_type=content_type,
             headers={
                 "Content-Disposition": f'inline; filename="{path.name}"',
-                "Cache-Control": "public, max-age=3600",
+                "Cache-Control": "private, no-store",
             },
         )
 

@@ -5,6 +5,9 @@ Tests for ExportShard with mocked Frame services.
 """
 
 import pytest
+from uuid import uuid4
+
+from arkham_frame.middleware.tenant import set_current_tenant_id
 from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
@@ -19,6 +22,15 @@ from arkham_shard_export.models import (
 
 
 # === Fixtures ===
+
+
+@pytest.fixture(autouse=True)
+def owner_context():
+    set_current_tenant_id(uuid4())
+    try:
+        yield
+    finally:
+        set_current_tenant_id(None)
 
 
 @pytest.fixture

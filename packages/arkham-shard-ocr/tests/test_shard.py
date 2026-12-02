@@ -76,7 +76,7 @@ class TestOCRShardInitialization:
         assert shard.name == "ocr"
         assert shard._frame is None
         assert shard._config is None
-        assert shard._default_engine == "paddle"
+        assert shard._default_engine == "tesseract"
 
     @pytest.mark.asyncio
     async def test_initialize_with_frame(self, mock_frame):
@@ -295,7 +295,7 @@ class TestOCRPageMethod:
         await shard.initialize(mock_frame)
 
         with pytest.raises(RuntimeError, match="Worker service not available"):
-            await shard.ocr_page(image_path="/path/to/image.png")
+            await shard.ocr_page(image_path="/path/to/image.png", engine="qwen")
 
     @pytest.mark.asyncio
     async def test_ocr_page_uses_default_engine(self, mock_frame):

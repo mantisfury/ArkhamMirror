@@ -1,5 +1,8 @@
 # SHATTERED Security Guide
 
+**Current support scope.** The release candidate targets one operator on a trusted local Docker host. Existing multi-organization installations cannot use legacy casework or installation maintenance through the web API. The Traefik examples below describe an experimental configuration. Keep shared and public deployments restricted pending a separate review. [Installation and upgrade guidance](STARTUP.md#upgrading-existing-docker-installations)
+
+
 This document covers security best practices for deploying and operating SHATTERED.
 
 ## Table of Contents
@@ -11,7 +14,7 @@ This document covers security best practices for deploying and operating SHATTER
 - [Network Security](#network-security)
 - [Rate Limiting](#rate-limiting)
 - [Audit Logging](#audit-logging)
-- [Production Deployment](#production-deployment)
+- [Experimental reverse proxy](#production-deployment-unqualified)
 - [Security Headers](#security-headers)
 - [Data Protection](#data-protection)
 - [Reporting Vulnerabilities](#reporting-vulnerabilities)
@@ -20,15 +23,7 @@ This document covers security best practices for deploying and operating SHATTER
 
 ## Quick Security Checklist
 
-Before deploying to production, verify:
-
-- [ ] `AUTH_SECRET_KEY` is set to a secure random value (not the default)
-- [ ] `CORS_ORIGINS` is set to your actual domain (not `*`)
-- [ ] PostgreSQL, Redis, and Qdrant are not exposed externally
-- [ ] HTTPS is enabled via Traefik or your own reverse proxy
-- [ ] Default admin password has been changed after setup
-- [ ] Rate limiting is enabled
-- [ ] Audit logging is enabled
+For a local installation, generate unique secrets, keep port 8100 on loopback, and back up the database, document volume and private configuration together. The setup token is available to the Docker operator through `docker compose exec app python -m arkham_frame.auth.bootstrap`. The installation owner chooses the first password in the browser.
 
 ---
 
@@ -69,7 +64,7 @@ This is a one-time setup. After completion, the setup endpoint is disabled.
 
 - Minimum 8 characters
 - No complexity requirements enforced (users should choose strong passwords)
-- Passwords are hashed with bcrypt before storage
+- Passwords are stored using FastAPI Users’ configured password hasher
 
 ---
 
@@ -79,9 +74,9 @@ This is a one-time setup. After completion, the setup endpoint is disabled.
 
 | Role | Description | Capabilities |
 |------|-------------|--------------|
-| **Admin** | Full system access | User management, settings, audit logs, all features |
-| **Analyst** | Standard user | Read/write access to documents and analyses |
-| **Viewer** | Read-only access | View documents and analyses, no modifications |
+| **Admin** | Organization administrator | Organization account management and the reviewed shared features |
+| **Analyst** | Standard user | Create and edit within supported organization-scoped features |
+| **Viewer** | Read-only access | Read supported organization-scoped records |
 
 ### Role-Based Access Control
 
@@ -108,27 +103,7 @@ Unauthorized access redirects to login.
 
 ### Tenant Isolation
 
-Each tenant has completely isolated data:
-
-- All database tables include `tenant_id` column
-- Queries automatically filter by tenant context
-- Cross-tenant data access is prevented at the database layer
-
-### Tenant Context Flow
-
-1. User authenticates → JWT includes `tenant_id`
-2. Request middleware extracts tenant from JWT
-3. Database queries automatically scope to tenant
-4. Response contains only tenant's data
-
-### Tenant-Aware Queries
-
-All shard queries use tenant helpers:
-
-```python
-# Automatically includes WHERE tenant_id = ?
-rows = await self.tenant_fetch("SELECT * FROM my_table")
-```
+Templates, Letters, Reports and Packets scope their reviewed operations to the authenticated organization and role. Several older investigation services use installation-wide storage. A central route check reserves those services for the installation owner on the original single-organization database. Existing multi-organization installations retain account access and those four reviewed shards. The server denies access to legacy services when ownership is ambiguous. See the [upgrade instructions](STARTUP.md#upgrading-existing-docker-installations) for the effect on historical records.
 
 ---
 
@@ -138,14 +113,14 @@ rows = await self.tenant_fetch("SELECT * FROM my_table")
 
 | Mode | Ports Exposed | Use Case |
 |------|---------------|----------|
-| Local Docker | 8100 (app) and 5432 (PostgreSQL) on IPv4 loopback | Single-machine use |
-| Production | 80, 443 only | Internet-facing deployment |
+| Local Docker | 8100 on IPv4 loopback. PostgreSQL has no host port | Single-machine use |
+| Experimental proxy | 80, 443 only | Shared hosting is unqualified |
 
-### Production Network Isolation
+### Experimental proxy network isolation
 
 Use Docker Engine 28 or newer for loopback port isolation. For shared LAN access,
 bind the app to the server's LAN address with `APP_BIND_ADDRESS`. The database
-continues to use loopback. The HTTPS overlay requires Compose 2.24.4 or newer.
+stays inside the Docker network. The HTTPS overlay requires Compose 2.24.4 or newer.
 Restrict remote deployments to trusted clients with a VPN or enforce independent
 authentication at the proxy for the entire app. The Templates role checks cover
 template operations and shared-template generation. Other shard routes have
@@ -164,8 +139,6 @@ Using `docker-compose.traefik.yml`:
 ufw allow 80/tcp
 ufw allow 443/tcp
 ufw deny 5432/tcp   # Block external PostgreSQL
-ufw deny 6379/tcp   # Block external Redis
-ufw deny 6333/tcp   # Block external Qdrant
 ```
 
 ---
@@ -180,22 +153,7 @@ RATE_LIMIT_UPLOAD=20/minute      # File upload endpoints
 RATE_LIMIT_AUTH=10/minute        # Login/authentication endpoints
 ```
 
-### Rate Limit Headers
-
-Responses include:
-- `X-RateLimit-Limit`: Maximum requests allowed
-- `X-RateLimit-Remaining`: Requests remaining
-- `X-RateLimit-Reset`: Time until limit resets
-
-### 429 Too Many Requests
-
-When rate limited, clients receive:
-
-```json
-{
-  "detail": "Rate limit exceeded. Retry after X seconds."
-}
-```
+Throttled API requests receive HTTP 429 with a `Retry-After` header in seconds. Each client IP has separate budgets for sign-in and setup, multipart uploads, and general API traffic.
 
 ---
 
@@ -236,11 +194,11 @@ Audit logs are stored indefinitely. Consider implementing log rotation for long-
 
 ---
 
-## Production Deployment
+## Production Deployment (unqualified)
 
 ### Traefik Configuration
 
-SHATTERED includes Traefik configuration for production:
+The repository includes an experimental Traefik configuration:
 
 ```bash
 docker compose -f docker-compose.yml -f docker-compose.traefik.yml up -d
@@ -315,7 +273,7 @@ frame-ancestors 'none';
 
 ### Sensitive Data Handling
 
-- Passwords hashed with bcrypt
+- Passwords stored as one-way hashes
 - JWT secrets never logged
 - API keys stored in environment variables (not in database)
 

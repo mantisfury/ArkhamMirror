@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * AuditPage - Audit log viewer for tenant admins
  *
@@ -160,11 +161,7 @@ export function AuditPage() {
       }
 
       // Trigger download
-      const response = await fetch(url, {
-        headers: {
-          Authorization: `Bearer ${localStorage.getItem('token')}`,
-        },
-      });
+      const response = await authenticatedFetch(url);
 
       if (!response.ok) {
         throw new Error('Export failed');

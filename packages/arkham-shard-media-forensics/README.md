@@ -40,11 +40,12 @@ pip install -e ".[c2pa]"
 The similar image search feature works in two modes:
 
 1. **Without API Keys (Default)**: Generates clickable URLs to perform manual reverse image searches on:
-   - Google Lens
    - Google Images
    - TinEye
    - Yandex Images
    - Bing Visual Search
+
+   The user selects the image to upload. Private ArkhamMirror image URLs stay within the installation.
 
 2. **With API Keys**: Enables automated reverse image search with results returned directly in the UI.
 
@@ -56,7 +57,6 @@ Add these to your `.env` file or `docker-compose.yml` environment section:
 |----------|---------|------|---------|
 | `TINEYE_API_KEY` | TinEye | Paid | [tineye.com/developers](https://tineye.com/developers) |
 | `GOOGLE_VISION_API_KEY` | Google Cloud Vision | Free tier + paid | [Cloud Console](https://console.cloud.google.com/apis/library/vision.googleapis.com) |
-| `SERPAPI_KEY` | SerpAPI (Google Images) | Free tier (100/mo) | [serpapi.com](https://serpapi.com/) |
 
 #### Example Configuration
 
@@ -68,8 +68,6 @@ TINEYE_API_KEY=your-tineye-api-key
 # Google Cloud Vision - Web detection and similar images
 GOOGLE_VISION_API_KEY=your-google-vision-api-key
 
-# SerpAPI - Google Images results (has free tier: 100 searches/month)
-SERPAPI_KEY=your-serpapi-key
 ```
 
 **In `docker-compose.yml`:**
@@ -79,7 +77,6 @@ services:
     environment:
       - TINEYE_API_KEY=${TINEYE_API_KEY}
       - GOOGLE_VISION_API_KEY=${GOOGLE_VISION_API_KEY}
-      - SERPAPI_KEY=${SERPAPI_KEY}
 ```
 
 #### Recommended Setup
@@ -87,8 +84,7 @@ services:
 For most users, we recommend:
 
 1. **Start without API keys** - The manual search URLs work well for occasional use
-2. **Add SerpAPI** if you need automated results - Their free tier (100 searches/month) is generous
-3. **Add TinEye** for professional use - Best database for finding image origins and modifications
+2. **Add TinEye** for professional use - Best database for finding image origins and modifications
 
 ## API Endpoints
 

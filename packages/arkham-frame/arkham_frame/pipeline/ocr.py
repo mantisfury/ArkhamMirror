@@ -49,7 +49,7 @@ class OCRStage(PipelineStage):
         try:
             document_id = context.get("document_id")
             page_paths = context.get("page_paths", [])
-            ocr_engine = context.get("ocr_engine", "paddle")
+            ocr_engine = context.get("ocr_engine", "tesseract")
 
             logger.info(f"Dispatching OCR for document {document_id} with {ocr_engine}")
 
@@ -94,6 +94,7 @@ class OCRStage(PipelineStage):
                     "page_number": i + 1,
                     "image_path": page_path,
                     "language": context.get("language", "en"),
+                    "engine": ocr_engine,
                     "job_type": "ocr_page",
                 }
 
@@ -112,7 +113,7 @@ class OCRStage(PipelineStage):
 
             output = {
                 "document_id": document_id,
-                "ocr_engine": ocr_engine,
+                "ocr_engine": ", ".join(sorted({r["engine"] for r in results if r.get("engine")})) or ocr_engine,
                 "pool_used": pool,
                 "pages_processed": len([r for r in results if "error" not in r]),
                 "pages_failed": len([r for r in results if "error" in r]),

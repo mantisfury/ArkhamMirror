@@ -1,9 +1,12 @@
 """Regex search engine for pattern matching across documents."""
 
 import re
+import regex
 import logging
 import time
 from typing import Any
+
+from arkham_frame.middleware.tenant import get_current_tenant_id
 
 from ..models import RegexMatch, RegexSearchQuery, RegexSearchResult
 
@@ -96,7 +99,7 @@ class RegexSearchEngine:
         self._config = config or {}
         self._max_results = self._config.get("max_results", 1000)
         self._context_chars = self._config.get("context_chars", 100)
-        self._timeout_ms = self._config.get("timeout_ms", 30000)
+        self._timeout_ms = max(1, min(30000, int(self._config.get("timeout_ms", 30000))))
 
     def validate_pattern(self, pattern: str) -> tuple[bool, str | None, str]:
         """
@@ -108,6 +111,8 @@ class RegexSearchEngine:
         Returns:
             Tuple of (is_valid, error_message, performance_estimate)
         """
+        if len(pattern) > 512:
+            return False, "Pattern exceeds the 512-character limit", "invalid"
         try:
             re.compile(pattern)
         except re.error as e:
@@ -149,8 +154,18 @@ class RegexSearchEngine:
         """
         start_time = time.time()
 
+        deadline = time.monotonic() + self._timeout_ms / 1000
+
+        def remaining_ms():
+            remaining = int((deadline - time.monotonic()) * 1000)
+            if remaining <= 0:
+                raise TimeoutError("Search deadline exceeded")
+            return remaining
+
         # Validate pattern syntax using Python regex (for better error messages)
         try:
+            if len(query.pattern) > 512:
+                raise re.error("Pattern exceeds the 512-character limit")
             re.compile(query.pattern)
         except re.error as e:
             logger.error(f"Invalid regex pattern: {e}")
@@ -180,9 +195,12 @@ class RegexSearchEngine:
                    COUNT(DISTINCT c.document_id) as doc_count
             FROM arkham_frame.chunks c
             JOIN arkham_frame.documents d ON c.document_id = d.id
-            WHERE c.text {regex_op} :pattern
+            WHERE d.tenant_id = :owner AND c.text {regex_op} :pattern
         """
-        params: dict[str, Any] = {"pattern": pg_pattern}
+        owner = get_current_tenant_id()
+        if owner is None:
+            return RegexSearchResult(pattern=query.pattern, error="An organization is required")
+        params: dict[str, Any] = {"pattern": pg_pattern, "owner": str(owner)}
 
         if query.project_id:
             count_sql += " AND d.project_id = :project_id"
@@ -193,18 +211,19 @@ class RegexSearchEngine:
             params["document_ids"] = query.document_ids
 
         try:
-            count_row = await self._db.fetch_one(count_sql, params)
+            count_rows = await self._db.fetch_all_with_timeout(count_sql, params, remaining_ms())
+            count_row = count_rows[0] if count_rows else None
             total_chunks_with_matches = count_row["match_count"] if count_row else 0
             documents_searched = count_row["doc_count"] if count_row else 0
         except Exception as e:
-            logger.error(f"Regex count query failed: {e}", exc_info=True)
+            logger.warning("Regex count failed (%s)", type(e).__name__)
             return RegexSearchResult(
                 pattern=query.pattern,
                 matches=[],
                 total_matches=0,
                 documents_searched=0,
                 duration_ms=(time.time() - start_time) * 1000,
-                error=f"Database error: {e}",
+                error="Search exceeded its limits or the database rejected the expression",
             )
 
         # Now fetch actual matches with pagination
@@ -216,7 +235,7 @@ class RegexSearchEngine:
                    d.filename as document_title, c.page_number
             FROM arkham_frame.chunks c
             JOIN arkham_frame.documents d ON c.document_id = d.id
-            WHERE c.text {regex_op} :pattern
+            WHERE d.tenant_id = :owner AND c.text {regex_op} :pattern
         """
 
         if query.project_id:
@@ -234,7 +253,7 @@ class RegexSearchEngine:
 
         matches = []
         try:
-            rows = await self._db.fetch_all(search_sql, params)
+            rows = await self._db.fetch_all_with_timeout(search_sql, params, remaining_ms())
 
             # Build Python regex for match extraction with flags
             py_flags = 0
@@ -245,7 +264,7 @@ class RegexSearchEngine:
             if "dotall" in query.flags:
                 py_flags |= re.DOTALL
 
-            compiled_pattern = re.compile(query.pattern, py_flags)
+            compiled_pattern = regex.compile(query.pattern, py_flags)
 
             for row in rows:
                 text = row["text"] or ""
@@ -255,7 +274,8 @@ class RegexSearchEngine:
                 chunk_id = row["chunk_id"]
 
                 # Find all matches in this chunk's text
-                for match in compiled_pattern.finditer(text):
+                for match in compiled_pattern.finditer(text, timeout=remaining_ms() / 1000):
+                    remaining_ms()
                     match_text = match.group(0)
                     match_start = match.start()
                     match_end = match.end()
@@ -294,14 +314,14 @@ class RegexSearchEngine:
                     break
 
         except Exception as e:
-            logger.error(f"Regex search failed: {e}", exc_info=True)
+            logger.warning("Regex search failed (%s)", type(e).__name__)
             return RegexSearchResult(
                 pattern=query.pattern,
                 matches=[],
                 total_matches=0,
                 documents_searched=0,
                 duration_ms=(time.time() - start_time) * 1000,
-                error=f"Search failed: {e}",
+                error="Search exceeded its limits or the expression could not be evaluated",
             )
 
         # Apply pagination to results

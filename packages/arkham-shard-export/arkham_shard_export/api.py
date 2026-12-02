@@ -248,6 +248,7 @@ async def create_job(body: ExportJobCreate, request: Request):
         target=body.target,
         filters=body.filters,
         options=options,
+        authorization=request.headers.get("authorization"),
     )
 
     return _job_to_response(job)

@@ -5,6 +5,7 @@ Pool: cpu-image
 Purpose: Prepare images for OCR by applying various preprocessing operations.
 """
 
+from arkham_frame.file_limits import open_raster
 import asyncio
 import base64
 import io
@@ -159,11 +160,11 @@ class ImageWorker(BaseWorker):
                 resolved_path = self._resolve_path(image_path)
                 if not os.path.exists(resolved_path):
                     raise FileNotFoundError(f"Image not found: {resolved_path}")
-                return Image.open(resolved_path)
+                return open_raster(resolved_path)
 
             elif image_base64:
                 img_data = base64.b64decode(image_base64)
-                return Image.open(io.BytesIO(img_data))
+                return open_raster(io.BytesIO(img_data))
 
             else:
                 raise ValueError("Must provide 'image_path' or 'image_base64'")
@@ -183,7 +184,7 @@ class ImageWorker(BaseWorker):
             from PIL import Image
 
             img_data = base64.b64decode(img_base64)
-            img = Image.open(io.BytesIO(img_data))
+            img = open_raster(io.BytesIO(img_data))
 
             # Create directory if needed
             os.makedirs(os.path.dirname(output_path), exist_ok=True)

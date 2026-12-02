@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../utils/api';
 /**
  * useSettings - Hook for reading application settings
  *
@@ -62,7 +63,7 @@ export function useSettings(): UseSettingsResult {
     setError(null);
 
     try {
-      const response = await fetch('/api/settings/', {
+      const response = await authenticatedFetch('/api/settings/', {
         signal: abortRef.current.signal,
       });
 

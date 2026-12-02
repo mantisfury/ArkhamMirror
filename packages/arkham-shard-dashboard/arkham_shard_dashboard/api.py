@@ -2,11 +2,12 @@
 Dashboard API routes.
 """
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
+from arkham_frame.auth.dependencies import require_local_installation_owner
 from pydantic import BaseModel
 from typing import Dict, Any, List, Optional
 
-router = APIRouter(prefix="/api/dashboard", tags=["dashboard"])
+router = APIRouter(prefix="/api/dashboard", tags=["dashboard"], dependencies=[Depends(require_local_installation_owner)])
 
 
 # Request models
@@ -89,10 +90,10 @@ async def get_llm_config() -> Dict[str, Any]:
 async def update_llm_config(request: UpdateLLMRequest) -> Dict[str, Any]:
     """Update LLM configuration."""
     shard = get_dashboard_shard()
-    return await shard.update_llm_config(
-        endpoint=request.endpoint,
-        model=request.model,
-    )
+    try:
+        return await shard.update_llm_config(endpoint=request.endpoint, model=request.model)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
 
 
 @router.post("/llm/test")

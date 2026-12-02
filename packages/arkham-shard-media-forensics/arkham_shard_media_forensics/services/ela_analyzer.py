@@ -6,6 +6,7 @@ IMPORTANT: ELA has high false positive rates and should be used
 as a visualization tool, NOT as definitive evidence of manipulation.
 """
 
+from arkham_frame.file_limits import open_raster
 from typing import Dict, Any
 from pathlib import Path
 import io
@@ -58,7 +59,7 @@ class ELAAnalyzer:
         """
         try:
             # Load original image
-            with Image.open(file_path) as original:
+            with open_raster(file_path) as original:
                 # Convert to RGB if necessary
                 if original.mode != "RGB":
                     original = original.convert("RGB")
@@ -70,7 +71,7 @@ class ELAAnalyzer:
                 original.save(buffer, format="JPEG", quality=quality)
                 buffer.seek(0)
 
-                with Image.open(buffer) as resaved:
+                with open_raster(buffer) as resaved:
                     resaved_array = np.array(resaved)
 
                 # Compute absolute difference

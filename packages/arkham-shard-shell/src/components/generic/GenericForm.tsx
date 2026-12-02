@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * GenericForm - Data-driven form component
  *
@@ -143,7 +144,7 @@ export function GenericForm({
     setSubmitting(true);
 
     try {
-      const response = await fetch(`${apiPrefix}${action.endpoint}`, {
+      const response = await authenticatedFetch(`${apiPrefix}${action.endpoint}`, {
         method: action.method,
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(formData),

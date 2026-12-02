@@ -1,6 +1,6 @@
 # =============================================================================
 # SHATTERED KANDOR: Docker Compose
-# Works for both local development and VPS deployment
+# Local installation; shared hosting is not qualified
 #
 # Architecture: PostgreSQL-only (pgvector for vectors, SKIP LOCKED for jobs)
 # No Redis or Qdrant dependencies
@@ -29,13 +29,32 @@ services:
       - "${APP_BIND_ADDRESS:-127.0.0.1}:${APP_PORT:-8100}:8100"
     environment:
       # Database connection (includes pgvector for vectors and job queue)
-      - DATABASE_URL=postgresql://${POSTGRES_USER:-arkham}:${POSTGRES_PASSWORD:-arkhampass}@postgres:5432/${POSTGRES_DB:-arkhamdb}
+      - PGHOST=postgres
+      - PGPORT=5432
+      - PGDATABASE=${POSTGRES_DB:-arkhamdb}
+      - PGUSER=${POSTGRES_USER:-arkham}
+      - PGPASSWORD=${POSTGRES_PASSWORD:?Run python scripts/configure_local.py for a fresh install, or set the existing database password}
       # LLM endpoint (optional - works without it)
       - LLM_ENDPOINT=${LLM_ENDPOINT:-}
       - LM_STUDIO_URL=${LM_STUDIO_URL:-}
       - LLM_API_KEY=${LLM_API_KEY:-}
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+      - OPENROUTER_API_KEY=${OPENROUTER_API_KEY:-}
+      - GROQ_API_KEY=${GROQ_API_KEY:-}
+      - TOGETHER_API_KEY=${TOGETHER_API_KEY:-}
+      - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
+      - GOOGLE_VISION_API_KEY=${GOOGLE_VISION_API_KEY:-}
+      - TINEYE_API_KEY=${TINEYE_API_KEY:-}
       # VLM endpoint for OCR shard (optional)
       - VLM_ENDPOINT=${VLM_ENDPOINT:-}
+      - VLM_API_KEY=${VLM_API_KEY:-}
+      - EMBED_API_URL=${EMBED_API_URL:-}
+      - EMBED_API_KEY=${EMBED_API_KEY:-}
+      - ARKHAM_OFFLINE_MODE=${ARKHAM_OFFLINE_MODE:-false}
+      - RATE_LIMIT_AUTH=${RATE_LIMIT_AUTH:-10}
+      - RATE_LIMIT_UPLOAD=${RATE_LIMIT_UPLOAD:-20}
+      - RATE_LIMIT_DEFAULT=${RATE_LIMIT_DEFAULT:-100}
+      - ARKHAM_MAX_REQUEST_BYTES=${ARKHAM_MAX_REQUEST_BYTES:-105906176}
       # Embedding model (optional - enables semantic search)
       # Recommended: BAAI/bge-m3 (1024 dims, ~2.2GB, high quality)
       # Lightweight: all-MiniLM-L6-v2 (384 dims, ~80MB, fast)
@@ -65,12 +84,15 @@ services:
   # Handles: structured data, vector embeddings, job queue, rate limiting
   # ---------------------------------------------------------------------------
   postgres:
-    image: pgvector/pgvector:pg15
+    build:
+      context: ./docker
+      dockerfile: postgres.Dockerfile
+    image: shattered-postgres:local
     container_name: shattered-postgres
     restart: unless-stopped
     environment:
       - POSTGRES_USER=${POSTGRES_USER:-arkham}
-      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-arkhampass}
+      - POSTGRES_PASSWORD=${POSTGRES_PASSWORD:?Set the existing database password or initialize a fresh .env}
       - POSTGRES_DB=${POSTGRES_DB:-arkhamdb}
     volumes:
       - postgres_data:/var/lib/postgresql/data
@@ -84,9 +106,6 @@ services:
       retries: 10
     networks:
       - shattered-net
-    # Expose for local development (Python running on host)
-    ports:
-      - "127.0.0.1:5432:5432"
 
 # -----------------------------------------------------------------------------
 # Volumes (Persistent Data)

@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * RAGChatPanel - Conversational Q&A interface grounded in document corpus
  *
@@ -62,7 +63,7 @@ export function RAGChatPanel({ isOpen, onClose, initialQuestion, projectId }: RA
   useEffect(() => {
     const fetchProjects = async () => {
       try {
-        const response = await fetch('/api/projects');
+        const response = await authenticatedFetch('/api/projects');
         if (response.ok) {
           const data = await response.json();
           setProjects(data.items || []);
@@ -123,7 +124,7 @@ export function RAGChatPanel({ isOpen, onClose, initialQuestion, projectId }: RA
     ]);
 
     try {
-      const response = await fetch('/api/search/chat', {
+      const response = await authenticatedFetch('/api/search/chat', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -237,7 +238,7 @@ export function RAGChatPanel({ isOpen, onClose, initialQuestion, projectId }: RA
   // Submit feedback
   const submitFeedback = async (messageId: string, rating: 'up' | 'down') => {
     try {
-      await fetch('/api/search/ai/feedback', {
+      await authenticatedFetch('/api/search/ai/feedback', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

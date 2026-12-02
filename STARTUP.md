@@ -11,34 +11,36 @@ Quick reference for starting the SHATTERED development environment.
 
 ### Development Tools
 - Python 3.10+
-- Node.js 18+
+- Node.js 22+
 - npm
 
 ---
 
 ## Quick Start (Docker - Recommended)
 
-The easiest way to run SHATTERED is with Docker Compose:
+For a fresh installation, run these commands from the repository directory:
 
-```bash
-# Start all services (PostgreSQL + App)
-docker compose up -d
-
-# View logs
-docker compose logs -f app
-
-# Stop services
-docker compose down
-
-# Stop and delete all data
-docker compose down -v
+```sh
+python scripts/configure_local.py
+docker compose up -d --build --wait
+docker compose exec app python -m arkham_frame.auth.bootstrap
 ```
 
-**Access Points:**
-- UI: http://localhost:8100
-- For direct LAN access, set `APP_BIND_ADDRESS` in `.env` to the host's LAN IPv4 address and recreate the app with `docker compose up -d --build`. The default is `127.0.0.1`.
-- API Docs: http://localhost:8100/docs
-- Health: http://localhost:8100/health
+Open http://localhost:8100 and enter the one-time token in the setup screen. The app listens on IPv4 loopback. PostgreSQL stays inside the Docker network. To stop the application while retaining data, use `docker compose down`. Store a private backup of the generated .env with your backups.
+
+## Upgrading existing Docker installations
+
+Preserve the original Compose project and its database and document volumes. Save a copy of your .env. A populated database needs its original PostgreSQL password. If an old installation relied on the documented default, set its actual current password in .env before starting this version. The configuration generator is for fresh installations only. Changing the environment variable alone does not rotate a password in an existing database.
+
+1. Before replacing the running release, stop the app's writes, take a PostgreSQL logical backup and a backup of the complete document volume, and verify you can read both. Keep the previous image reference so both volumes can be restored together if required.
+2. Keep the database and uploads in place. Build the updated application and companion PostgreSQL 15 images with `docker compose build --pull`. The companion keeps the existing PGDATA layout and pgvector extension. The app now runs as UID/GID 10001. On the official named volume, perform this one-time data ownership migration while the app is stopped. For custom bind mounts, adjust only the intended directory on the host.
+
+   ```sh
+   docker compose run --rm --no-deps --user 0 --entrypoint sh app -c 'find /app/data_silo -xdev -exec chown -h 10001:10001 {} +'
+   ```
+
+3. Run `docker compose up -d --wait` and log in with the existing account. Existing installations do not need a setup token. Check an existing case and create a small export before resuming casework. The [ownership recovery script](scripts/recover_document_owner.sql) covers letters, reports, packets, and their supported companion records. Historical canonical uploads whose organization cannot be established remain hidden, with the database row and file preserved. After inspecting the backup and establishing ownership, the operator can re-import those files under the intended account. Re-import creates new document IDs.
+4. Keep the default loopback binding. Multi-organization databases retain the authenticated account and isolated Templates, Letters, Reports, and Packets operations. Other casework and installation-wide functions are restricted. The Docker host and anyone with access to its volumes remain trusted.
 
 ---
 
@@ -49,13 +51,14 @@ docker compose down -v
 Start PostgreSQL with the pgvector extension:
 
 ```bash
-# Using Docker for PostgreSQL only
-docker compose up -d postgres
+# For native development only, expose the disposable database on host loopback.
+docker compose -f docker-compose.yml -f .github/tests/compose.local-db.yml up -d postgres
 ```
 
 Or use a local PostgreSQL instance with pgvector installed:
 ```bash
-export DATABASE_URL=postgresql://arkham:arkhampass@localhost:5432/arkhamdb
+# Use your database credentials. URL-encode special characters in the password.
+export DATABASE_URL='postgresql://USER:PASSWORD@localhost:5432/DATABASE'
 ```
 
 The migration script (`migrations/001_consolidation.sql`) creates required extensions and schemas automatically.
@@ -159,17 +162,17 @@ All shards auto-register when installed:
 
 ## Configuration
 
-Copy `.env.example` to `.env` and customize:
+For a fresh Docker installation, generate per-installation secrets:
 
 ```bash
-cp .env.example .env
+python scripts/configure_local.py
 ```
 
 ### Required Settings
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `DATABASE_URL` | `postgresql://arkham:arkhampass@localhost:5432/arkhamdb` | PostgreSQL connection |
-| `AUTH_SECRET_KEY` | (generate for prod) | JWT signing key - use `openssl rand -hex 32` |
+| `DATABASE_URL` | Set for native development. Compose uses the configured PostgreSQL credentials. | PostgreSQL connection |
+| `AUTH_SECRET_KEY` | Generated by configure_local.py | JWT signing key - use `openssl rand -hex 32` |
 
 ### Optional LLM Settings
 | Variable | Default | Description |

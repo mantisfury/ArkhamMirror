@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../utils/api';
 /**
  * usePaginatedFetch - Paginated data fetching with settings integration
  *
@@ -64,7 +65,7 @@ export function usePaginatedFetch<T>(
   baseUrl: string | null,
   options: UsePaginatedFetchOptions = {}
 ): UsePaginatedFetchResult<T> {
-  const { defaultPageSize, syncToUrl = true, params = {}, request = fetch } = options;
+  const { defaultPageSize, syncToUrl = true, params = {}, request = authenticatedFetch } = options;
 
   // Get global page size from settings
   const globalPageSize = usePageSize();

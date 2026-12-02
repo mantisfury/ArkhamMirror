@@ -7,6 +7,18 @@
 
 const TOKEN_KEY = 'arkham_token';
 
+/** Send a session token only to this installation's API. */
+export function authenticatedFetch(url: string, options: RequestInit = {}): Promise<Response> {
+  const target = new URL(url, window.location.href);
+  if (target.origin !== window.location.origin || !target.pathname.startsWith('/api/')) {
+    throw new Error('This request must use the local application API.');
+  }
+  const headers = new Headers(options.headers);
+  const token = localStorage.getItem(TOKEN_KEY);
+  if (token) headers.set('Authorization', `Bearer ${token}`);
+  return fetch(target, { ...options, headers, mode: 'same-origin' });
+}
+
 /**
  * Fetch wrapper that automatically includes auth token and handles 401 responses.
  */
@@ -14,21 +26,14 @@ export async function apiFetch(
   url: string,
   options: RequestInit = {}
 ): Promise<Response> {
-  const token = localStorage.getItem(TOKEN_KEY);
-
   const headers = new Headers(options.headers);
-
-  // Add auth token if present
-  if (token) {
-    headers.set('Authorization', `Bearer ${token}`);
-  }
 
   // Set Content-Type for JSON if not FormData
   if (!headers.has('Content-Type') && !(options.body instanceof FormData)) {
     headers.set('Content-Type', 'application/json');
   }
 
-  const response = await fetch(url, { ...options, headers, mode: 'same-origin' });
+  const response = await authenticatedFetch(url, { ...options, headers });
 
   // Handle 401 Unauthorized - token expired or invalid
   if (response.status === 401) {
@@ -44,7 +49,7 @@ export async function apiFetch(
 }
 
 /** Save a first-party document attachment without navigating to a bearer-protected URL. */
-export async function apiDownload(url: string, expectedExtension?: string): Promise<void> {
+export async function apiDownload(url: string, expectedExtension?: string, fallbackFilename?: string): Promise<void> {
   const response = await apiFetch(url, { cache: 'no-store' });
   if (!response.ok) {
     const error = await response.json().catch(() => ({}));
@@ -52,7 +57,7 @@ export async function apiDownload(url: string, expectedExtension?: string): Prom
   }
 
   const disposition = response.headers.get('Content-Disposition') || '';
-  const filename = /^attachment;\s*filename="?([\w-]+\.(?:html|pdf|md|json|txt|docx))"?$/i.exec(disposition)?.[1];
+  const filename = /^attachment;\s*filename="?([\w-]+\.(?:html|pdf|md|json|txt|docx|csv|xlsx|zip))"?$/i.exec(disposition)?.[1] || fallbackFilename;
   if (!filename) throw new Error('The server did not return a document attachment.');
   if (expectedExtension && !filename.endsWith(`.${expectedExtension}`)) {
     throw new Error('The export format changed. Export the document again.');

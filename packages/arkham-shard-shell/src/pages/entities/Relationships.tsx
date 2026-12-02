@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * Relationships - View and manage entity relationships
  *
@@ -75,7 +76,7 @@ export function Relationships({ onRelationshipCreated }: RelationshipsProps) {
       if (entityCache[id]) return;
 
       try {
-        const response = await fetch(`/api/entities/items/${id}`);
+        const response = await authenticatedFetch(`/api/entities/items/${id}`);
         if (response.ok) {
           const entity = await response.json();
           setEntityCache(prev => ({ ...prev, [id]: entity }));
@@ -90,7 +91,7 @@ export function Relationships({ onRelationshipCreated }: RelationshipsProps) {
     setDeleting(relationshipId);
 
     try {
-      const response = await fetch(`/api/entities/relationships/${relationshipId}`, {
+      const response = await authenticatedFetch(`/api/entities/relationships/${relationshipId}`, {
         method: 'DELETE',
       });
 
@@ -450,7 +451,7 @@ function CreateRelationshipModal({ relationshipTypes, onClose, onSuccess }: Crea
     setCreating(true);
 
     try {
-      const response = await fetch('/api/entities/relationships', {
+      const response = await authenticatedFetch('/api/entities/relationships', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

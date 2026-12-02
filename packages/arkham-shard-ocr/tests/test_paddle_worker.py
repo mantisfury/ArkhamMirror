@@ -1,6 +1,7 @@
 """Tests for PaddleOCR worker."""
 
 import pytest
+from PIL import Image
 import pytest_asyncio
 from unittest.mock import MagicMock, AsyncMock, patch
 import base64
@@ -170,10 +171,7 @@ class TestPaddleWorkerProcessJob:
 
         with patch.object(PaddleWorker, "_get_engine", return_value=mock_engine), \
              patch("os.path.exists", return_value=True), \
-             patch("PIL.Image.open") as mock_image:
-
-            mock_img = MagicMock()
-            mock_image.return_value = mock_img
+             patch("PIL.Image.open", side_effect=lambda *_: Image.new("RGB", (12, 12))):
 
             payload = {
                 "image_path": "/path/to/image.png",
@@ -226,10 +224,7 @@ class TestPaddleWorkerProcessJob:
         ]
 
         with patch.object(PaddleWorker, "_get_engine", return_value=mock_engine), \
-             patch("PIL.Image.open") as mock_image:
-
-            mock_img = MagicMock()
-            mock_image.return_value = mock_img
+             patch("PIL.Image.open", side_effect=lambda *_: Image.new("RGB", (12, 12))):
 
             payload = {
                 "image_base64": fake_b64,
@@ -283,7 +278,7 @@ class TestPaddleWorkerProcessJob:
 
         with patch.object(PaddleWorker, "_get_engine", return_value=mock_engine), \
              patch("os.path.exists", return_value=True), \
-             patch("PIL.Image.open"):
+             patch("PIL.Image.open", side_effect=lambda *_: Image.new("RGB", (12, 12))):
 
             payload = {"image_path": "/test.png"}
 
@@ -304,7 +299,7 @@ class TestPaddleWorkerProcessJob:
 
         with patch.object(PaddleWorker, "_get_engine", return_value=mock_engine), \
              patch("os.path.exists", return_value=True), \
-             patch("PIL.Image.open"):
+             patch("PIL.Image.open", side_effect=lambda *_: Image.new("RGB", (12, 12))):
 
             payload = {"image_path": "/blank.png"}
 
@@ -324,7 +319,7 @@ class TestPaddleWorkerProcessJob:
 
         with patch.object(PaddleWorker, "_get_engine", return_value=mock_engine), \
              patch("os.path.exists", return_value=True), \
-             patch("PIL.Image.open"):
+             patch("PIL.Image.open", side_effect=lambda *_: Image.new("RGB", (12, 12))):
 
             payload = {
                 "image_path": "/test.png",
@@ -349,7 +344,7 @@ class TestPaddleWorkerProcessJob:
 
         with patch.object(PaddleWorker, "_get_engine", return_value=mock_engine) as mock_get_engine, \
              patch("os.path.exists", return_value=True), \
-             patch("PIL.Image.open"):
+             patch("PIL.Image.open", side_effect=lambda *_: Image.new("RGB", (12, 12))):
 
             payload = {
                 "image_path": "/test.png",
@@ -394,7 +389,7 @@ class TestPaddleWorkerBatchMode:
 
         with patch.object(PaddleWorker, "_get_engine", return_value=mock_engine), \
              patch("os.path.exists", return_value=True), \
-             patch("PIL.Image.open"):
+             patch("PIL.Image.open", side_effect=lambda *_: Image.new("RGB", (12, 12))):
 
             payload = {
                 "batch": True,
@@ -447,7 +442,7 @@ class TestPaddleWorkerBatchMode:
 
         with patch.object(PaddleWorker, "_get_engine", return_value=mock_engine), \
              patch("os.path.exists", side_effect=[True, False, True]), \
-             patch("PIL.Image.open"):
+             patch("PIL.Image.open", side_effect=lambda *_: Image.new("RGB", (12, 12))):
 
             payload = {
                 "batch": True,
@@ -480,7 +475,7 @@ class TestPaddleWorkerBatchMode:
 
         with patch.object(PaddleWorker, "_get_engine", return_value=mock_engine), \
              patch("os.path.exists", return_value=True), \
-             patch("PIL.Image.open"):
+             patch("PIL.Image.open", side_effect=lambda *_: Image.new("RGB", (12, 12))):
 
             payload = {
                 "batch": True,

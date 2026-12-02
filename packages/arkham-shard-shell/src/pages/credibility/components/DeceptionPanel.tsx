@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../../utils/api';
 /**
  * DeceptionPanel - Main deception detection panel
  *
@@ -64,7 +65,7 @@ export function DeceptionPanel({
   const fetchSourceInfo = useCallback(async () => {
     try {
       if (sourceType === 'document') {
-        const res = await fetch(`/api/documents/${sourceId}`);
+        const res = await authenticatedFetch(`/api/documents/${sourceId}`);
         if (res.ok) {
           const doc = await res.json();
           setSourceInfo({
@@ -74,7 +75,7 @@ export function DeceptionPanel({
           });
         }
       } else if (sourceType === 'entity') {
-        const res = await fetch(`/api/entities/${sourceId}`);
+        const res = await authenticatedFetch(`/api/entities/${sourceId}`);
         if (res.ok) {
           const entity = await res.json();
           setSourceInfo({
@@ -84,7 +85,7 @@ export function DeceptionPanel({
           });
         }
       } else if (sourceType === 'claim') {
-        const res = await fetch(`/api/claims/${sourceId}`);
+        const res = await authenticatedFetch(`/api/claims/${sourceId}`);
         if (res.ok) {
           const claim = await res.json();
           setSourceInfo({
@@ -119,7 +120,7 @@ export function DeceptionPanel({
 
         // Fetch standard indicators for all checklist types
         const indicatorPromises = CHECKLIST_TYPES.map(type =>
-          fetch(`/api/credibility/deception/indicators/${type}`).then(r => r.json())
+          authenticatedFetch(`/api/credibility/deception/indicators/${type}`).then(r => r.json())
         );
         const indicatorResults = await Promise.all(indicatorPromises);
         const indicators: Record<DeceptionChecklistType, StandardIndicator[]> = {
@@ -131,7 +132,7 @@ export function DeceptionPanel({
         setStandardIndicators(indicators);
 
         // Try to fetch existing assessment for this source
-        const assessmentRes = await fetch(
+        const assessmentRes = await authenticatedFetch(
           `/api/credibility/deception/source/${sourceType}/${sourceId}`
         );
         if (assessmentRes.ok) {
@@ -157,7 +158,7 @@ export function DeceptionPanel({
   const handleCreateAssessment = async () => {
     setSaving(true);
     try {
-      const response = await fetch('/api/credibility/deception', {
+      const response = await authenticatedFetch('/api/credibility/deception', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -211,7 +212,7 @@ export function DeceptionPanel({
 
     setSaving(true);
     try {
-      const response = await fetch(
+      const response = await authenticatedFetch(
         `/api/credibility/deception/${assessment.id}/checklist/${checklistType}`,
         {
           method: 'PUT',
@@ -250,7 +251,7 @@ export function DeceptionPanel({
     try {
       if (sourceType === 'document') {
         // Fetch document metadata
-        const docRes = await fetch(`/api/documents/items/${sourceId}`);
+        const docRes = await authenticatedFetch(`/api/documents/items/${sourceId}`);
         if (docRes.ok) {
           const doc = await docRes.json();
 
@@ -284,7 +285,7 @@ export function DeceptionPanel({
 
         // Fetch entities extracted from this document
         try {
-          const entitiesRes = await fetch(`/api/documents/${sourceId}/entities`);
+          const entitiesRes = await authenticatedFetch(`/api/documents/${sourceId}/entities`);
           if (entitiesRes.ok) {
             const entitiesData = await entitiesRes.json();
             const entities = entitiesData.items || [];
@@ -305,7 +306,7 @@ export function DeceptionPanel({
 
         // Fetch claims made in this document
         try {
-          const claimsRes = await fetch(`/api/claims/by-document/${sourceId}?page_size=10`);
+          const claimsRes = await authenticatedFetch(`/api/claims/by-document/${sourceId}?page_size=10`);
           if (claimsRes.ok) {
             const claimsData = await claimsRes.json();
             const claims = claimsData.items || [];
@@ -324,7 +325,7 @@ export function DeceptionPanel({
 
         // Fetch contradictions involving this document
         try {
-          const contradictionsRes = await fetch(`/api/contradictions/by-document/${sourceId}`);
+          const contradictionsRes = await authenticatedFetch(`/api/contradictions/by-document/${sourceId}`);
           if (contradictionsRes.ok) {
             const contradictionsData = await contradictionsRes.json();
             const contradictions = contradictionsData.contradictions || contradictionsData.items || [];
@@ -341,7 +342,7 @@ export function DeceptionPanel({
 
         // Fetch document content preview
         try {
-          const contentRes = await fetch(`/api/documents/${sourceId}/chunks?page_size=10`);
+          const contentRes = await authenticatedFetch(`/api/documents/${sourceId}/chunks?page_size=10`);
           if (contentRes.ok) {
             const chunks = await contentRes.json();
             const items = chunks.items || [];
@@ -356,7 +357,7 @@ export function DeceptionPanel({
         } catch { /* ignore content fetch errors */ }
 
       } else if (sourceType === 'entity') {
-        const entityRes = await fetch(`/api/entities/${sourceId}`);
+        const entityRes = await authenticatedFetch(`/api/entities/${sourceId}`);
         if (entityRes.ok) {
           const entity = await entityRes.json();
           contextParts.push(`\n=== ENTITY DETAILS ===`);
@@ -376,7 +377,7 @@ export function DeceptionPanel({
           }
         }
       } else if (sourceType === 'claim') {
-        const claimRes = await fetch(`/api/claims/${sourceId}`);
+        const claimRes = await authenticatedFetch(`/api/claims/${sourceId}`);
         if (claimRes.ok) {
           const claim = await claimRes.json();
           contextParts.push(`\n=== CLAIM DETAILS ===`);
@@ -389,7 +390,7 @@ export function DeceptionPanel({
 
           // Check for contradictions with this claim
           try {
-            const contradictionsRes = await fetch(`/api/contradictions/by-claim/${sourceId}`);
+            const contradictionsRes = await authenticatedFetch(`/api/contradictions/by-claim/${sourceId}`);
             if (contradictionsRes.ok) {
               const data = await contradictionsRes.json();
               const contradictions = data.contradictions || data.items || [];
@@ -420,7 +421,7 @@ export function DeceptionPanel({
     try {
       const sourceContext = await fetchSourceContext();
 
-      const response = await fetch(
+      const response = await authenticatedFetch(
         `/api/credibility/deception/${assessment.id}/checklist/${checklistType}/llm`,
         {
           method: 'POST',
@@ -438,7 +439,7 @@ export function DeceptionPanel({
 
       const llmResult = await response.json();
 
-      const assessmentRes = await fetch(`/api/credibility/deception/${assessment.id}`);
+      const assessmentRes = await authenticatedFetch(`/api/credibility/deception/${assessment.id}`);
       if (assessmentRes.ok) {
         const updatedAssessment = await assessmentRes.json();
         setAssessment(updatedAssessment);
@@ -463,7 +464,7 @@ export function DeceptionPanel({
 
     setSaving(true);
     try {
-      const response = await fetch(
+      const response = await authenticatedFetch(
         `/api/credibility/deception/${assessment.id}/recalculate`,
         { method: 'POST' }
       );
@@ -493,7 +494,7 @@ export function DeceptionPanel({
 
     setSaving(true);
     try {
-      const response = await fetch(`/api/credibility/deception/${assessment.id}`, {
+      const response = await authenticatedFetch(`/api/credibility/deception/${assessment.id}`, {
         method: 'DELETE',
       });
 

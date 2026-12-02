@@ -9,6 +9,7 @@ from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 from fastapi.testclient import TestClient
 from fastapi import FastAPI
+from arkham_frame.auth.dependencies import require_local_installation_owner
 
 from arkham_shard_ach.api import router, init_api
 from arkham_shard_ach.models import (
@@ -32,11 +33,15 @@ def mock_matrix_manager():
     """Create a mock MatrixManager."""
     manager = MagicMock()
     manager.create_matrix = MagicMock()
-    manager.get_matrix = MagicMock(return_value=None)
+    manager.get_matrix_async = AsyncMock(return_value=MagicMock())
+    manager.save_matrix_async = AsyncMock()
+    manager.save_hypothesis_async = AsyncMock()
+    manager.save_evidence_async = AsyncMock()
+    manager.save_rating_async = AsyncMock()
     manager.get_matrix_data = MagicMock(return_value=None)
     manager.update_matrix = MagicMock(return_value=None)
     manager.delete_matrix = MagicMock(return_value=False)
-    manager.list_matrices = MagicMock(return_value=[])
+    manager.list_matrices_async = AsyncMock(return_value=[])
     manager.add_hypothesis = MagicMock(return_value=None)
     manager.remove_hypothesis = MagicMock(return_value=False)
     manager.add_evidence = MagicMock(return_value=None)
@@ -92,6 +97,7 @@ def app(mock_matrix_manager, mock_scorer, mock_evidence_analyzer, mock_exporter,
     """Create test FastAPI app with mocked dependencies."""
     test_app = FastAPI()
     test_app.include_router(router)
+    test_app.dependency_overrides[require_local_installation_owner] = lambda: True
 
     # Initialize API with mocks
     init_api(
@@ -323,7 +329,7 @@ class TestListMatricesEndpoint:
 
     def test_list_matrices_empty(self, client, mock_matrix_manager):
         """Test listing matrices when empty."""
-        mock_matrix_manager.list_matrices.return_value = []
+        mock_matrix_manager.list_matrices_async.return_value = []
 
         response = client.get("/api/ach/matrices")
 
@@ -336,7 +342,7 @@ class TestListMatricesEndpoint:
         """Test listing matrices with results."""
         sample_matrix.hypotheses = []
         sample_matrix.evidence = []
-        mock_matrix_manager.list_matrices.return_value = [sample_matrix]
+        mock_matrix_manager.list_matrices_async.return_value = [sample_matrix]
 
         response = client.get("/api/ach/matrices")
 
@@ -347,12 +353,12 @@ class TestListMatricesEndpoint:
 
     def test_list_matrices_with_filters(self, client, mock_matrix_manager):
         """Test listing matrices with filters."""
-        mock_matrix_manager.list_matrices.return_value = []
+        mock_matrix_manager.list_matrices_async.return_value = []
 
         response = client.get("/api/ach/matrices?project_id=proj-1&status=active")
 
         assert response.status_code == 200
-        mock_matrix_manager.list_matrices.assert_called()
+        mock_matrix_manager.list_matrices_async.assert_called()
 
 
 class TestMatricesCountEndpoint:
@@ -360,7 +366,7 @@ class TestMatricesCountEndpoint:
 
     def test_get_count(self, client, mock_matrix_manager, sample_matrix):
         """Test getting active matrices count."""
-        mock_matrix_manager.list_matrices.return_value = [sample_matrix]
+        mock_matrix_manager.list_matrices_async.return_value = [sample_matrix]
 
         response = client.get("/api/ach/matrices/count")
 
@@ -395,6 +401,7 @@ class TestAddHypothesisEndpoint:
 
     def test_add_hypothesis_matrix_not_found(self, client, mock_matrix_manager):
         """Test adding hypothesis to non-existent matrix."""
+        mock_matrix_manager.get_matrix_async.return_value = None
         mock_matrix_manager.add_hypothesis.return_value = None
 
         response = client.post(
@@ -458,6 +465,7 @@ class TestAddEvidenceEndpoint:
 
     def test_add_evidence_matrix_not_found(self, client, mock_matrix_manager):
         """Test adding evidence to non-existent matrix."""
+        mock_matrix_manager.get_matrix_async.return_value = None
         mock_matrix_manager.add_evidence.return_value = None
 
         response = client.post(
@@ -560,7 +568,7 @@ class TestCalculateScoresEndpoint:
     def test_calculate_scores(self, client, mock_matrix_manager, mock_scorer, sample_matrix, sample_hypothesis):
         """Test calculating scores."""
         sample_matrix.hypotheses = [sample_hypothesis]
-        mock_matrix_manager.get_matrix.return_value = sample_matrix
+        mock_matrix_manager.get_matrix_async.return_value = sample_matrix
 
         score = HypothesisScore(
             hypothesis_id="h-1",
@@ -583,7 +591,7 @@ class TestCalculateScoresEndpoint:
 
     def test_calculate_scores_matrix_not_found(self, client, mock_matrix_manager):
         """Test calculating scores for non-existent matrix."""
-        mock_matrix_manager.get_matrix.return_value = None
+        mock_matrix_manager.get_matrix_async.return_value = None
 
         response = client.post("/api/ach/score?matrix_id=nonexistent")
 
@@ -598,7 +606,7 @@ class TestExportEndpoint:
 
     def test_export_json(self, client, mock_matrix_manager, mock_exporter, sample_matrix):
         """Test exporting as JSON."""
-        mock_matrix_manager.get_matrix.return_value = sample_matrix
+        mock_matrix_manager.get_matrix_async.return_value = sample_matrix
         mock_exporter.export.return_value = MatrixExport(
             matrix=sample_matrix,
             format="json",
@@ -615,7 +623,7 @@ class TestExportEndpoint:
 
     def test_export_markdown(self, client, mock_matrix_manager, mock_exporter, sample_matrix):
         """Test exporting as Markdown."""
-        mock_matrix_manager.get_matrix.return_value = sample_matrix
+        mock_matrix_manager.get_matrix_async.return_value = sample_matrix
         mock_exporter.export.return_value = MatrixExport(
             matrix=sample_matrix,
             format="markdown",
@@ -632,7 +640,7 @@ class TestExportEndpoint:
 
     def test_export_matrix_not_found(self, client, mock_matrix_manager):
         """Test exporting non-existent matrix."""
-        mock_matrix_manager.get_matrix.return_value = None
+        mock_matrix_manager.get_matrix_async.return_value = None
 
         response = client.get("/api/ach/export/nonexistent")
 
@@ -647,7 +655,7 @@ class TestDiagnosticityEndpoint:
 
     def test_get_diagnosticity(self, client, mock_matrix_manager, mock_scorer, sample_matrix):
         """Test getting diagnosticity report."""
-        mock_matrix_manager.get_matrix.return_value = sample_matrix
+        mock_matrix_manager.get_matrix_async.return_value = sample_matrix
         mock_scorer.get_diagnosticity_report.return_value = {
             "diagnostic_evidence": [],
             "total_evidence": 5,
@@ -662,7 +670,7 @@ class TestDiagnosticityEndpoint:
 
     def test_get_diagnosticity_not_found(self, client, mock_matrix_manager):
         """Test diagnosticity for non-existent matrix."""
-        mock_matrix_manager.get_matrix.return_value = None
+        mock_matrix_manager.get_matrix_async.return_value = None
 
         response = client.get("/api/ach/diagnosticity/nonexistent")
 
@@ -674,7 +682,7 @@ class TestSensitivityEndpoint:
 
     def test_get_sensitivity(self, client, mock_matrix_manager, mock_scorer, sample_matrix):
         """Test getting sensitivity analysis."""
-        mock_matrix_manager.get_matrix.return_value = sample_matrix
+        mock_matrix_manager.get_matrix_async.return_value = sample_matrix
         mock_scorer.get_sensitivity_analysis.return_value = {
             "sensitivity": "low",
             "uncertain_evidence_count": 0,
@@ -689,7 +697,7 @@ class TestSensitivityEndpoint:
 
     def test_get_sensitivity_not_found(self, client, mock_matrix_manager):
         """Test sensitivity for non-existent matrix."""
-        mock_matrix_manager.get_matrix.return_value = None
+        mock_matrix_manager.get_matrix_async.return_value = None
 
         response = client.get("/api/ach/sensitivity/nonexistent")
 
@@ -701,7 +709,7 @@ class TestEvidenceGapsEndpoint:
 
     def test_get_evidence_gaps(self, client, mock_matrix_manager, mock_evidence_analyzer, sample_matrix):
         """Test getting evidence gaps."""
-        mock_matrix_manager.get_matrix.return_value = sample_matrix
+        mock_matrix_manager.get_matrix_async.return_value = sample_matrix
         mock_evidence_analyzer.identify_gaps.return_value = {
             "gaps": ["Gap 1", "Gap 2"],
         }
@@ -714,7 +722,7 @@ class TestEvidenceGapsEndpoint:
 
     def test_get_evidence_gaps_not_found(self, client, mock_matrix_manager):
         """Test evidence gaps for non-existent matrix."""
-        mock_matrix_manager.get_matrix.return_value = None
+        mock_matrix_manager.get_matrix_async.return_value = None
 
         response = client.get("/api/ach/evidence-gaps/nonexistent")
 
@@ -748,7 +756,7 @@ class TestDevilsAdvocateEndpoint:
         sample_matrix.hypotheses = [sample_hypothesis]
         sample_matrix.evidence = []
         sample_matrix.scores = [HypothesisScore(hypothesis_id="h-1", rank=1)]
-        mock_matrix_manager.get_matrix.return_value = sample_matrix
+        mock_matrix_manager.get_matrix_async.return_value = sample_matrix
 
         response = client.post(
             "/api/ach/devils-advocate",
@@ -766,7 +774,7 @@ class TestDevilsAdvocateEndpoint:
 
     def test_devils_advocate_matrix_not_found(self, client, mock_matrix_manager):
         """Test devil's advocate for non-existent matrix."""
-        mock_matrix_manager.get_matrix.return_value = None
+        mock_matrix_manager.get_matrix_async.return_value = None
 
         response = client.post(
             "/api/ach/devils-advocate",

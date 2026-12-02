@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * ProvenancePage - Data provenance, chains of custody, and lineage tracking
  *
@@ -141,7 +142,7 @@ export function ProvenancePage() {
 
     setCreating(true);
     try {
-      const response = await fetch('/api/provenance/chains', {
+      const response = await authenticatedFetch('/api/provenance/chains', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -171,7 +172,7 @@ export function ProvenancePage() {
     if (!confirm('Are you sure you want to delete this chain?')) return;
 
     try {
-      const response = await fetch(`/api/provenance/chains/${chainId}`, {
+      const response = await authenticatedFetch(`/api/provenance/chains/${chainId}`, {
         method: 'DELETE',
       });
 
@@ -190,7 +191,7 @@ export function ProvenancePage() {
 
   const handleVerifyChain = async (chainId: string) => {
     try {
-      const response = await fetch(`/api/provenance/chains/${chainId}/verify`, {
+      const response = await authenticatedFetch(`/api/provenance/chains/${chainId}/verify`, {
         method: 'POST',
       });
 

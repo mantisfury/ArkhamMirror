@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../../utils/api';
 /**
  * ArgumentationView - Visualize ACH matrices as argumentation graphs
  *
@@ -112,7 +113,7 @@ export function ArgumentationView({
   useEffect(() => {
     async function fetchMatrices() {
       try {
-        const response = await fetch(`/api/graph/argumentation/matrices/${projectId}`);
+        const response = await authenticatedFetch(`/api/graph/argumentation/matrices/${projectId}`);
         if (!response.ok) throw new Error('Failed to fetch matrices');
         const result = await response.json();
         setMatrices(result.matrices || []);
@@ -135,7 +136,7 @@ export function ArgumentationView({
       setLoading(true);
       setError(null);
       try {
-        const response = await fetch(`/api/graph/argumentation/${selectedMatrixId}`);
+        const response = await authenticatedFetch(`/api/graph/argumentation/${selectedMatrixId}`);
         if (!response.ok) throw new Error('Failed to fetch argumentation data');
         const result = await response.json();
         setData(result);

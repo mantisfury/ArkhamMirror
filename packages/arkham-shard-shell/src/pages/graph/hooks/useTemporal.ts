@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../../utils/api';
 /**
  * useTemporal - Hook for managing temporal graph analysis
  *
@@ -58,7 +59,7 @@ export function useTemporal(options: UseTemporalOptions): UseTemporalReturn {
     if (!projectId) return;
 
     try {
-      const response = await fetch(
+      const response = await authenticatedFetch(
         `${API_BASE}/temporal/range?project_id=${encodeURIComponent(projectId)}`
       );
 
@@ -83,7 +84,7 @@ export function useTemporal(options: UseTemporalOptions): UseTemporalReturn {
     setError(null);
 
     try {
-      const response = await fetch(`${API_BASE}/temporal/snapshots`, {
+      const response = await authenticatedFetch(`${API_BASE}/temporal/snapshots`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

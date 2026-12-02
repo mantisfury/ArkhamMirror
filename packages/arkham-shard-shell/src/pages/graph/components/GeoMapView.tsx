@@ -52,8 +52,9 @@ const MAP_STYLE = {
 // SVG Fallback for Air-Gapped Mode
 // ============================================================================
 
+// Natural Earth public domain, 1:110m land at ca96624a56bd078437bca8184e78163e5039ad19.
 const WORLD_MAP_URL =
-  'https://raw.githubusercontent.com/datasets/geo-countries/master/data/countries.geojson';
+  '/maps/land-110m.geojson';
 
 const MAP_BOUNDS = {
   minLat: -60,
@@ -394,6 +395,7 @@ export default function GeoMapView({
 
   const [mapRef, setMapRef] = useState<MapRef | null>(null);
   const [popupInfo, setPopupInfo] = useState<GeoNode | null>(null);
+  const [onlineTiles, setOnlineTiles] = useState(false);
   const [mapError, setMapError] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
@@ -505,8 +507,12 @@ export default function GeoMapView({
   }, [mapRef, validNodes]);
 
   // If map fails to load (air-gapped), show SVG fallback
-  if (mapError) {
+  if (mapError || !onlineTiles) {
     return (
+      <div style={{ height: '100%', position: 'relative' }}>
+      {!onlineTiles && <button type="button" onClick={() => setOnlineTiles(true)}>
+        Load detailed tiles from CARTO
+      </button>}
       <SvgFallbackMap
         data={data}
         showEdges={showEdges}
@@ -515,6 +521,7 @@ export default function GeoMapView({
         onEdgeClick={onEdgeClick}
         entityColors={entityColors}
       />
+      </div>
     );
   }
 

@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * MergeDuplicates - Find and merge duplicate entities
  *
@@ -73,7 +74,7 @@ export function MergeDuplicates({ onMergeComplete }: MergeDuplicatesProps) {
     setConfirmMerge(null);
 
     try {
-      const response = await fetch('/api/entities/merge', {
+      const response = await authenticatedFetch('/api/entities/merge', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -114,7 +115,7 @@ export function MergeDuplicates({ onMergeComplete }: MergeDuplicatesProps) {
       const pairsToMerge = duplicates?.filter(d => selectedPairs.has(getPairKey(d))) || [];
 
       for (const pair of pairsToMerge) {
-        await fetch('/api/entities/merge', {
+        await authenticatedFetch('/api/entities/merge', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({

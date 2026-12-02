@@ -176,6 +176,9 @@ class SettingsShard(ArkhamShard):
         if existing.is_readonly:
             raise ValueError(f"Setting {key} is read-only")
 
+        if key == "llm.endpoint" and value != "":
+            self._frame.config.validate_llm_endpoint(value)
+
         # Validate if requested
         if validate:
             validation = await self.validate_setting(key, value)

@@ -5,7 +5,7 @@ from typing import Optional
 import uuid
 
 from fastapi_users import schemas
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, SecretStr
 
 
 class UserRead(schemas.BaseUser[uuid.UUID]):
@@ -58,6 +58,7 @@ class TenantCreate(BaseModel):
 
 class SetupRequest(BaseModel):
     """Initial setup request - creates first tenant and admin."""
+    setup_token: SecretStr
     tenant_name: str = Field(..., min_length=1, max_length=255)
     tenant_slug: str = Field(..., min_length=1, max_length=100, pattern=r"^[a-z0-9-]+$")
     admin_email: str = Field(..., min_length=5)

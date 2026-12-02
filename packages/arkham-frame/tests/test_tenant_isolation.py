@@ -897,26 +897,39 @@ class TestTenantContextMiddleware:
         assert get_current_tenant_id() is None
 
     @pytest.mark.asyncio
-    async def test_middleware_exempt_paths_skip_tenant(self):
-        """Exempt paths should not set tenant context."""
-        from arkham_frame.middleware.tenant import TenantContextMiddleware
+    async def test_nested_requests_isolate_and_restore_tenants(self):
+        from types import SimpleNamespace
         from starlette.requests import Request
-
-        mock_request = MagicMock(spec=Request)
-        mock_request.url.path = "/api/auth/login"
-
-        captured_tenant_id = "NOT_CALLED"
-
-        async def mock_call_next(request):
-            nonlocal captured_tenant_id
-            captured_tenant_id = get_current_tenant_id()
-            return MagicMock()
+        from arkham_frame.middleware.tenant import TenantContextMiddleware
 
         middleware = TenantContextMiddleware(app=MagicMock())
-        await middleware.dispatch(mock_request, mock_call_next)
+        outer_id, inner_id = uuid4(), uuid4()
+        public_health = Request({"type": "http", "path": "/api/health"})
+        public_auth = Request({"type": "http", "path": "/api/auth/setup-required"})
+        owner_request = Request({"type": "http", "path": "/api/documents"})
+        owner_request.state.user = SimpleNamespace(tenant_id=inner_id)
 
-        # Exempt paths should not attempt tenant extraction
-        assert captured_tenant_id is None
+        async def public_handler(request):
+            assert get_current_tenant_id() is None
+
+        async def failing_public_handler(request):
+            assert get_current_tenant_id() is None
+            raise ValueError("synthetic failure")
+
+        async def nested_owner_handler(request):
+            assert get_current_tenant_id() == inner_id
+            await middleware.dispatch(public_health, public_handler)
+            with pytest.raises(ValueError, match="synthetic failure"):
+                await middleware.dispatch(public_auth, failing_public_handler)
+            assert get_current_tenant_id() == inner_id
+
+        previous = get_current_tenant_id()
+        set_current_tenant_id(outer_id)
+        try:
+            await middleware.dispatch(owner_request, nested_owner_handler)
+            assert get_current_tenant_id() == outer_id
+        finally:
+            set_current_tenant_id(previous)
 
 
 # =============================================================================

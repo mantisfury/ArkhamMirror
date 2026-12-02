@@ -8,15 +8,14 @@ requires-python = ">=3.10"
 
 dependencies = [
     "arkham-frame>=0.1.0",
-    "paddleocr>=2.7.0",
-    "paddlepaddle>=2.5.0",  # CPU version, GPU users install paddlepaddle-gpu
-    "pillow>=10.0.0",
+    "pillow>=10.1.0",
     "httpx>=0.24.0",
     "pdf2image>=1.16.0",  # For converting PDFs to images for OCR
 ]
 
 [project.optional-dependencies]
-gpu = ["paddlepaddle-gpu>=2.5.0"]
+paddle = ["paddleocr>=3.0.0", "paddlepaddle>=3.0.0"]
+gpu = ["paddleocr>=3.0.0", "paddlepaddle-gpu>=3.0.0"]
 qwen = ["transformers>=4.35.0", "torch>=2.0.0"]
 dev = ["pytest", "pytest-asyncio", "black", "mypy"]
 

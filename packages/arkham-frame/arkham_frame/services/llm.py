@@ -19,7 +19,7 @@ from enum import Enum
 import logging
 import json
 import re
-import os
+from arkham_frame.provider_urls import llm_credential, provider_origin
 logger = logging.getLogger(__name__)
 
 # Maximum characters to include in error messages (security measure)
@@ -164,6 +164,7 @@ class LLMService:
         '_available',
         '_model_name',
         '_api_key',
+        '_api_key_source',
         '_prompts',
         '_is_openrouter',
         '_fallback_models',
@@ -180,6 +181,7 @@ class LLMService:
         self._available = False
         self._model_name = "local-model"
         self._api_key: Optional[str] = None
+        self._api_key_source: Optional[str] = None
         self._prompts: Dict[str, PromptTemplate] = {}
 
         # OpenRouter fallback routing
@@ -200,20 +202,13 @@ class LLMService:
         await self._load_persisted_settings()
 
         endpoint = self.config.llm_endpoint or "http://localhost:1234/v1"
+        self.config.validate_llm_endpoint(endpoint)
         # Use default if config value is empty/None
         configured_model = self.config.get("llm.model")
         self._model_name = configured_model if configured_model else "local-model"
 
-        # Load API key from environment (never from config file for security)
-        # Supports multiple env var names for compatibility with various providers
-        self._api_key = (
-            os.environ.get("LLM_API_KEY") or
-            os.environ.get("OPENAI_API_KEY") or
-            os.environ.get("OPENROUTER_API_KEY") or
-            os.environ.get("TOGETHER_API_KEY") or
-            os.environ.get("GROQ_API_KEY") or
-            os.environ.get("ANTHROPIC_API_KEY") or
-            None
+        self._api_key_source, self._api_key = llm_credential(
+            endpoint, self.config.configured_llm_endpoint
         )
 
         # Build headers with API key if present
@@ -226,10 +221,11 @@ class LLMService:
             base_url=endpoint,
             headers=headers,
             timeout=120,
+            follow_redirects=False,
         )
 
         # Detect OpenRouter for fallback routing support
-        self._is_openrouter = 'openrouter.ai' in endpoint.lower()
+        self._is_openrouter = provider_origin(endpoint) == ("https", "openrouter.ai", None)
         if self._is_openrouter:
             logger.info("OpenRouter detected - fallback routing available")
 
@@ -268,6 +264,7 @@ class LLMService:
         if self._api_key:
             _secure_clear_string(self._api_key)
             self._api_key = None
+        self._api_key_source = None
 
         self._available = False
         logger.info("LLM connection closed, credentials cleared")
@@ -290,20 +287,7 @@ class LLMService:
 
     def get_api_key_source(self) -> Optional[str]:
         """Get which environment variable provided the API key (for debugging)."""
-        # Check in same order as initialization
-        if os.environ.get("LLM_API_KEY"):
-            return "LLM_API_KEY"
-        elif os.environ.get("OPENAI_API_KEY"):
-            return "OPENAI_API_KEY"
-        elif os.environ.get("OPENROUTER_API_KEY"):
-            return "OPENROUTER_API_KEY"
-        elif os.environ.get("TOGETHER_API_KEY"):
-            return "TOGETHER_API_KEY"
-        elif os.environ.get("GROQ_API_KEY"):
-            return "GROQ_API_KEY"
-        elif os.environ.get("ANTHROPIC_API_KEY"):
-            return "ANTHROPIC_API_KEY"
-        return None
+        return self._api_key_source
 
     # =========================================================================
     # OpenRouter Fallback Routing
@@ -814,6 +798,8 @@ class LLMService:
                     if value and str(value).strip():
                         self.config.set("llm_endpoint", str(value))
                         logger.info(f"Loaded persisted llm.endpoint: {value}")
+            except ValueError:
+                logger.warning("Ignoring an unapproved persisted LLM endpoint. Configure LLM_ENDPOINT to authorize it.")
             except Exception as e:
                 logger.debug(f"Could not load llm.endpoint: {e}")
 

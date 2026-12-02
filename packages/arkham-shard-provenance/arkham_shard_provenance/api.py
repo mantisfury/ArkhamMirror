@@ -700,7 +700,7 @@ async def export_audit(
             media_type = "application/json"
             filename = f"audit_export_{chain_id or 'all'}.json"
         else:  # csv
-            import csv
+            from arkham_frame.spreadsheet import SpreadsheetDictWriter
             import io
             output = io.StringIO()
             if export_data["records"]:
@@ -713,7 +713,7 @@ async def export_audit(
                 data_fields = sorted([f for f in all_fields if f.startswith("data_")])
                 fieldnames = [f for f in base_fields if f in all_fields] + data_fields
 
-                writer = csv.DictWriter(output, fieldnames=fieldnames, extrasaction='ignore')
+                writer = SpreadsheetDictWriter(output, fieldnames=fieldnames, extrasaction='ignore')
                 writer.writeheader()
                 writer.writerows(export_data["records"])
             content = output.getvalue()

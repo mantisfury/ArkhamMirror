@@ -1,8 +1,9 @@
+import { authenticatedFetch } from '../../../utils/api';
 /**
  * ELAViewer - Error Level Analysis side-by-side viewer with controls
  */
 
-import { useState, useCallback } from 'react';
+import { useState, useCallback, useEffect } from 'react';
 import { Icon } from '../../../components/common/Icon';
 import { useToast } from '../../../context/ToastContext';
 import * as api from '../api';
@@ -11,6 +12,29 @@ import type { MediaAnalysis, ELAResult } from '../types';
 interface ELAViewerProps {
   analysis: MediaAnalysis;
   onRegenerate?: () => void;
+}
+
+/** Browser image elements cannot attach a bearer token to private files. */
+function EvidenceImage({ path, alt }: { path: string; alt: string }) {
+  const [image, setImage] = useState<{ path: string; url: string } | null>(null);
+  useEffect(() => {
+    const controller = new AbortController();
+    let objectUrl: string | undefined;
+    async function load() {
+      const response = await authenticatedFetch(path, { signal: controller.signal, cache: 'no-store' });
+      if (!response.ok) return;
+      const blob = await response.blob();
+      if (controller.signal.aborted || !blob.type.startsWith('image/')) return;
+      objectUrl = URL.createObjectURL(blob);
+      setImage({ path, url: objectUrl });
+    }
+    load().catch(() => {});
+    return () => {
+      controller.abort();
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [path]);
+  return image?.path === path ? <img src={image.url} alt={alt} /> : <span>{alt} unavailable</span>;
 }
 
 export function ELAViewer({ analysis, onRegenerate }: ELAViewerProps) {
@@ -149,28 +173,13 @@ export function ELAViewer({ analysis, onRegenerate }: ELAViewerProps) {
         {viewMode !== 'ela-only' && (
           <div className="ela-image-container">
             <span className="ela-image-label">Original</span>
-            {/* Use the image serving endpoint for the original image */}
-            <img
-              src={elaResult.original_image_url || `/api/media-forensics/image/${analysis.id}`}
-              alt="Original"
-              onError={(e) => {
-                // Hide the image on error and show placeholder
-                const target = e.target as HTMLImageElement;
-                target.style.display = 'none';
-                const placeholder = target.nextElementSibling;
-                if (placeholder) (placeholder as HTMLElement).style.display = 'flex';
-              }}
-            />
-            <div className="ela-placeholder" style={{ display: 'none' }}>
-              <Icon name="Image" size={32} />
-              <span>Original not available</span>
-            </div>
+            <EvidenceImage path={`/api/media-forensics/image/${analysis.id}`} alt="Original" />
           </div>
         )}
         <div className="ela-image-container">
           <span className="ela-image-label">ELA (Q={elaResult.quality_level})</span>
           {elaResult.ela_image_url ? (
-            <img src={elaResult.ela_image_url} alt="ELA" />
+            <EvidenceImage path={elaResult.ela_image_url} alt="ELA" />
           ) : elaResult.ela_image_base64 ? (
             <img
               src={`data:image/png;base64,${elaResult.ela_image_base64}`}

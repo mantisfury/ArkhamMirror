@@ -27,7 +27,7 @@ class TestOCREngine:
 
     def test_engine_count(self):
         """Test that we have exactly 2 engines."""
-        assert len(OCREngine) == 2
+        assert {engine.value for engine in OCREngine} == {"tesseract", "paddle", "qwen"}
 
 
 class TestBoundingBox:
@@ -147,7 +147,7 @@ class TestPageOCRResult:
         result = PageOCRResult(page_number=1, text="Test")
         assert result.blocks == []
         assert result.language == "en"
-        assert result.engine == OCREngine.PADDLE
+        assert result.engine == OCREngine.TESSERACT
         assert result.confidence == 0.0
         assert result.processing_time_ms == 0.0
 
@@ -225,7 +225,7 @@ class TestDocumentOCRResult:
         result = DocumentOCRResult(document_id="doc123")
         assert result.pages == []
         assert result.total_text == ""
-        assert result.engine == OCREngine.PADDLE
+        assert result.engine == OCREngine.TESSERACT
         assert result.total_processing_time_ms == 0.0
 
     def test_empty_document(self):

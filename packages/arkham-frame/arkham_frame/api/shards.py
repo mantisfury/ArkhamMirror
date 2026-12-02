@@ -5,7 +5,9 @@ Returns full v5 manifests for Shell integration.
 Supports dynamic shard activation/deactivation without restart.
 """
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
+from sqlalchemy.ext.asyncio import AsyncSession
+from ..auth.dependencies import can_access_local_workspace, get_async_session
 from pydantic import BaseModel
 from typing import Dict, Any, List, Optional
 import logging
@@ -55,7 +57,7 @@ def _discover_available_shards() -> Dict[str, Any]:
 
 
 @router.get("/")
-async def list_shards() -> Dict[str, Any]:
+async def list_shards(request: Request, session: AsyncSession = Depends(get_async_session)) -> Dict[str, Any]:
     """
     List all shards (loaded and available) with full v5 manifests.
 
@@ -112,12 +114,14 @@ async def list_shards() -> Dict[str, Any]:
             return nav.get("order", 99)
         return 99
 
+    if not await can_access_local_workspace(request.state.user, session):
+        shards = [s for s in shards if s["name"] in {"letters", "reports", "packets", "templates"}]
     shards.sort(key=get_order)
 
     return {
         "shards": shards,
         "count": len(shards),
-        "loaded_count": len(frame.shards),
+        "loaded_count": sum(bool(s.get("loaded")) for s in shards),
     }
 
 
@@ -156,7 +160,12 @@ async def load_shard(request: LoadShardRequest) -> Dict[str, Any]:
     from ..main import get_frame
 
     frame = get_frame()
+    async with frame.app.state.shard_lock:
+        return await _load_shard(request, frame)
 
+
+async def _load_shard(request: LoadShardRequest, frame) -> Dict[str, Any]:
+    from ..main import mount_shard_router
     if request.name in frame.shards:
         raise HTTPException(status_code=409, detail=f"Shard '{request.name}' already loaded")
 
@@ -179,10 +188,7 @@ async def load_shard(request: LoadShardRequest) -> Dict[str, Any]:
         router = shard.get_routes() or getattr(shard, "get_api_router", lambda: None)()
 
         if router and hasattr(frame, "app") and frame.app:
-            frame.app.include_router(
-                router,
-                tags=[request.name.capitalize()],
-            )
+            mount_shard_router(frame.app, request.name, router)
 
         # Add to frame
         frame.shards[request.name] = shard
@@ -209,7 +215,12 @@ async def unload_shard(shard_name: str) -> Dict[str, Any]:
     from ..main import get_frame
 
     frame = get_frame()
+    async with frame.app.state.shard_lock:
+        return await _unload_shard(shard_name, frame)
 
+
+async def _unload_shard(shard_name: str, frame) -> Dict[str, Any]:
+    from ..main import unmount_shard_router
     if shard_name not in frame.shards:
         raise HTTPException(status_code=404, detail=f"Shard '{shard_name}' not found")
 
@@ -224,22 +235,15 @@ async def unload_shard(shard_name: str) -> Dict[str, Any]:
     try:
         shard = frame.shards[shard_name]
 
-        # Call shutdown
-        await shard.shutdown()
-
-        # Remove routes from FastAPI app
-        # Note: FastAPI doesn't have a clean way to remove routes at runtime,
-        # but we can mark the shard as disabled and filter requests
         if hasattr(frame, "app") and frame.app:
-            # We can't easily remove routes, but the shard won't process requests
-            # after shutdown. For full route removal, a restart is needed.
-            pass
+            unmount_shard_router(frame.app, shard_name)
 
         # Remove from frame.shards
         del frame.shards[shard_name]
 
         # Add to disabled set
         _disabled_shards.add(shard_name)
+        await shard.shutdown()
 
         logger.info(f"Unloaded shard: {shard_name}")
 
@@ -247,7 +251,6 @@ async def unload_shard(shard_name: str) -> Dict[str, Any]:
             "status": "success",
             "message": f"Shard '{shard_name}' unloaded successfully",
             "shard": shard_name,
-            "note": "Routes remain registered until restart, but shard is inactive",
         }
 
     except Exception as e:

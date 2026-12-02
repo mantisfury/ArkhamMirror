@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * CredibilityPage - Source credibility assessment and scoring
  *
@@ -172,7 +173,7 @@ export function CredibilityPage() {
           }
 
           if (endpoint) {
-            const res = await fetch(endpoint);
+            const res = await authenticatedFetch(endpoint);
             if (res.ok) {
               const data = await res.json();
               const name = data[nameKey] || data.name || data.title || data.filename || id;
@@ -227,7 +228,7 @@ export function CredibilityPage() {
       setCreateSourceName('');
 
       try {
-        const response = await fetch(sourceType.api);
+        const response = await authenticatedFetch(sourceType.api);
         if (!response.ok) throw new Error('Failed to fetch');
 
         const data = await response.json();
@@ -313,7 +314,7 @@ export function CredibilityPage() {
       }
 
       // Fetch metadata
-      const response = await fetch(metadataEndpoint);
+      const response = await authenticatedFetch(metadataEndpoint);
       if (!response.ok) {
         throw new Error(`Failed to fetch ${sourceType}`);
       }
@@ -326,7 +327,7 @@ export function CredibilityPage() {
         // For documents, fetch content separately
         if (contentEndpoint) {
           try {
-            const contentRes = await fetch(contentEndpoint);
+            const contentRes = await authenticatedFetch(contentEndpoint);
             if (contentRes.ok) {
               const contentData = await contentRes.json();
               content = contentData.content || '';
@@ -339,7 +340,7 @@ export function CredibilityPage() {
         // If no content, try to get from chunks
         if (!content) {
           try {
-            const chunksRes = await fetch(`/api/documents/${sourceId}/chunks?page_size=20`);
+            const chunksRes = await authenticatedFetch(`/api/documents/${sourceId}/chunks?page_size=20`);
             if (chunksRes.ok) {
               const chunksData = await chunksRes.json();
               const chunks = chunksData.items || chunksData.chunks || [];
@@ -416,7 +417,7 @@ export function CredibilityPage() {
     }
 
     try {
-      const response = await fetch(`/api/credibility/${id}`, {
+      const response = await authenticatedFetch(`/api/credibility/${id}`, {
         method: 'DELETE',
       });
 
@@ -457,7 +458,7 @@ export function CredibilityPage() {
 
     setCreating(true);
     try {
-      const response = await fetch('/api/credibility/', {
+      const response = await authenticatedFetch('/api/credibility/', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

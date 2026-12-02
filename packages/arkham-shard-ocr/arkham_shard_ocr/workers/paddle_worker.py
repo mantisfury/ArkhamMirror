@@ -5,6 +5,7 @@ Pool: gpu-paddle (despite name, runs efficiently on CPU too)
 Purpose: Extract text from images with bounding box metadata.
 """
 
+import asyncio
 import base64
 import io
 import logging
@@ -12,6 +13,8 @@ import os
 from typing import Any, Dict
 
 from arkham_frame.workers.base import BaseWorker
+from arkham_frame.file_limits import MAX_UPLOAD_BYTES
+from .. import tesseract
 
 logger = logging.getLogger(__name__)
 
@@ -132,18 +135,25 @@ class PaddleWorker(BaseWorker):
             Dict with text, lines, and metadata
         """
         # Get configuration
-        lang = payload.get("lang", "en")
+        lang = payload.get("lang") or payload.get("language", "en")
         use_angle_cls = payload.get("use_angle_cls", True)
         det_only = payload.get("det_only", False)
 
         # Get engine
-        ocr_engine = self._get_engine(lang=lang, use_angle_cls=use_angle_cls)
+        ocr_engine = None
+        if payload.get("engine") != "tesseract":
+            try:
+                ocr_engine = self._get_engine(lang=lang, use_angle_cls=use_angle_cls)
+            except ImportError:
+                pass
 
         # Check if batch mode
         is_batch = payload.get("batch", False)
 
         if is_batch:
             images = payload.get("images", [])
+            if len(images) > 100:
+                raise ValueError("OCR batches support at most 100 images")
             if not images:
                 raise ValueError("Batch mode requires 'images' field")
 
@@ -151,7 +161,7 @@ class PaddleWorker(BaseWorker):
             for i, img_data in enumerate(images):
                 try:
                     result = await self._process_single_image(
-                        ocr_engine, img_data, det_only, job_id, i
+                        ocr_engine, img_data, det_only, job_id, i, lang
                     )
                     results.append(result)
                 except Exception as e:
@@ -167,7 +177,7 @@ class PaddleWorker(BaseWorker):
         else:
             # Single image
             return await self._process_single_image(
-                ocr_engine, payload, det_only, job_id
+                ocr_engine, payload, det_only, job_id, lang=lang
             )
 
     async def _process_single_image(
@@ -177,6 +187,7 @@ class PaddleWorker(BaseWorker):
         det_only: bool,
         job_id: str,
         index: int = 0,
+        lang: str = "en",
     ) -> Dict[str, Any]:
         """
         Process a single image through OCR.
@@ -191,7 +202,6 @@ class PaddleWorker(BaseWorker):
         Returns:
             OCR result dict
         """
-        import numpy as np
         from PIL import Image
 
         # Load image
@@ -205,20 +215,28 @@ class PaddleWorker(BaseWorker):
                 raise FileNotFoundError(f"Image not found: {resolved_path}")
 
             logger.info(f"Job {job_id}: OCR on file {resolved_path}")
-            img = Image.open(resolved_path)
+            image_source = resolved_path
             source = resolved_path
 
         elif image_base64:
             logger.info(f"Job {job_id}: OCR on base64 image (index {index})")
-            img_data = base64.b64decode(image_base64)
-            img = Image.open(io.BytesIO(img_data))
+            if len(image_base64) > ((MAX_UPLOAD_BYTES + 2) // 3) * 4:
+                raise ValueError("Encoded OCR input exceeds the upload limit")
+            image_source = io.BytesIO(base64.b64decode(image_base64, validate=True))
             source = payload.get("filename", f"base64_image_{index}")
 
         else:
             raise ValueError("Must provide 'image_path' or 'image_base64'")
 
-        # Convert to numpy array for PaddleOCR
-        img_np = np.array(img)
+        if ocr_engine is None:
+            result = await asyncio.to_thread(tesseract.recognize, image_source, lang, detection_only=det_only)
+            return {**result, "source": source}
+
+        import numpy as np
+        with Image.open(image_source) as img:
+            if img.width * img.height > tesseract.MAX_PIXELS:
+                raise ValueError("OCR page exceeds the 16-megapixel limit")
+            img_np = np.array(img)
 
         # Run OCR (new PaddleOCR API doesn't use det/rec params)
         result = ocr_engine.ocr(img_np)
@@ -281,6 +299,7 @@ class PaddleWorker(BaseWorker):
                 avg_confidence = sum(confidences) / len(confidences)
 
         return {
+            "engine": "paddle",
             "text": full_text,
             "lines": lines,
             "line_count": len(lines),

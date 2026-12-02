@@ -10,7 +10,7 @@
 # -----------------------------------------------------------------------------
 # Stage 1: Frontend Build (React Shell)
 # -----------------------------------------------------------------------------
-FROM node:20-alpine AS frontend-builder
+FROM node:22-alpine AS frontend-builder
 
 WORKDIR /build
 
@@ -45,11 +45,14 @@ ENV PATH="/opt/venv/bin:$PATH"
 WORKDIR /build
 
 # Upgrade pip
-RUN pip install --no-cache-dir --upgrade pip wheel setuptools
+RUN --mount=type=cache,target=/root/.cache/pip pip install --upgrade pip wheel setuptools
+
+# Resolve Frame against the CPU build from the start.
+RUN --mount=type=cache,target=/root/.cache/pip pip install torch --index-url https://download.pytorch.org/whl/cpu
 
 # Install Frame first (core dependency)
 COPY packages/arkham-frame/ ./packages/arkham-frame/
-RUN pip install --no-cache-dir ./packages/arkham-frame
+RUN --mount=type=cache,target=/root/.cache/pip pip install ./packages/arkham-frame
 
 # Install all Shards
 # Copy each shard directory
@@ -82,13 +85,12 @@ COPY packages/arkham-shard-media-forensics/ ./packages/arkham-shard-media-forens
 
 # Install CPU-only PyTorch BEFORE shards to avoid downloading ~3GB of CUDA libraries
 # This must come before sentence-transformers (used by arkham-shard-embed)
-RUN pip install --no-cache-dir torch --index-url https://download.pytorch.org/whl/cpu
 
-# Install each shard (continue on error for optional shards)
-RUN for shard_dir in ./packages/arkham-shard-*/; do \
+# Install every shipped shard; an installation failure must fail the build.
+RUN --mount=type=cache,target=/root/.cache/pip for shard_dir in ./packages/arkham-shard-*/; do \
       if [ -f "$shard_dir/pyproject.toml" ]; then \
         echo "Installing $shard_dir..." && \
-        pip install --no-cache-dir "$shard_dir" || echo "Warning: Failed to install $shard_dir"; \
+        pip install "$shard_dir" || exit 1; \
       fi \
     done
 
@@ -106,13 +108,15 @@ LABEL org.opencontainers.image.licenses="MIT"
 LABEL org.opencontainers.image.title="Shattered KANDOR"
 
 # Install runtime dependencies
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     libpq5 \
     libgomp1 \
-    curl \
-    netcat-openbsd \
+    tesseract-ocr \
+    poppler-utils \
     postgresql-client \
     && rm -rf /var/lib/apt/lists/*
+
+RUN /usr/local/bin/python -m pip uninstall -y setuptools pip
 
 # Copy virtual environment from builder
 COPY --from=backend-builder /opt/venv /opt/venv
@@ -167,6 +171,11 @@ COPY migrations/*.sql /app/migrations/
 COPY docker/entrypoint.sh /entrypoint.sh
 RUN sed -i 's/\r$//' /entrypoint.sh && chmod +x /entrypoint.sh
 
+RUN groupadd --gid 10001 arkham && useradd --uid 10001 --gid 10001 --create-home arkham \
+    && chown -R arkham:arkham /app/data_silo
+ENV HOME=/home/arkham DATA_SILO_PATH=/app/data_silo
+USER 10001:10001
+
 # Environment configuration
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -177,6 +186,6 @@ EXPOSE 8100
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
-    CMD curl -f http://localhost:8100/health || exit 1
+    CMD ["python", "-c", "import http.client; c = http.client.HTTPConnection('127.0.0.1', 8100, timeout=5); c.request('GET', '/health'); raise SystemExit(c.getresponse().status != 200)"]
 
 ENTRYPOINT ["/entrypoint.sh"]

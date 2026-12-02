@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../../utils/api';
 /**
  * GeoGraphView - Geographic network overlay on map
  *
@@ -108,7 +109,7 @@ export function GeoGraphView({
         ? `/api/graph/geo/${projectId}?cluster_radius_km=${clusterRadius}`
         : `/api/graph/geo/${projectId}`;
 
-      const response = await fetch(url);
+      const response = await authenticatedFetch(url);
       if (!response.ok) throw new Error('Failed to fetch geo data');
       const result = await response.json();
 

@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * AI Junior Analyst Panel - Collapsible right-side panel for AI analysis
  *
@@ -95,7 +96,7 @@ export function AIAnalystPanel({
     }
 
     try {
-      const response = await fetch(`/api/${shard}/ai/junior-analyst`, {
+      const response = await authenticatedFetch(`/api/${shard}/ai/junior-analyst`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -223,7 +224,7 @@ export function AIAnalystPanel({
   // Submit feedback
   const submitFeedback = async (messageId: string, rating: 'up' | 'down') => {
     try {
-      await fetch(`/api/${shard}/ai/feedback`, {
+      await authenticatedFetch(`/api/${shard}/ai/feedback`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

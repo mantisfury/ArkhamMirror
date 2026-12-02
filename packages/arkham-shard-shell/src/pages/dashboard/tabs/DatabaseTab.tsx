@@ -145,7 +145,7 @@ export function DatabaseTab() {
   const handleReset = async () => {
     const confirmed = await confirm({
       title: 'Reset Database',
-      message: 'This will delete ALL data in the database. This action cannot be undone. Are you sure?',
+      message: 'Permanently delete investigation records and queued jobs? Accounts, audit history and settings will be preserved.',
       confirmLabel: 'Yes, Delete Everything',
       cancelLabel: 'Cancel',
       variant: 'danger',
@@ -328,7 +328,7 @@ export function DatabaseTab() {
           <div className="danger-content">
             <div className="danger-info">
               <strong>Reset Database</strong>
-              <p>Delete all data and recreate tables. This action cannot be undone.</p>
+              <p>Permanently delete investigation records and queued jobs while preserving accounts, audit history and settings.</p>
             </div>
             <button
               className="btn btn-danger"

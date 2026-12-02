@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * Dashboard API hooks
  *
@@ -135,7 +136,7 @@ export function useHealth(refreshInterval = 5000) {
     abortRef.current = new AbortController();
 
     try {
-      const res = await fetch('/api/dashboard/health', {
+      const res = await authenticatedFetch('/api/dashboard/health', {
         signal: abortRef.current.signal,
       });
       if (!res.ok) throw new Error('Failed to fetch health');
@@ -170,7 +171,7 @@ export function useLLMConfig() {
 
   const refresh = useCallback(async () => {
     try {
-      const res = await fetch('/api/dashboard/llm');
+      const res = await authenticatedFetch('/api/dashboard/llm');
       if (!res.ok) throw new Error('Failed to fetch LLM config');
       const data = await res.json();
       setConfig(data);
@@ -183,7 +184,7 @@ export function useLLMConfig() {
   }, []);
 
   const updateConfig = async (endpoint?: string, model?: string) => {
-    const res = await fetch('/api/dashboard/llm', {
+    const res = await authenticatedFetch('/api/dashboard/llm', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ endpoint, model }),
@@ -197,12 +198,12 @@ export function useLLMConfig() {
   };
 
   const testConnection = async (): Promise<{ success: boolean; response?: { text: string; model?: string } | string; error?: string }> => {
-    const res = await fetch('/api/dashboard/llm/test', { method: 'POST' });
+    const res = await authenticatedFetch('/api/dashboard/llm/test', { method: 'POST' });
     return res.json();
   };
 
   const resetConfig = async (): Promise<LLMConfig> => {
-    const res = await fetch('/api/dashboard/llm/reset', { method: 'POST' });
+    const res = await authenticatedFetch('/api/dashboard/llm/reset', { method: 'POST' });
     if (!res.ok) {
       const err = await res.json();
       throw new Error(err.detail || 'Failed to reset LLM config');
@@ -217,7 +218,7 @@ export function useLLMConfig() {
   }, [refresh]);
 
   const setFallbackModels = async (models: string[], enabled: boolean = true): Promise<{ success: boolean; error?: string }> => {
-    const res = await fetch('/api/dashboard/llm/fallback', {
+    const res = await authenticatedFetch('/api/dashboard/llm/fallback', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ models, enabled }),
@@ -242,8 +243,8 @@ export function useDatabase() {
   const refresh = useCallback(async () => {
     try {
       const [infoRes, statsRes] = await Promise.all([
-        fetch('/api/dashboard/database'),
-        fetch('/api/dashboard/database/stats'),
+        authenticatedFetch('/api/dashboard/database'),
+        authenticatedFetch('/api/dashboard/database/stats'),
       ]);
       if (!infoRes.ok) throw new Error('Failed to fetch database info');
       setInfo(await infoRes.json());
@@ -259,12 +260,12 @@ export function useDatabase() {
   }, []);
 
   const runMigrations = async (): Promise<{ success: boolean; message: string }> => {
-    const res = await fetch('/api/dashboard/database/migrate', { method: 'POST' });
+    const res = await authenticatedFetch('/api/dashboard/database/migrate', { method: 'POST' });
     return res.json();
   };
 
   const resetDatabase = async (confirm: boolean): Promise<{ success: boolean; message: string }> => {
-    const res = await fetch('/api/dashboard/database/reset', {
+    const res = await authenticatedFetch('/api/dashboard/database/reset', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ confirm }),
@@ -273,12 +274,12 @@ export function useDatabase() {
   };
 
   const vacuumDatabase = async (): Promise<{ success: boolean; message: string }> => {
-    const res = await fetch('/api/dashboard/database/vacuum', { method: 'POST' });
+    const res = await authenticatedFetch('/api/dashboard/database/vacuum', { method: 'POST' });
     return res.json();
   };
 
   const getTableInfo = async (schema: string): Promise<TableInfo[]> => {
-    const res = await fetch(`/api/dashboard/database/tables/${encodeURIComponent(schema)}`);
+    const res = await authenticatedFetch(`/api/dashboard/database/tables/${encodeURIComponent(schema)}`);
     if (!res.ok) return [];
     const data = await res.json();
     return data.tables || [];
@@ -303,7 +304,7 @@ export function useQueues(refreshInterval = 3000) {
     abortRef.current = new AbortController();
 
     try {
-      const res = await fetch('/api/dashboard/queues', {
+      const res = await authenticatedFetch('/api/dashboard/queues', {
         signal: abortRef.current.signal,
       });
       if (!res.ok) throw new Error('Failed to fetch queues');
@@ -349,7 +350,7 @@ export function useEvents(filters: EventFilters = {}, refreshInterval = 5000) {
       if (filters.source) params.set('source', filters.source);
       if (filters.event_type) params.set('event_type', filters.event_type);
 
-      const res = await fetch(`/api/dashboard/events?${params}`, {
+      const res = await authenticatedFetch(`/api/dashboard/events?${params}`, {
         signal: abortRef.current.signal,
       });
       if (!res.ok) throw new Error('Failed to fetch events');
@@ -384,7 +385,7 @@ export function useEventTypes() {
 
   const refresh = useCallback(async () => {
     try {
-      const res = await fetch('/api/dashboard/events/types');
+      const res = await authenticatedFetch('/api/dashboard/events/types');
       if (!res.ok) throw new Error('Failed to fetch event types');
       const data = await res.json();
       setTypes(data.types || []);
@@ -409,7 +410,7 @@ export function useEventSources() {
 
   const refresh = useCallback(async () => {
     try {
-      const res = await fetch('/api/dashboard/events/sources');
+      const res = await authenticatedFetch('/api/dashboard/events/sources');
       if (!res.ok) throw new Error('Failed to fetch event sources');
       const data = await res.json();
       setSources(data.sources || []);
@@ -430,7 +431,7 @@ export function useEventSources() {
 // Event actions
 export const eventActions = {
   clear: async (): Promise<{ success: boolean; cleared?: number; error?: string }> => {
-    const res = await fetch('/api/dashboard/events/clear', { method: 'POST' });
+    const res = await authenticatedFetch('/api/dashboard/events/clear', { method: 'POST' });
     return res.json();
   },
 };
@@ -447,7 +448,7 @@ export function useWorkers(refreshInterval = 3000) {
     abortRef.current = new AbortController();
 
     try {
-      const res = await fetch('/api/dashboard/workers', {
+      const res = await authenticatedFetch('/api/dashboard/workers', {
         signal: abortRef.current.signal,
       });
       if (!res.ok) throw new Error('Failed to fetch workers');
@@ -482,7 +483,7 @@ export function usePools() {
 
   const refresh = useCallback(async () => {
     try {
-      const res = await fetch('/api/dashboard/pools');
+      const res = await authenticatedFetch('/api/dashboard/pools');
       if (!res.ok) throw new Error('Failed to fetch pools');
       const data = await res.json();
       setPools(data.pools || []);
@@ -504,7 +505,7 @@ export function usePools() {
 // Worker management actions
 export const workerActions = {
   scale: async (queue: string, count: number): Promise<{ success: boolean; error?: string }> => {
-    const res = await fetch('/api/dashboard/workers/scale', {
+    const res = await authenticatedFetch('/api/dashboard/workers/scale', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ queue, count }),
@@ -513,7 +514,7 @@ export const workerActions = {
   },
 
   start: async (queue: string): Promise<{ success: boolean; worker_id?: string; error?: string }> => {
-    const res = await fetch('/api/dashboard/workers/start', {
+    const res = await authenticatedFetch('/api/dashboard/workers/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ queue }),
@@ -522,7 +523,7 @@ export const workerActions = {
   },
 
   stop: async (worker_id: string): Promise<{ success: boolean; error?: string }> => {
-    const res = await fetch('/api/dashboard/workers/stop', {
+    const res = await authenticatedFetch('/api/dashboard/workers/stop', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ worker_id }),
@@ -531,7 +532,7 @@ export const workerActions = {
   },
 
   stopAll: async (pool?: string): Promise<{ success: boolean; count?: number; error?: string }> => {
-    const res = await fetch('/api/dashboard/workers/stop-all', {
+    const res = await authenticatedFetch('/api/dashboard/workers/stop-all', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ pool }),
@@ -543,7 +544,7 @@ export const workerActions = {
 // Queue management actions
 export const queueActions = {
   clear: async (pool: string, status?: string): Promise<{ success: boolean; cleared?: number; error?: string }> => {
-    const res = await fetch('/api/dashboard/queues/clear', {
+    const res = await authenticatedFetch('/api/dashboard/queues/clear', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ pool, status }),
@@ -552,7 +553,7 @@ export const queueActions = {
   },
 
   retryFailed: async (pool: string, job_ids?: string[]): Promise<{ success: boolean; count?: number; error?: string }> => {
-    const res = await fetch('/api/dashboard/jobs/retry', {
+    const res = await authenticatedFetch('/api/dashboard/jobs/retry', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ pool, job_ids }),
@@ -561,7 +562,7 @@ export const queueActions = {
   },
 
   cancelJob: async (job_id: string): Promise<{ success: boolean; error?: string }> => {
-    const res = await fetch('/api/dashboard/jobs/cancel', {
+    const res = await authenticatedFetch('/api/dashboard/jobs/cancel', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ job_id }),
@@ -586,7 +587,7 @@ export function useJobs(pool?: string, status?: string, refreshInterval = 5000) 
       if (pool) params.set('pool', pool);
       if (status) params.set('status', status);
 
-      const res = await fetch(`/api/dashboard/jobs?${params}`, {
+      const res = await authenticatedFetch(`/api/dashboard/jobs?${params}`, {
         signal: abortRef.current.signal,
       });
       if (!res.ok) throw new Error('Failed to fetch jobs');

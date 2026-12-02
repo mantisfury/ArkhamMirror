@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../../utils/api';
 /**
  * EgoMetricsPanel - Display ego-centric network metrics
  *
@@ -91,7 +92,7 @@ export function EgoMetricsPanel({
     setError(null);
 
     try {
-      const response = await fetch(
+      const response = await authenticatedFetch(
         `${API_BASE}/ego/${encodeURIComponent(entityId)}?project_id=${encodeURIComponent(projectId)}&depth=${depth}&include_alter_alter=true`
       );
 

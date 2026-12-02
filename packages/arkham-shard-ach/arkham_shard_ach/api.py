@@ -3,9 +3,11 @@
 import logging
 from typing import Annotated, Any, TYPE_CHECKING
 
-from fastapi import APIRouter, HTTPException, Query, Request
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
+
+from arkham_frame.auth.dependencies import require_local_installation_owner
 
 if TYPE_CHECKING:
     from .shard import ACHShard
@@ -20,7 +22,7 @@ def get_shard(request: Request) -> "ACHShard":
         raise HTTPException(status_code=503, detail="ACH shard not available")
     return shard
 
-router = APIRouter(prefix="/api/ach", tags=["ach"])
+router = APIRouter(prefix="/api/ach", tags=["ach"], dependencies=[Depends(require_local_installation_owner)])
 
 # These get set by the shard on initialization
 _matrix_manager = None
@@ -314,6 +316,9 @@ async def get_matrix(matrix_id: str):
     if not _matrix_manager:
         raise HTTPException(status_code=503, detail="ACH service not initialized")
 
+    if not await _matrix_manager.get_matrix_async(matrix_id):
+        raise HTTPException(status_code=404, detail="Matrix not found")
+
     matrix_data = _matrix_manager.get_matrix_data(matrix_id)
     if not matrix_data:
         raise HTTPException(status_code=404, detail=f"Matrix not found: {matrix_id}")
@@ -336,6 +341,9 @@ async def update_matrix(matrix_id: str, request: UpdateMatrixRequest):
             status = MatrixStatus[request.status.upper()]
         except KeyError:
             raise HTTPException(status_code=400, detail=f"Invalid status: {request.status}")
+
+    if not await _matrix_manager.get_matrix_async(matrix_id):
+        raise HTTPException(status_code=404, detail="Matrix not found")
 
     matrix = _matrix_manager.update_matrix(
         matrix_id=matrix_id,
@@ -376,6 +384,9 @@ async def delete_matrix(matrix_id: str):
     if not _matrix_manager:
         raise HTTPException(status_code=503, detail="ACH service not initialized")
 
+    if not await _matrix_manager.get_matrix_async(matrix_id):
+        raise HTTPException(status_code=404, detail="Matrix not found")
+
     success = _matrix_manager.delete_matrix(matrix_id)
     if not success:
         raise HTTPException(status_code=404, detail=f"Matrix not found: {matrix_id}")
@@ -401,7 +412,7 @@ async def get_linked_documents(matrix_id: str):
     if not _matrix_manager:
         raise HTTPException(status_code=503, detail="ACH service not initialized")
 
-    matrix = _matrix_manager.get_matrix(matrix_id)
+    matrix = await _matrix_manager.get_matrix_async(matrix_id)
     if not matrix:
         raise HTTPException(status_code=404, detail=f"Matrix not found: {matrix_id}")
 
@@ -418,7 +429,7 @@ async def link_documents(matrix_id: str, request: LinkDocumentsRequest):
     if not _matrix_manager:
         raise HTTPException(status_code=503, detail="ACH service not initialized")
 
-    matrix = _matrix_manager.get_matrix(matrix_id)
+    matrix = await _matrix_manager.get_matrix_async(matrix_id)
     if not matrix:
         raise HTTPException(status_code=404, detail=f"Matrix not found: {matrix_id}")
 
@@ -453,7 +464,7 @@ async def unlink_document(matrix_id: str, document_id: str):
     if not _matrix_manager:
         raise HTTPException(status_code=503, detail="ACH service not initialized")
 
-    matrix = _matrix_manager.get_matrix(matrix_id)
+    matrix = await _matrix_manager.get_matrix_async(matrix_id)
     if not matrix:
         raise HTTPException(status_code=404, detail=f"Matrix not found: {matrix_id}")
 
@@ -536,6 +547,7 @@ async def get_matrices_count():
 
 @router.get("/evidence")
 async def list_all_evidence(
+    project_id: str | None = None,
     limit: int = Query(100, ge=1, le=500),
 ):
     """
@@ -551,10 +563,12 @@ async def list_all_evidence(
             SELECT e.*, m.title as matrix_title
             FROM arkham_ach.evidence e
             JOIN arkham_ach.matrices m ON e.matrix_id = m.id
+            WHERE m.tenant_id = :tenant_id
+              AND (CAST(:project_id AS text) IS NULL OR m.project_id = :project_id)
             ORDER BY e.created_at DESC
             LIMIT :limit
             """,
-            {"limit": limit}
+            {"limit": limit, "project_id": project_id, "tenant_id": _shard.get_tenant_id()}
         )
 
         items = []
@@ -572,7 +586,12 @@ async def list_all_evidence(
             })
 
         # Get total count
-        count_row = await _shard._db.fetch_one("SELECT COUNT(*) as cnt FROM arkham_ach.evidence")
+        count_row = await _shard._db.fetch_one(
+            "SELECT COUNT(*) as cnt FROM arkham_ach.evidence c "
+            "JOIN arkham_ach.matrices m ON m.id = c.matrix_id WHERE m.tenant_id = :tenant_id "
+            "AND (CAST(:project_id AS text) IS NULL OR m.project_id = :project_id)",
+            {"project_id": project_id, "tenant_id": _shard.get_tenant_id()},
+        )
         total = count_row["cnt"] if count_row else len(items)
 
         return {"items": items, "total": total}
@@ -583,6 +602,7 @@ async def list_all_evidence(
 
 @router.get("/hypotheses")
 async def list_all_hypotheses(
+    project_id: str | None = None,
     limit: int = Query(100, ge=1, le=500),
 ):
     """
@@ -598,10 +618,12 @@ async def list_all_hypotheses(
             SELECT h.*, m.title as matrix_title
             FROM arkham_ach.hypotheses h
             JOIN arkham_ach.matrices m ON h.matrix_id = m.id
+            WHERE m.tenant_id = :tenant_id
+              AND (CAST(:project_id AS text) IS NULL OR m.project_id = :project_id)
             ORDER BY h.created_at DESC
             LIMIT :limit
             """,
-            {"limit": limit}
+            {"limit": limit, "project_id": project_id, "tenant_id": _shard.get_tenant_id()}
         )
 
         items = []
@@ -617,7 +639,12 @@ async def list_all_hypotheses(
             })
 
         # Get total count
-        count_row = await _shard._db.fetch_one("SELECT COUNT(*) as cnt FROM arkham_ach.hypotheses")
+        count_row = await _shard._db.fetch_one(
+            "SELECT COUNT(*) as cnt FROM arkham_ach.hypotheses c "
+            "JOIN arkham_ach.matrices m ON m.id = c.matrix_id WHERE m.tenant_id = :tenant_id "
+            "AND (CAST(:project_id AS text) IS NULL OR m.project_id = :project_id)",
+            {"project_id": project_id, "tenant_id": _shard.get_tenant_id()},
+        )
         total = count_row["cnt"] if count_row else len(items)
 
         return {"items": items, "total": total}
@@ -675,6 +702,9 @@ async def remove_hypothesis(matrix_id: str, hypothesis_id: str):
     """Remove a hypothesis from a matrix."""
     if not _matrix_manager:
         raise HTTPException(status_code=503, detail="ACH service not initialized")
+
+    if not await _matrix_manager.get_matrix_async(matrix_id):
+        raise HTTPException(status_code=404, detail="Matrix not found")
 
     success = _matrix_manager.remove_hypothesis(matrix_id, hypothesis_id)
     if not success:
@@ -747,6 +777,9 @@ async def remove_evidence(matrix_id: str, evidence_id: str):
     """Remove evidence from a matrix."""
     if not _matrix_manager:
         raise HTTPException(status_code=503, detail="ACH service not initialized")
+
+    if not await _matrix_manager.get_matrix_async(matrix_id):
+        raise HTTPException(status_code=404, detail="Matrix not found")
 
     success = _matrix_manager.remove_evidence(matrix_id, evidence_id)
     if not success:
@@ -829,7 +862,7 @@ async def calculate_scores(matrix_id: str = Query(...)):
     if not _matrix_manager or not _scorer:
         raise HTTPException(status_code=503, detail="ACH service not initialized")
 
-    matrix = _matrix_manager.get_matrix(matrix_id)
+    matrix = await _matrix_manager.get_matrix_async(matrix_id)
     if not matrix:
         raise HTTPException(status_code=404, detail=f"Matrix not found: {matrix_id}")
 
@@ -876,7 +909,7 @@ async def devils_advocate(request: DevilsAdvocateRequest):
     if not _llm_service:
         raise HTTPException(status_code=503, detail="LLM service not available")
 
-    matrix = _matrix_manager.get_matrix(request.matrix_id)
+    matrix = await _matrix_manager.get_matrix_async(request.matrix_id)
     if not matrix:
         raise HTTPException(status_code=404, detail=f"Matrix not found: {request.matrix_id}")
 
@@ -959,7 +992,7 @@ async def export_matrix(
     if not _matrix_manager or not _exporter:
         raise HTTPException(status_code=503, detail="ACH service not initialized")
 
-    matrix = _matrix_manager.get_matrix(matrix_id)
+    matrix = await _matrix_manager.get_matrix_async(matrix_id)
     if not matrix:
         raise HTTPException(status_code=404, detail=f"Matrix not found: {matrix_id}")
 
@@ -1001,7 +1034,7 @@ async def get_diagnosticity(matrix_id: str):
     if not _matrix_manager or not _scorer:
         raise HTTPException(status_code=503, detail="ACH service not initialized")
 
-    matrix = _matrix_manager.get_matrix(matrix_id)
+    matrix = await _matrix_manager.get_matrix_async(matrix_id)
     if not matrix:
         raise HTTPException(status_code=404, detail=f"Matrix not found: {matrix_id}")
 
@@ -1015,7 +1048,7 @@ async def get_sensitivity(matrix_id: str):
     if not _matrix_manager or not _scorer:
         raise HTTPException(status_code=503, detail="ACH service not initialized")
 
-    matrix = _matrix_manager.get_matrix(matrix_id)
+    matrix = await _matrix_manager.get_matrix_async(matrix_id)
     if not matrix:
         raise HTTPException(status_code=404, detail=f"Matrix not found: {matrix_id}")
 
@@ -1029,7 +1062,7 @@ async def get_evidence_gaps(matrix_id: str):
     if not _matrix_manager or not _evidence_analyzer:
         raise HTTPException(status_code=503, detail="ACH service not initialized")
 
-    matrix = _matrix_manager.get_matrix(matrix_id)
+    matrix = await _matrix_manager.get_matrix_async(matrix_id)
     if not matrix:
         raise HTTPException(status_code=404, detail=f"Matrix not found: {matrix_id}")
 
@@ -1063,7 +1096,7 @@ async def suggest_hypotheses(request: SuggestHypothesesRequest):
 
     existing_hypotheses = []
     if request.matrix_id:
-        matrix = _matrix_manager.get_matrix(request.matrix_id)
+        matrix = await _matrix_manager.get_matrix_async(request.matrix_id)
         if matrix:
             existing_hypotheses = matrix.hypotheses
 
@@ -1103,7 +1136,7 @@ async def suggest_evidence(request: SuggestEvidenceRequest):
     if not _matrix_manager:
         raise HTTPException(status_code=503, detail="ACH service not initialized")
 
-    matrix = _matrix_manager.get_matrix(request.matrix_id)
+    matrix = await _matrix_manager.get_matrix_async(request.matrix_id)
     if not matrix:
         raise HTTPException(status_code=404, detail=f"Matrix not found: {request.matrix_id}")
 
@@ -1169,7 +1202,7 @@ async def suggest_ratings(request: SuggestRatingsRequest):
     if not _matrix_manager:
         raise HTTPException(status_code=503, detail="ACH service not initialized")
 
-    matrix = _matrix_manager.get_matrix(request.matrix_id)
+    matrix = await _matrix_manager.get_matrix_async(request.matrix_id)
     if not matrix:
         raise HTTPException(status_code=404, detail=f"Matrix not found: {request.matrix_id}")
 
@@ -1224,7 +1257,7 @@ async def get_analysis_insights(request: AnalysisInsightsRequest):
     if not _matrix_manager:
         raise HTTPException(status_code=503, detail="ACH service not initialized")
 
-    matrix = _matrix_manager.get_matrix(request.matrix_id)
+    matrix = await _matrix_manager.get_matrix_async(request.matrix_id)
     if not matrix:
         raise HTTPException(status_code=404, detail=f"Matrix not found: {request.matrix_id}")
 
@@ -1263,7 +1296,7 @@ async def suggest_milestones(request: SuggestMilestonesRequest):
     if not _matrix_manager:
         raise HTTPException(status_code=503, detail="ACH service not initialized")
 
-    matrix = _matrix_manager.get_matrix(request.matrix_id)
+    matrix = await _matrix_manager.get_matrix_async(request.matrix_id)
     if not matrix:
         raise HTTPException(status_code=404, detail=f"Matrix not found: {request.matrix_id}")
 
@@ -1312,7 +1345,7 @@ async def devils_advocate_full(request: DevilsAdvocateRequest):
     if not _matrix_manager:
         raise HTTPException(status_code=503, detail="ACH service not initialized")
 
-    matrix = _matrix_manager.get_matrix(request.matrix_id)
+    matrix = await _matrix_manager.get_matrix_async(request.matrix_id)
     if not matrix:
         raise HTTPException(status_code=404, detail=f"Matrix not found: {request.matrix_id}")
 
@@ -1360,7 +1393,7 @@ async def extract_evidence_from_document(request: ExtractEvidenceRequest):
     if not _matrix_manager:
         raise HTTPException(status_code=503, detail="ACH service not initialized")
 
-    matrix = _matrix_manager.get_matrix(request.matrix_id)
+    matrix = await _matrix_manager.get_matrix_async(request.matrix_id)
     if not matrix:
         raise HTTPException(status_code=404, detail=f"Matrix not found: {request.matrix_id}")
 
@@ -1422,7 +1455,7 @@ async def search_corpus_for_evidence(request: CorpusSearchRequest):
     if not _matrix_manager:
         raise HTTPException(status_code=503, detail="ACH service not initialized")
 
-    matrix = _matrix_manager.get_matrix(request.matrix_id)
+    matrix = await _matrix_manager.get_matrix_async(request.matrix_id)
     if not matrix:
         raise HTTPException(status_code=404, detail=f"Matrix not found: {request.matrix_id}")
 
@@ -1494,7 +1527,7 @@ async def search_corpus_all_hypotheses(
     if not _matrix_manager:
         raise HTTPException(status_code=503, detail="ACH service not initialized")
 
-    matrix = _matrix_manager.get_matrix(matrix_id)
+    matrix = await _matrix_manager.get_matrix_async(matrix_id)
     if not matrix:
         raise HTTPException(status_code=404, detail=f"Matrix not found: {matrix_id}")
 
@@ -1544,7 +1577,7 @@ async def accept_corpus_evidence(request: AcceptCorpusEvidenceRequest):
     if not _matrix_manager:
         raise HTTPException(status_code=503, detail="ACH service not initialized")
 
-    matrix = _matrix_manager.get_matrix(request.matrix_id)
+    matrix = await _matrix_manager.get_matrix_async(request.matrix_id)
     if not matrix:
         raise HTTPException(status_code=404, detail=f"Matrix not found: {request.matrix_id}")
 
@@ -1623,7 +1656,7 @@ async def run_premortem(request: RunPremortemRequest):
     if not _matrix_manager or not _shard:
         raise HTTPException(status_code=503, detail="ACH service not initialized")
 
-    matrix = _matrix_manager.get_matrix(request.matrix_id)
+    matrix = await _matrix_manager.get_matrix_async(request.matrix_id)
     if not matrix:
         raise HTTPException(status_code=404, detail=f"Matrix not found: {request.matrix_id}")
 
@@ -1843,7 +1876,7 @@ async def generate_scenario_tree(request: GenerateScenarioTreeRequest):
     if not _matrix_manager or not _shard:
         raise HTTPException(status_code=503, detail="ACH service not initialized")
 
-    matrix = _matrix_manager.get_matrix(request.matrix_id)
+    matrix = await _matrix_manager.get_matrix_async(request.matrix_id)
     if not matrix:
         raise HTTPException(status_code=404, detail=f"Matrix not found: {request.matrix_id}")
 
@@ -1946,7 +1979,7 @@ async def add_scenario_branch(request: AddScenarioBranchRequest):
     if not parent_node:
         raise HTTPException(status_code=404, detail=f"Parent node not found: {request.parent_node_id}")
 
-    matrix = _matrix_manager.get_matrix(tree.matrix_id)
+    matrix = await _matrix_manager.get_matrix_async(tree.matrix_id)
     if not matrix:
         raise HTTPException(status_code=404, detail=f"Matrix not found: {tree.matrix_id}")
 
