@@ -2,6 +2,7 @@
 const assert = require('node:assert/strict');
 const { chromium } = require('playwright-core');
 const net = require('node:net');
+const http = require('node:http');
 
 const address = process.argv[2];
 assert.ok(net.isIPv4(address), 'Pass the disposable Docker application IPv4 address');
@@ -160,12 +161,17 @@ async function exercise(browser) {
 async function main() {
   const options = process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' };
   const browser = await chromium.launch({ ...options, headless: true });
-  const server = net.createServer(client => {
-    const upstream = net.connect(8100, address);
-    client.on('error', () => upstream.destroy());
-    client.on('close', () => upstream.destroy());
-    upstream.on('error', () => client.destroy());
-    client.pipe(upstream).pipe(client);
+  const server = http.createServer((req, res) => {
+    const upstream = http.request({
+      host: address, port: 8100, method: req.method, path: req.url,
+      headers: { ...req.headers, connection: 'close' }, agent: false,
+    }, response => {
+      res.writeHead(response.statusCode, { ...response.headers, connection: 'close' });
+      response.pipe(res);
+    });
+    upstream.on('error', () => res.destroy());
+    res.on('close', () => upstream.destroy());
+    req.pipe(upstream);
   });
   try {
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
