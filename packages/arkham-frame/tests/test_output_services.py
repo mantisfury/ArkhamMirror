@@ -519,6 +519,20 @@ class TestNotificationService:
         yield service
         service.clear_history()
 
+    @pytest.fixture
+    def webhook_client(self, monkeypatch):
+        # The webhook transport is an optional dependency. Stub only the
+        # network client's boundary, including on installations without it.
+        import arkham_frame.services.notifications as notifications
+        monkeypatch.setattr(notifications, "aiohttp", MagicMock(), raising=False)
+        monkeypatch.setattr(notifications, "AIOHTTP_AVAILABLE", True)
+
+    def test_missing_webhook_dependency_is_reported(self, monkeypatch):
+        import arkham_frame.services.notifications as notifications
+        monkeypatch.setattr(notifications, "AIOHTTP_AVAILABLE", False)
+        with pytest.raises(notifications.ConfigurationError, match="aiohttp"):
+            notifications.NotificationService().configure_webhook("demo", "https://example.com")
+
     @pytest.mark.asyncio
     async def test_default_log_channel(self, notification_service):
         """Test that log channel is available by default."""
@@ -569,7 +583,7 @@ class TestNotificationService:
             assert notification.status.value == "sent"
 
     @pytest.mark.asyncio
-    async def test_configure_webhook_channel(self, notification_service):
+    async def test_configure_webhook_channel(self, notification_service, webhook_client):
         """Test configuring a webhook channel."""
         notification_service.configure_webhook(
             name="test_webhook",
@@ -582,7 +596,7 @@ class TestNotificationService:
         assert "test_webhook" in channels
 
     @pytest.mark.asyncio
-    async def test_send_webhook_notification_mock(self, notification_service):
+    async def test_send_webhook_notification_mock(self, notification_service, webhook_client):
         """Test sending webhook notification with mocked HTTP client."""
         from arkham_frame.services.notifications import NotificationType
 
@@ -688,7 +702,7 @@ class TestNotificationService:
             )
 
     @pytest.mark.asyncio
-    async def test_remove_channel(self, notification_service):
+    async def test_remove_channel(self, notification_service, webhook_client):
         """Test removing a notification channel."""
         # Configure a channel
         notification_service.configure_webhook(
@@ -813,6 +827,12 @@ class TestSchedulerService:
 
         scheduler_service.register_job("cron_job", cron_func)
 
+        from arkham_frame.services.scheduler import APSCHEDULER_AVAILABLE, InvalidScheduleError
+        if not APSCHEDULER_AVAILABLE:
+            with pytest.raises(InvalidScheduleError, match="APScheduler"):
+                scheduler_service.schedule_cron(name="Cron Job", func_name="cron_job", minute="*")
+            assert not scheduler_service.list_jobs()
+            return
         # Schedule to run every minute (won't actually run in test)
         job = scheduler_service.schedule_cron(
             name="Cron Job",

@@ -120,14 +120,19 @@ class BasicScheduler:
     async def start(self):
         """Start the scheduler."""
         self._running = True
+        for job_id, job in self._jobs.items():
+            if not job["paused"]:
+                self.resume_job(job_id)
         logger.info("Basic scheduler started")
 
     async def stop(self):
         """Stop the scheduler."""
         self._running = False
-        for task in self._tasks.values():
-            task.cancel()
+        tasks = list(self._tasks.values())
         self._tasks.clear()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         logger.info("Basic scheduler stopped")
 
     def add_job(
@@ -137,7 +142,7 @@ class BasicScheduler:
         **kwargs,
     ) -> str:
         """Add a job to the scheduler."""
-        job_id = str(uuid.uuid4())[:8]
+        job_id = kwargs.pop("id", None) or uuid.uuid4().hex
 
         job_data = {
             "id": job_id,
@@ -148,24 +153,13 @@ class BasicScheduler:
         }
 
         if trigger == "interval":
-            seconds = kwargs.get("seconds", 60)
-            job_data["interval"] = seconds
-            job_data["next_run"] = datetime.utcnow() + timedelta(seconds=seconds)
-
-            # Create task
-            task = asyncio.create_task(self._run_interval_job(job_id, func, seconds))
-            self._tasks[job_id] = task
-
+            job_data["interval"] = kwargs.get("seconds", 60)
         elif trigger == "date":
-            run_date = kwargs.get("run_date")
-            if run_date:
-                job_data["next_run"] = run_date
-                delay = (run_date - datetime.utcnow()).total_seconds()
-                if delay > 0:
-                    task = asyncio.create_task(self._run_date_job(job_id, func, delay))
-                    self._tasks[job_id] = task
-
+            job_data["next_run"] = kwargs["run_date"]
+        else:
+            raise InvalidScheduleError("Unsupported trigger")
         self._jobs[job_id] = job_data
+        self.resume_job(job_id)
         return job_id
 
     async def _run_interval_job(
@@ -227,19 +221,28 @@ class BasicScheduler:
         return list(self._jobs.values())
 
     def pause_job(self, job_id: str):
-        """Pause a job."""
-        if job_id in self._tasks:
-            self._tasks[job_id].cancel()
+        """Pause a job without discarding its trigger."""
+        if job_id in self._jobs:
+            self._jobs[job_id]["paused"] = True
+        task = self._tasks.pop(job_id, None)
+        if task:
+            task.cancel()
 
     def resume_job(self, job_id: str):
-        """Resume a paused job."""
-        if job_id in self._jobs:
-            job = self._jobs[job_id]
-            if job["trigger"] == "interval":
-                task = asyncio.create_task(
-                    self._run_interval_job(job_id, job["func"], job["interval"])
-                )
-                self._tasks[job_id] = task
+        """Start at most one task for each scheduled job."""
+        job = self._jobs.get(job_id)
+        if not job:
+            return
+        job["paused"] = False
+        if not self._running or job_id in self._tasks:
+            return
+        if job["trigger"] == "interval":
+            job["next_run"] = datetime.utcnow() + timedelta(seconds=job["interval"])
+            runner = self._run_interval_job(job_id, job["func"], job["interval"])
+        else:
+            delay = max(0, (job["next_run"] - datetime.utcnow()).total_seconds())
+            runner = self._run_date_job(job_id, job["func"], delay)
+        self._tasks[job_id] = asyncio.create_task(runner)
 
 
 # ============================================
@@ -367,7 +370,7 @@ class SchedulerService:
         if func_name not in self._job_funcs:
             raise InvalidScheduleError(f"Function not registered: {func_name}")
 
-        job_id = f"job-{len(self._jobs) + 1:04d}"
+        job_id = f"job-{uuid.uuid4().hex}"
 
         trigger_config = {}
         if cron_expression:
@@ -413,9 +416,7 @@ class SchedulerService:
                 name=name,
             )
         else:
-            # Basic scheduler doesn't support cron, use interval as fallback
-            logger.warning("Cron triggers require APScheduler, using hourly interval instead")
-            self._scheduler.add_job(func, "interval", seconds=3600)
+            raise InvalidScheduleError("Cron triggers require APScheduler")
 
         self._jobs[job_id] = job
         logger.info(f"Scheduled cron job: {name} ({job_id})")
@@ -468,7 +469,7 @@ class SchedulerService:
         if total_seconds <= 0:
             raise InvalidScheduleError("Interval must be positive")
 
-        job_id = f"job-{len(self._jobs) + 1:04d}"
+        job_id = f"job-{uuid.uuid4().hex}"
 
         trigger_config = {
             "weeks": weeks,
@@ -513,7 +514,9 @@ class SchedulerService:
                 name=name,
             )
         else:
-            self._scheduler.add_job(func, "interval", seconds=total_seconds)
+            if start_date or end_date:
+                raise InvalidScheduleError("Interval date bounds require APScheduler")
+            self._scheduler.add_job(wrapped_func, "interval", id=job_id, seconds=total_seconds)
 
         self._jobs[job_id] = job
         logger.info(f"Scheduled interval job: {name} ({job_id}) every {total_seconds}s")
@@ -545,7 +548,7 @@ class SchedulerService:
         if run_date <= datetime.utcnow():
             raise InvalidScheduleError("Run date must be in the future")
 
-        job_id = f"job-{len(self._jobs) + 1:04d}"
+        job_id = f"job-{uuid.uuid4().hex}"
 
         trigger_config = {
             "run_date": run_date.isoformat(),
@@ -574,7 +577,7 @@ class SchedulerService:
                 name=name,
             )
         else:
-            self._scheduler.add_job(func, "date", run_date=run_date)
+            self._scheduler.add_job(wrapped_func, "date", id=job_id, run_date=run_date)
 
         self._jobs[job_id] = job
         logger.info(f"Scheduled one-time job: {name} ({job_id}) at {run_date}")
@@ -610,7 +613,7 @@ class SchedulerService:
                     result.result = func()
 
                 result.status = JobStatus.COMPLETED
-                job.status = JobStatus.PENDING
+                job.status = JobStatus.COMPLETED if job.trigger_type == TriggerType.DATE else JobStatus.PENDING
                 job.run_count += 1
 
             except Exception as e:
@@ -621,6 +624,11 @@ class SchedulerService:
                 logger.error(f"Job {job_id} failed: {e}")
 
             finally:
+                if job.trigger_type == TriggerType.DATE:
+                    job.next_run = None
+                elif not APSCHEDULER_AVAILABLE:
+                    trigger = job.trigger_config
+                    job.next_run = datetime.utcnow() + timedelta(**trigger)
                 result.finished_at = datetime.utcnow()
                 result.execution_time_ms = (
                     result.finished_at - result.started_at
@@ -679,10 +687,11 @@ class SchedulerService:
         if not job:
             return False
 
-        if APSCHEDULER_AVAILABLE:
-            self._scheduler.pause_job(job_id)
-        else:
-            self._scheduler.pause_job(job_id)
+        if job.status == JobStatus.RUNNING or (
+            job.trigger_type == TriggerType.DATE and job.next_run is None
+        ):
+            return False
+        self._scheduler.pause_job(job_id)
 
         job.status = JobStatus.PAUSED
         logger.info(f"Paused job: {job_id}")
@@ -702,10 +711,7 @@ class SchedulerService:
         if not job or job.status != JobStatus.PAUSED:
             return False
 
-        if APSCHEDULER_AVAILABLE:
-            self._scheduler.resume_job(job_id)
-        else:
-            self._scheduler.resume_job(job_id)
+        self._scheduler.resume_job(job_id)
 
         job.status = JobStatus.PENDING
         logger.info(f"Resumed job: {job_id}")
