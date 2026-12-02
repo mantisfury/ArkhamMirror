@@ -27,7 +27,7 @@ BASE = "/api/letters"
 @pytest.fixture
 def api():
     tenant = SimpleNamespace(id=uuid4(), is_active=True)
-    user = SimpleNamespace(id=uuid4(), tenant_id=tenant.id, role="analyst", is_active=True)
+    user = SimpleNamespace(id=uuid4(), tenant_id=tenant.id, role="analyst", is_active=True, session_revision=0)
     user_db = AsyncMock()
     user_db.get.return_value = user
     session = AsyncMock()

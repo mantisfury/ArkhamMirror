@@ -1,14 +1,8 @@
 // Use only with a fresh, local, disposable installation. Activation is permanent.
 const assert = require('node:assert/strict');
 const { chromium } = require('playwright-core');
-const net = require('node:net');
-const http = require('node:http');
+const dockerProxy = require('./docker_proxy.cjs');
 
-const address = process.argv[2];
-assert.ok(net.isIPv4(address), 'Pass the disposable Docker application IPv4 address');
-const [a, b] = address.split('.').map(Number);
-assert.ok(a === 10 || a === 127 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168),
-  'The test must use a private Docker address');
 let origin;
 const password = process.env.ARKHAM_TEST_PASSWORD;
 assert.ok(password, 'The disposable account password is required');
@@ -161,18 +155,7 @@ async function exercise(browser) {
 async function main() {
   const options = process.env.CHROME_PATH ? { executablePath: process.env.CHROME_PATH } : { channel: 'chrome' };
   const browser = await chromium.launch({ ...options, headless: true });
-  const server = http.createServer((req, res) => {
-    const upstream = http.request({
-      host: address, port: 8100, method: req.method, path: req.url,
-      headers: { ...req.headers, connection: 'close' }, agent: false,
-    }, response => {
-      res.writeHead(response.statusCode, { ...response.headers, connection: 'close' });
-      response.pipe(res);
-    });
-    upstream.on('error', () => res.destroy());
-    res.on('close', () => upstream.destroy());
-    req.pipe(upstream);
-  });
+  const server = dockerProxy(process.argv[2]);
   try {
     await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
     origin = `http://127.0.0.1:${server.address().port}`;

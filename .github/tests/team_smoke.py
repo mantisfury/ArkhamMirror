@@ -1,4 +1,6 @@
 """Use only on the disposable internal network created by upgrade_casework.sh."""
+from concurrent.futures import ThreadPoolExecutor
+import json
 import os
 import sys
 
@@ -79,6 +81,47 @@ def verify(client):
     print("Installed team permission checks, account changes and restart passed.")
 
 
+def seed_legacy(client):
+    owner = login(client, "case-upgrade")
+    for name, role in (("west", "analyst"), ("east", "analyst"), ("reader", "viewer")):
+        call(client, "POST", "auth/tenant/users", headers=owner, json={
+            "email": f"{name}@example.org", "password": os.environ["ARKHAM_TEST_PASSWORD"], "role": role
+        })
+
+
+def verify_upgrade(client):
+    project = json.loads(os.environ["UPGRADE_STATE"])["project"]
+    owner = login(client, "case-upgrade")
+    previous = login(client, "reader")
+    assert not call(client, "GET", "team/status", headers=previous)["enabled"]
+    assert call(client, "POST", "team/enable", headers=owner, json={"confirm": True})["enabled"]
+    call(client, "GET", "team/status", 401, headers=previous)
+
+    accounts = {k: login(client, k) for k in ("west", "east", "reader")}
+    ids = {k: call(client, "GET", "auth/me", headers=h)["id"] for k, h in accounts.items()}
+    for name in ("west", "east"):
+        call(client, "POST", f"team/assignments/{ids[name]}/{project}", headers=owner)
+    pair = f"{ids['west']}/{ids['reader']}"
+    call(client, "POST", f"team/supervisors/{pair}", headers=owner)
+    call(client, "POST", f"team/delegations/{pair}/{project}", headers=accounts["west"])
+    path = f"team/projects/{project}/"
+
+    def write(i):
+        author = accounts["west" if i % 2 else "east"]
+        return call(client, "POST", path + "notes", 201, headers=author, json={"body": f"Entry {i}"})["id"]
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        written = set(workers.map(write, range(8)))
+    assert len(written) == 8
+    seen = call(client, "GET", path + "notes", headers=accounts["reader"])
+    assert written == {item["id"] for item in seen["items"]}
+    assert call(client, "GET", path + "documents", headers=accounts["reader"])["total"] == 2
+    call(client, "DELETE", f"team/assignments/{ids['west']}/{project}", headers=owner)
+    assert call(client, "GET", "team/projects", headers=accounts["reader"])["items"] == []
+    assert call(client, "GET", path + "notes", headers=accounts["east"])["total"] == 8
+    print("Pre-existing accounts shared a recovered case, wrote concurrently and revoked access.")
+
+
 if __name__ == "__main__":
     with httpx.Client(base_url="http://127.0.0.1:8100/api/", timeout=45) as client:
-        {"seed": seed, "verify": verify}[sys.argv[1]](client)
+        {"seed": seed, "verify": verify, "legacy": seed_legacy, "upgrade": verify_upgrade}[sys.argv[1]](client)

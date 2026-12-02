@@ -75,6 +75,8 @@ export ARKHAM_TEST_SETUP_TOKEN
 UPGRADE_STATE=$(phase seed)
 export UPGRADE_STATE
 unset ARKHAM_TEST_SETUP_TOKEN
+export ARKHAM_TEST_PASSWORD="$ARKHAM_TEST_OWNER_PASSWORD"
+docker exec -i -e ARKHAM_TEST_PASSWORD "$app" python - legacy < .github/tests/team_smoke.py
 docker stop "$app" >/dev/null
 docker rm -v "$app" >/dev/null
 
@@ -99,3 +101,4 @@ node .github/tests/browser/upgrade_casework.cjs "$ip"
 docker restart "$app" >/dev/null
 healthy "$app"
 phase restart
+docker exec -i -e ARKHAM_TEST_PASSWORD -e UPGRADE_STATE "$app" python - upgrade < .github/tests/team_smoke.py
