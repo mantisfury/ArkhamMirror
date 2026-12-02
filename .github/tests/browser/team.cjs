@@ -170,6 +170,15 @@ async function exercise(browser) {
   await button(assignment('Case A'), 'Revoke').click();
   await button(assignment('Case A'), 'Confirm revoke').click();
   await assignment('Case A').waitFor({ state: 'detached' });
+  // Finish the administrator's session while it is active. Waiting for the
+  // viewer poll first can race an activity ping against a successful logout.
+  const [closed] = await Promise.all([
+    admin.waitForResponse(r => new URL(r.url()).pathname === '/api/auth/jwt/logout'),
+    button(admin, 'Sign out').click(),
+  ]);
+  assert.equal(closed.status(), 204);
+  await button(admin, 'Sign In').waitFor();
+
   await viewer.bringToFront();
   await viewer.getByText('No active projects available.', { exact: false }).waitFor({ timeout: 45000 });
   const remaining = await viewer.locator('body').textContent();
@@ -190,13 +199,6 @@ async function exercise(browser) {
   assert.ok(changed.ok(), 'Password update failed');
   await button(viewer, 'Sign In').waitFor();
   await viewer.getByText('Password updated.', { exact: false }).waitFor();
-  await admin.bringToFront();
-  const [closed] = await Promise.all([
-    admin.waitForResponse(r => new URL(r.url()).pathname === '/api/auth/jwt/logout'),
-    button(admin, 'Sign out').click(),
-  ]);
-  assert.equal(closed.status(), 204);
-  await button(admin, 'Sign In').waitFor();
   assert.deepEqual(errors, []);
   console.log('Owner activation, assignment, delegation, upload, note editing, read-only search, revocation, activity, idle lock, sign-out and password update passed.');
 }
