@@ -162,7 +162,7 @@ class TestShardShutdown:
         """Create mock Frame."""
         frame = MagicMock()
         frame.config = MagicMock()
-        frame.config.get = MagicMock(return_value=None)
+        frame.config.get = MagicMock(side_effect=lambda key, default=None: default)
         frame.get_service = MagicMock()
         return frame
 
@@ -375,7 +375,7 @@ class TestExtractorIntegration:
         """Create mock Frame."""
         frame = MagicMock()
         frame.config = MagicMock()
-        frame.config.get = MagicMock(return_value=None)
+        frame.config.get = MagicMock(side_effect=lambda key, default=None: default)
         frame.get_service = MagicMock(return_value=None)
         return frame
 
@@ -416,7 +416,7 @@ class TestEntityLinkerIntegration:
         """Create mock Frame with database."""
         frame = MagicMock()
         frame.config = MagicMock()
-        frame.config.get = MagicMock(return_value=None)
+        frame.config.get = MagicMock(side_effect=lambda key, default=None: default)
         frame.get_service = MagicMock()
         return frame
 
