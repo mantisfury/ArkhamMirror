@@ -15,7 +15,7 @@
 
 </div>
 
-**Recommended deployment.** Use the default Docker installation for one investigator on a trusted machine. Shared and internet-facing deployments remain experimental. Existing accounts retain their data, with access restrictions for older features. [Known limitations and test results](docs/known-limitations.md) · [Upgrade instructions](STARTUP.md#upgrading-existing-docker-installations)
+**Recommended deployment.** Use the default Docker installation for one investigator on a trusted machine. Remote connections are unsafe and unsupported. The standard setup blocks outbound provider connections. Existing accounts retain their data, with access restrictions for older features. [Known limitations and test results](docs/known-limitations.md) · [Upgrade instructions](STARTUP.md#upgrading-existing-docker-installations)
 
 <details>
 <summary><strong>Screenshots</strong> (click to expand)</summary>
@@ -348,338 +348,32 @@ For the permissions, export changes and recovery procedure in the document secur
 
 ## Quick Start
 
-### Prerequisites
+Use Docker Engine 28 or newer with Linux containers, Docker Compose v2 and Python 3.10 or newer on the same trusted computer. For a fresh installation, run these commands in the repository.
 
-- Python 3.10+
-- Node.js 22+ (for local UI development only)
-- PostgreSQL 15+ with pgvector extension
-
-### Installation
-
-```bash
-# Clone the repository
-git clone https://github.com/mantisfury/ArkhamMirror.git
-cd ArkhamMirror
-
-# Install the Frame
-cd packages/arkham-frame
-pip install -e .
-
-# Install all shards (or select specific ones)
-for dir in ../arkham-shard-*/; do
-  pip install -e "$dir"
-done
-
-# Install spaCy model
-python -m spacy download en_core_web_sm
-
-# Install UI dependencies
-cd ../arkham-shard-shell
-npm install
+```sh
+python scripts/configure_local.py
+python scripts/local.py build
+python scripts/local.py up
+docker exec shattered-app python -m arkham_frame.auth.bootstrap
 ```
 
-### Configuration
+Open [ArkhamMirror](http://127.0.0.1:8100) on that computer. Enter the one-time setup token and choose your owner password. Run `python scripts/local.py status` to check the running configuration. Use `python scripts/local.py stop` to stop without removing data.
 
-Create a `.env` file or set environment variables:
-
-```bash
-# Required - PostgreSQL with pgvector extension
-DATABASE_URL=postgresql://user:pass@localhost:5432/shattered
-
-# Optional - LLM Integration (OpenAI-compatible endpoint)
-LLM_ENDPOINT=http://localhost:1234/v1
-LLM_API_KEY=your-api-key
-
-# Optional - Embedding Model (default: all-MiniLM-L6-v2)
-EMBED_MODEL=all-MiniLM-L6-v2
-
-# Optional - Vision LLM for OCR
-VLM_ENDPOINT=http://localhost:1234/v1
-
-# Optional - Auth (required for production)
-AUTH_SECRET_KEY=generate-with-openssl-rand-hex-32
-```
-
-### Running
-
-```bash
-# Terminal 1: Start the Frame API (auto-discovers installed shards)
-python -m uvicorn arkham_frame.main:app --host 127.0.0.1 --port 8100
-
-# Terminal 2 (optional): Start the UI for development
-cd packages/arkham-shard-shell
-npm run dev
-
-# Workers start automatically with the Frame
-# Background jobs use PostgreSQL SKIP LOCKED pattern
-```
-
-### Access Points
-
-| Interface | URL |
-|-----------|-----|
-| **Web UI** | http://localhost:8100 (served by Frame) |
-| **API Documentation** | http://localhost:8100/docs |
-| **OpenAPI Spec** | http://localhost:8100/openapi.json |
-| **Health Check** | http://localhost:8100/api/health |
-
-### Docker Deployment (Recommended)
-
-```bash
-# On a fresh installation, copy the environment template
-cp .env.example .env
-
-# Generate a secure auth key
-python -c "import secrets; print('AUTH_SECRET_KEY=' + secrets.token_urlsafe(32))"
-# Add the output to your .env file
-
-# Start and obtain the first owner token
-docker compose up -d --build --wait
-docker compose exec app python -m arkham_frame.auth.bootstrap
-
-# Access the application
-open http://localhost:8100
-```
-
-Docker publishes the app on 127.0.0.1 and keeps the database inside the Compose network. Open http://localhost:8100, enter the locally issued setup token, and create your owner account. Existing installations follow the [upgrade and backup instructions](STARTUP.md#upgrading-existing-docker-installations).
-
-**Upgrading saved templates:** Back up PostgreSQL before upgrading. Templates and
-versions without a recorded organization stay in the database and are hidden until
-the operator confirms ownership. See [recovering saved templates](packages/arkham-shard-templates/README.md#recover-templates-after-upgrading).
-Scripts that use the Templates API must send an existing user's bearer token.
-
-The Docker setup includes:
-- PostgreSQL 15 with pgvector extension pre-installed
-- All shards and the UI bundled in a single container
-- Automatic database migrations on startup
-- No external dependencies (Redis, Qdrant not required)
-
-**First-time Setup**: When you first access the application, you'll be prompted to create an admin account. This sets up your tenant and initial credentials.
-
----
+**Already have case files?** Follow the [upgrade and backup instructions](STARTUP.md#upgrading-existing-docker-installations) first. Keep your existing database password, configuration and volumes. [Review template ownership](packages/arkham-shard-templates/README.md#recover-templates-after-upgrading) if saved templates are missing.
 
 ## Authentication & Security
 
-SHATTERED includes built-in authentication and multi-tenant support.
+This revision supports one investigator on one trusted computer. The installation owner has the full workspace in the original single organization. Existing additional accounts retain only their [limited organization features](docs/known-limitations.md#existing-accounts-and-case-files). Project selection in a tab is a view preference. It does not restrict account access.
 
-### Initial Setup
+After upgrading, sign in again. The app locks after 15 minutes of inactivity and sessions expire after one hour by default. Save edits before leaving the computer. [Security and reporting](SECURITY.md)
 
-1. **Start the application** using Docker or manual installation
-2. **Navigate to the app** - you'll be redirected to the setup wizard
-3. **Create your tenant** - enter organization name and admin credentials
-4. **Log in** with your new admin account
+## Local operation
 
-### User Roles
+Remote access, LAN hosting, reverse proxies and tunnels are unsafe and unsupported. The web port is fixed to IPv4 loopback. The app and database run on private internal networks. A separate offline worker processes supported files without a case volume or credentials. Keep the host, Docker and browser updated.
 
-| Role | Capabilities |
-|------|--------------|
-| **Admin** | Full access: user management, settings, audit logs |
-| **Analyst** | Read/write access to all analysis features |
-| **Viewer** | Read-only access to documents and analyses |
+The build needs internet access. The default running app has no outbound route. Keyword search, English Tesseract OCR and the bundled map work locally. Cloud AI, model downloads and even a model server on the host require explicit outbound access. See the [network choices](docs/local-network.md) and [offline guide](docs/airgap_deployment.md) before changing that setting.
 
-### Environment Variables
-
-Add these to your `.env` file:
-
-```env
-# REQUIRED: Generate with: python -c "import secrets; print(secrets.token_urlsafe(32))"
-AUTH_SECRET_KEY=your-secure-random-key
-
-# Optional: JWT token lifetime (default: 3600 seconds = 1 hour)
-JWT_LIFETIME_SECONDS=3600
-
-# Optional: Rate limiting
-RATE_LIMIT_DEFAULT=100/minute
-RATE_LIMIT_UPLOAD=20/minute
-RATE_LIMIT_AUTH=10/minute
-
-# Optional: CORS origins (comma-separated, defaults to localhost)
-CORS_ORIGINS=https://your-domain.com
-```
-
-### Managing Users
-
-Admins can manage users at **Settings → Users**:
-- Create new users with email, password, and role
-- Edit user roles and display names
-- Deactivate/reactivate accounts
-- View user activity
-
-### Audit Logging
-
-All security-relevant actions are logged:
-- User creation, updates, deletion
-- Role changes
-- Login attempts (coming soon)
-
-View the audit log at **Settings → Audit Log** (admin only).
-
----
-
-## Production Deployment
-
-The Traefik configuration below is retained for development. Shared or internet-facing hosting is outside the qualified deployment scope of this revision.
-
-### Prerequisites
-
-1. A domain name pointing to your server
-2. Ports 80 and 443 open for Let's Encrypt verification
-3. Docker Engine 28+ and Docker Compose 2.24.4+ for the supplied HTTPS overlay
-
-### Setup
-
-```bash
-# 1. Configure a fresh environment (upgrades use the existing .env)
-cp .env.example .env
-
-# Edit .env and set:
-# - AUTH_SECRET_KEY (generate a secure key)
-# - DOMAIN=your-domain.com
-# - ACME_EMAIL=admin@your-domain.com
-
-# 2. Create certificate storage
-mkdir -p traefik
-touch traefik/acme.json
-chmod 600 traefik/acme.json
-
-# 3. Start with HTTPS
-docker compose -f docker-compose.yml -f docker-compose.traefik.yml up -d
-```
-
-The overlay publishes ports 80 and 443. The application and PostgreSQL stay on the Docker network. Traefik reads its startup settings from the overlay and its TLS and security-header settings from `traefik/dynamic/security.yml`.
-
-If you customized the older `traefik/traefik.yml`, transfer your static settings
-to the Compose overlay before upgrading. Keep your existing `traefik/acme.json`.
-
-### What Traefik Provides
-
-- **Automatic HTTPS** via Let's Encrypt (auto-renewing)
-- **HTTP → HTTPS redirect** for all traffic
-- **Security headers** (HSTS, CSP, X-Frame-Options)
-- **Modern TLS** (TLS 1.2+ only, strong ciphers)
-
-### Verify Deployment
-
-```bash
-# Check HTTPS is working
-curl -I https://your-domain.com
-
-# Check HTTP redirects
-curl -I http://your-domain.com
-# Should return 301 redirect to HTTPS
-
-# Check security headers
-curl -I https://your-domain.com | grep -i "strict-transport"
-```
-
-### Traefik Dashboard (Optional)
-
-Set both dashboard variables to publish the dashboard. With either setting absent, the proxy publishes only the application.
-
-```bash
-# Generate password hash
-htpasswd -nB admin
-
-# Add to .env
-TRAEFIK_DASHBOARD=true
-TRAEFIK_DASHBOARD_AUTH='admin:$2y$...'  # paste the complete htpasswd output in single quotes
-
-# Point the dashboard hostname at the same server, then recreate the proxy.
-docker compose -f docker-compose.yml -f docker-compose.traefik.yml up -d traefik
-# Access at https://traefik.your-domain.com/dashboard/
-```
-
----
-
-## Air-Gap Deployment
-
-SHATTERED is **100% air-gap capable** when configured correctly. Deploy in isolated networks with no internet access.
-
-### Requirements
-
-- PostgreSQL 15+ with pgvector extension
-- Local LLM server (LM Studio, Ollama, or vLLM)
-- Pre-cached embedding models
-
-### Setup Steps
-
-#### 1. Pre-cache Embedding Models
-
-On a **connected machine**:
-
-```bash
-# Start the application
-docker compose up -d
-
-# Navigate to Settings → ML Models
-# Download desired embedding models using the UI
-
-# Models are cached in: ~/.cache/huggingface/hub
-```
-
-Copy the cache directory to your air-gapped system.
-
-#### 2. Configure Environment
-
-```bash
-# .env for air-gapped deployment
-DATABASE_URL=postgresql://user:pass@localhost:5432/shattered
-
-# Enable offline mode (prevents model download attempts)
-ARKHAM_OFFLINE_MODE=true
-
-# Custom model cache location (if different from default)
-ARKHAM_MODEL_CACHE=/path/to/huggingface/hub
-
-# Local LLM endpoint
-LLM_ENDPOINT=http://localhost:1234/v1
-
-# Vision LLM for OCR (optional)
-VLM_ENDPOINT=http://localhost:1234/v1
-```
-
-#### 3. Local LLM Options
-
-| Server | Default Endpoint | Notes |
-|--------|-----------------|-------|
-| LM Studio | `http://localhost:1234/v1` | GUI-based, easy setup |
-| Ollama | `http://localhost:11434/v1` | CLI-based, many models |
-| vLLM | `http://localhost:8000/v1` | High-performance serving |
-
-#### 4. Feature Availability
-
-| Feature | Air-Gap Status | Notes |
-|---------|----------------|-------|
-| Document Processing | Full | PDF, DOCX, images, etc. |
-| OCR | Full | Tesseract works offline with bundled English language data |
-| Vision LLM OCR | Full | Requires local VLM (e.g., Qwen-VL) |
-| Embeddings | Full | Pre-cache models first |
-| Semantic Search | Full | pgvector is fully local |
-| Entity Extraction | Full | spaCy models are local |
-| LLM Analysis | Full | Requires local LLM server |
-| **Geo View** | **Limited** | Requires internet for map tiles* |
-
-*The **Geo View** tab in the Graph page fetches map tiles from OpenStreetMap. For full air-gap operation:
-- Avoid using the Geo View tab (all other graph views work offline)
-- For advanced users: set up a local tile server with offline OpenStreetMap data
-
-### Air-Gap Verification
-
-After deployment, verify no external connections:
-
-```bash
-# Monitor network traffic (Linux)
-ss -tuln | grep ESTAB
-
-# Or use netstat
-netstat -an | grep ESTABLISHED
-
-# The only connections should be to:
-# - localhost (PostgreSQL, LLM server)
-# - Your local network (if applicable)
-```
-
----
+Manual source setups are for development with disposable data. See the [startup guide](STARTUP.md#manual-setup-development).
 
 ## Use Cases
 

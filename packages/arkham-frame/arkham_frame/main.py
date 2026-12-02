@@ -177,6 +177,8 @@ def get_cors_origins() -> list[str]:
     ]
 
 
+SERVE_SHELL = os.environ.get("ARKHAM_SERVE_SHELL", "false").lower() == "true"
+
 # Create FastAPI app
 from .auth.access import require_api_access
 
@@ -184,6 +186,8 @@ app = FastAPI(
     title="ArkhamFrame",
     description="ArkhamMirror Shattered Frame - Core Infrastructure API",
     version=__version__,
+    docs_url=None if SERVE_SHELL else "/docs",
+    redoc_url=None if SERVE_SHELL else "/redoc",
     lifespan=lifespan,
     dependencies=[Depends(require_api_access)],
 )
@@ -202,14 +206,19 @@ app.add_middleware(RequestLimitsMiddleware)
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, rate_limit_handler)
 
-# CORS middleware - configurable via CORS_ORIGINS env var
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=get_cors_origins(),
-    allow_credentials=True,
-    allow_methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "X-Tenant-ID"],
-)
+# The packaged UI and API share one loopback origin. CORS is for source
+# development only, where a separate frontend server is used.
+if SERVE_SHELL:
+    from .middleware.local_browser import LocalBrowserMiddleware
+    app.add_middleware(LocalBrowserMiddleware)
+else:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=get_cors_origins(),
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Tenant-ID"],
+    )
 
 
 # Include API routes

@@ -816,18 +816,40 @@ class PacketsShard(ArkhamShard):
         contents_imported = 0
         packet_id = None
 
-        # Determine format from file extension
-        if file_path.endswith('.zip'):
-            packet_id, contents_imported = await self._import_from_zip(
-                file_path, merge_mode, errors
-            )
-        elif file_path.endswith('.json'):
-            packet_id, contents_imported = await self._import_from_json(
-                file_path, merge_mode, errors
-            )
-        else:
-            errors.append(f"Unsupported file format: {file_path}")
-            packet_id = str(uuid4())
+        import asyncio
+        from arkham_frame.file_worker import process_file, required
+        from arkham_frame.packet_manifest import MAX_BUNDLE, checked_manifest, read_manifest
+
+        with source.open("rb") as stream:
+            data = stream.read(MAX_BUNDLE + 1)
+        if len(data) > MAX_BUNDLE:
+            raise ValueError("Packet bundles must be 32 MiB or smaller")
+        try:
+            if required():
+                manifest = checked_manifest(await asyncio.to_thread(process_file, "packet", data))
+            else:
+                manifest = read_manifest(data)
+        except Exception as exc:
+            raise ValueError("Could not read packet manifest. Check the bundle and file worker.") from exc
+
+        # Both formats have always created new packets. Ignore imported IDs
+        # for the packet itself, as well as any embedded files.
+        header = manifest["packet"]
+        packet = await self.create_packet(
+            name=header["name"], description=header["description"] or "",
+            created_by=header["created_by"], metadata=header["metadata"],
+        )
+        packet_id = packet.id
+        for item in manifest["contents"]:
+            try:
+                await self.add_content(
+                    packet_id=packet_id, content_type=ContentType(item["content_type"]),
+                    content_id=item["content_id"], content_title=item["content_title"] or "Imported",
+                    added_by="import", order=item["order"],
+                )
+                contents_imported += 1
+            except Exception:
+                errors.append("A packet reference could not be imported")
 
         result = PacketImportResult(
             packet_id=packet_id or str(uuid4()),
@@ -851,116 +873,6 @@ class PacketsShard(ArkhamShard):
             )
 
         return result
-
-    async def _import_from_zip(
-        self,
-        file_path: str,
-        merge_mode: str,
-        errors: List[str],
-    ) -> tuple[Optional[str], int]:
-        """Import packet from ZIP file."""
-        contents_imported = 0
-
-        try:
-            with zipfile.ZipFile(file_path, 'r') as zf:
-                # Read manifest
-                if 'manifest.json' not in zf.namelist():
-                    errors.append("Missing manifest.json in ZIP file")
-                    return None, 0
-
-                manifest_data = zf.read('manifest.json')
-                manifest = json.loads(manifest_data)
-
-                packet_data = manifest.get("packet", {})
-
-                # Create or update packet based on merge mode
-                if merge_mode == "replace":
-                    # Generate new ID for imported packet
-                    packet_id = str(uuid4())
-                else:
-                    # Use original ID (merge mode)
-                    packet_id = packet_data.get("id", str(uuid4()))
-
-                # Create packet
-                packet = await self.create_packet(
-                    name=packet_data.get("name", "Imported Packet"),
-                    description=packet_data.get("description", ""),
-                    created_by=packet_data.get("created_by", "import"),
-                    metadata=packet_data.get("metadata", {}),
-                )
-                packet_id = packet.id
-
-                # Import contents
-                for content_entry in manifest.get("contents", []):
-                    try:
-                        content_type = ContentType(content_entry.get("content_type", "document"))
-
-                        # Note: We just recreate the content entries, not the actual data
-                        # The data would need to be imported via the respective shards
-                        await self.add_content(
-                            packet_id=packet_id,
-                            content_type=content_type,
-                            content_id=content_entry.get("content_id", str(uuid4())),
-                            content_title=content_entry.get("content_title", "Imported"),
-                            added_by="import",
-                            order=content_entry.get("order", 0),
-                        )
-                        contents_imported += 1
-                    except Exception as e:
-                        errors.append(f"Failed to import content: {e}")
-
-                return packet_id, contents_imported
-
-        except Exception as e:
-            errors.append(f"Failed to read ZIP file: {e}")
-            return None, 0
-
-    async def _import_from_json(
-        self,
-        file_path: str,
-        merge_mode: str,
-        errors: List[str],
-    ) -> tuple[Optional[str], int]:
-        """Import packet from JSON file."""
-        contents_imported = 0
-
-        try:
-            with open(file_path, 'r', encoding='utf-8') as f:
-                export_data = json.load(f)
-
-            packet_data = export_data.get("packet", {})
-
-            # Create packet
-            packet = await self.create_packet(
-                name=packet_data.get("name", "Imported Packet"),
-                description=packet_data.get("description", ""),
-                created_by=packet_data.get("created_by", "import"),
-                metadata=packet_data.get("metadata", {}),
-            )
-            packet_id = packet.id
-
-            # Import contents
-            for content_entry in export_data.get("contents", []):
-                try:
-                    content_type = ContentType(content_entry.get("content_type", "document"))
-
-                    await self.add_content(
-                        packet_id=packet_id,
-                        content_type=content_type,
-                        content_id=content_entry.get("content_id", str(uuid4())),
-                        content_title=content_entry.get("content_title", "Imported"),
-                        added_by="import",
-                        order=content_entry.get("order", 0),
-                    )
-                    contents_imported += 1
-                except Exception as e:
-                    errors.append(f"Failed to import content: {e}")
-
-            return packet_id, contents_imported
-
-        except Exception as e:
-            errors.append(f"Failed to read JSON file: {e}")
-            return None, 0
 
     async def get_packet_versions(self, packet_id: str) -> List[PacketVersion]:
         """Get version history for a packet."""

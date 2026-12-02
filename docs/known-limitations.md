@@ -1,6 +1,8 @@
 # Known limitations of the local Docker release
 
-**Recommended use is one investigator on a trusted machine with the default Docker configuration.** The browser connects to `127.0.0.1:8100`, and PostgreSQL stays inside Docker. A previous `APP_BIND_ADDRESS` override, a reverse proxy, or port forwarding can still make the application reachable from other machines. Check those settings when upgrading. Shared LAN, internet-facing and multi-organization hosting remain experimental.
+**Only a single investigator using the [standard launcher](../STARTUP.md) on a trusted computer is supported.** Remote connections are unsafe and unsupported. The launcher requires Docker Engine 28 or newer. Only the browser relay publishes a port, on IPv4 loopback. Retire old proxies, tunnels and forwarding. [Network checks and outbound provider option](local-network.md)
+
+Sign in again after upgrading. Browser sign-ins expire after 15 minutes without user activity and one hour overall by default. Save your work before expiry. API clients must request a new sign-in on expiry. Passive polling does not renew it.
 
 ## Existing accounts and case files
 
@@ -14,9 +16,14 @@ An upgrade preserves existing accounts and files. Older records with ambiguous o
 
 ## Files, OCR and external services
 
-The application container parses documents and images and has access to the case files. For evidence you suspect was deliberately crafted to compromise an analyst’s machine, use a disposable VM with a copy of the case data. The shipped Docker image includes English offline OCR with Tesseract. PaddleOCR requires an optional source installation. Automatic 7z extraction is disabled.
+Docker uses a network-disconnected worker for file classification, extraction, OCR, supported image analysis and packet imports. It sees the submitted bytes and has a separate temporary directory for each job. It has no case-store volume or credentials. One operation runs at a time. Worker unavailability, excessive processing time or unsupported formats can cause a job to fail. Review the job and its output before relying on the result.
 
-Using a cloud model or an external image service can send case material to that provider. Loading detailed online map tiles contacts the tile provider. Builds and optional model downloads also use the network. For sensitive cases, select local services and prepare any required models before disconnecting. [Offline deployment guide](airgap_deployment.md)
+- Individual file processing has a 100 MiB input limit, a 32 MiB result limit and a 150-second deadline. Upload or workload limits can be lower. Unpack trusted archives separately before intake. Docker OCR uses bundled English Tesseract. Advanced image preprocessing, PaddleOCR and vision model OCR are unavailable. Large PDFs may need splitting.
+- Packet import reads references and metadata from the organization's packet directory. Bundles are limited to 32 MiB, manifests to 4 MiB and imports to 5,000 references. Embedded files are never extracted.
+- The worker process is replaced between jobs, but the container is reused. Browser previews, indexing, ordinary text processing and exports remain outside the worker. Treat suspected hostile evidence as unsafe. Use a disposable virtual machine with minimal copies and no secrets.
+- The default app has no outbound gateway. It uses bundled maps. Cloud AI, external image services and a model server on the host require explicit outbound access and may receive case data. Building and downloading models also use the network. [Offline guide](airgap_deployment.md)
+
+[Local security regression checks](local-security-checks.md) explain the internal checks and their limits.
 
 ## Working with cases after the casework update
 
