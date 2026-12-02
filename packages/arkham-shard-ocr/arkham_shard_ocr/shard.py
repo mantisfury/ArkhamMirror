@@ -435,7 +435,7 @@ class OCRShard(ArkhamShard):
         elif is_pdf:
             # PDF - convert to images and OCR each page
             logger.info(f"Converting PDF to images for OCR: {file_path}")
-            result = await self._ocr_pdf_file(
+            result = await self.ocr_pdf_file(
                 pdf_path=str(file_path),
                 document_id=document_id,
                 engine=selected_engine,
@@ -453,25 +453,18 @@ class OCRShard(ArkhamShard):
                 "error": f"Unsupported file type for OCR: {mime_type}",
             }
 
-        # Emit completion event
-        if event_bus:
-            await event_bus.emit(
-                "ocr.document.completed",
-                result,
-                source="ocr-shard",
-            )
-
         return result
 
-    async def _ocr_pdf_file(
+    async def ocr_pdf_file(
         self,
         pdf_path: str,
         document_id: str,
         engine: str,
         language: str,
+        native_pages: list[str] | None = None,
     ) -> dict:
         """
-        Convert a PDF to images and OCR each page.
+        Recognize PDF pages, preserving selectable text supplied by intake.
 
         Args:
             pdf_path: Path to the PDF file
@@ -491,12 +484,20 @@ class OCRShard(ArkhamShard):
             deadline = time.monotonic() + 120
             metadata = await asyncio.to_thread(pdfinfo_from_path, pdf_path, timeout=10)
             count = int(metadata["Pages"])
-            if not 1 <= count <= 100:
-                raise ValueError("PDF OCR supports 1 to 100 pages per document")
+            if native_pages is not None and count != len(native_pages):
+                raise ValueError("PDF page counts disagree")
+            render_count = count if native_pages is None else sum(
+                not page.strip() for page in native_pages
+            )
+            if count < 1 or render_count > 100:
+                raise ValueError("PDF OCR supports up to 100 scanned pages per document")
             pages = []
             engines = set()
             with tempfile.TemporaryDirectory(prefix="arkham_ocr_") as temp:
                 for page in range(1, count + 1):
+                    if native_pages is not None and native_pages[page - 1].strip():
+                        pages.append({"page": page, "text": native_pages[page - 1]})
+                        continue
                     if time.monotonic() >= deadline:
                         raise ValueError("PDF OCR exceeded the document processing time limit")
                     files = await asyncio.to_thread(
@@ -575,13 +576,13 @@ class OCRShard(ArkhamShard):
         if not pages_with_images:
             # No page images - fall back to OCR'ing the original file
             logger.info(f"No page images for document {document_id}, falling back to original file OCR")
-            return await self._ocr_document_from_file(
+            result = await self._ocr_document_from_file(
                 document_id=document_id,
                 doc_service=doc_service,
                 engine=engine,
                 language=language,
-                event_bus=event_bus,
             )
+            return await self._save_document_ocr(doc_service, event_bus, result)
 
         # OCR pages in parallel with concurrency limit
         selected_engine = self._select_engine(engine)
@@ -634,12 +635,22 @@ class OCRShard(ArkhamShard):
             "status": "completed",
         }
 
-        # Emit completion event
-        if event_bus:
-            await event_bus.emit(
-                "ocr.document.completed",
-                result,
-                source="ocr-shard",
-            )
+        return await self._save_document_ocr(doc_service, event_bus, result)
+
+    async def _save_document_ocr(self, documents, events, result: dict) -> dict:
+        """A failed OCR pass must never replace usable text or trigger indexing."""
+        if result["status"] == "failed":
+            return result
+        pages = result["page_results"]
+        unreadable = [str(p["page"]) for p in pages if p.get("error") or not p.get("text", "").strip()]
+        if unreadable:
+            result.update(status="failed", error="No readable text on page(s) " + ", ".join(unreadable))
+            return result
+
+        await documents.set_document_page_text(
+            result["document_id"], {p["page"]: p["text"] for p in pages}
+        )
+        if events:
+            await events.emit("ocr.document.completed", result, source="ocr-shard")
 
         return result

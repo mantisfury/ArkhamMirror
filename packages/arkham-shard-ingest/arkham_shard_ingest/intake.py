@@ -90,7 +90,7 @@ class IntakeManager:
         self._batches: dict[str, IngestBatch] = {}
 
         # Deduplication: checksum -> job_id (loaded from DB on startup)
-        self._checksums: dict[tuple[str | None, str], str] = {}
+        self._checksums: dict[tuple[str | None, str | None, str], str] = {}
 
     def set_shard(self, shard) -> None:
         """Set the shard reference for database persistence."""
@@ -136,6 +136,11 @@ class IntakeManager:
         Returns:
             Created IngestJob
         """
+        current_tenant = get_current_tenant_id()
+        owner = str(current_tenant) if current_tenant else None
+        project_id = self._shard._frame.active_project_id if self._shard and owner else None
+        project_id = str(project_id) if project_id else None
+
         # Use request-level ocr_mode if provided, otherwise fall back to instance default
         effective_ocr_mode = ocr_mode if ocr_mode else self.ocr_mode
         # Generate unique ID
@@ -161,9 +166,7 @@ class IntakeManager:
             raise
 
         file_hash = checksum.hexdigest()
-        current_tenant = get_current_tenant_id()
-        owner = str(current_tenant) if current_tenant else None
-        cache_key = (owner, file_hash)
+        cache_key = (owner, project_id, file_hash)
 
         # Deduplication check: if we've seen this file before, return existing job
         if self.enable_deduplication:
@@ -172,7 +175,7 @@ class IntakeManager:
 
             # If not in cache, check database
             if not existing_job_id and self._shard:
-                existing_job_id = await self._shard._check_duplicate(file_hash)
+                existing_job_id = await self._shard._check_duplicate(file_hash, project_id)
                 if existing_job_id:
                     self._checksums[cache_key] = existing_job_id  # Cache it
 
@@ -184,7 +187,14 @@ class IntakeManager:
                     if existing_job:
                         self._jobs[existing_job_id] = existing_job  # Cache it
 
-                if existing_job and existing_job.tenant_id == owner:
+                if (existing_job and existing_job.status == JobStatus.COMPLETED
+                        and self._shard and owner
+                        and not await self._shard._has_document(existing_job.id, project_id)):
+                    existing_job = None
+
+                if (existing_job and existing_job.tenant_id == owner
+                        and existing_job.project_id == project_id
+                        and existing_job.status not in (JobStatus.FAILED, JobStatus.DEAD)):
                     # Clean up temp file and return existing job
                     temp_file.unlink(missing_ok=True)
                     logger.info(
@@ -216,19 +226,22 @@ class IntakeManager:
             file_info=file_info,
             priority=priority,
             tenant_id=owner,
+            project_id=project_id,
             worker_route=route,
         )
 
         # Quality classification for images
         if file_info.category == FileCategory.IMAGE:
             job.quality_score = self.image_classifier.classify(temp_file)
+            if effective_ocr_mode == "auto" and not os.environ.get("VLM_ENDPOINT"):
+                effective_ocr_mode = "paddle_only"
             # Update route based on quality
             job.worker_route = self.image_classifier.get_ocr_route(
                 job.quality_score,
                 ocr_mode=effective_ocr_mode,
                 enable_downscale=self.enable_downscale,
                 skip_blank_pages=self.skip_blank_pages,
-            )
+            ) or ["gpu-paddle"]  # A nearly blank image can still contain evidence.
 
         # Move to permanent storage
         permanent_path = self._get_storage_path(job_id, file_info)
@@ -236,17 +249,11 @@ class IntakeManager:
         shutil.move(temp_file, permanent_path)
         job.file_info.path = permanent_path
 
-        # Track job and checksum for deduplication (cache)
+        # Never acknowledge an upload that failed to reach the durable job store.
+        if self._shard:
+            await self._shard._save_job(job)
         self._jobs[job_id] = job
         self._checksums[cache_key] = job_id
-
-        # Persist to database
-        if self._shard:
-            try:
-                await self._shard._save_job(job)
-                await self._shard._record_checksum(file_hash, job_id, filename)
-            except Exception as e:
-                logger.error(f"Failed to persist job {job_id} to database: {e}")
 
         logger.info(
             f"Received file: {filename} -> job {job_id} "
@@ -380,6 +387,10 @@ class IntakeManager:
             return
 
         job.status = status
+        if status in (JobStatus.COMPLETED, JobStatus.QUEUED):
+            job.error = None
+        if status == JobStatus.QUEUED:
+            job.completed_at = None
 
         if status == JobStatus.PROCESSING:
             job.started_at = datetime.utcnow()
@@ -404,12 +415,9 @@ class IntakeManager:
         for batch in self._batches.values():
             if job in batch.jobs:
                 batch_id = batch.id
-                if status == JobStatus.COMPLETED:
-                    batch.completed += 1
-                elif status in (JobStatus.FAILED, JobStatus.DEAD):
-                    batch.failed += 1
-                if batch.is_complete:
-                    batch.completed_at = datetime.utcnow()
+                batch.completed = sum(j.status == JobStatus.COMPLETED for j in batch.jobs)
+                batch.failed = sum(j.status in (JobStatus.FAILED, JobStatus.DEAD) for j in batch.jobs)
+                batch.completed_at = datetime.utcnow() if batch.is_complete else None
 
         # Update batch progress in database
         if batch_id and self._shard:
@@ -549,17 +557,14 @@ class JobDispatcher:
         Returns:
             True if dispatched successfully
         """
-        if not job.worker_route:
-            # Empty route means no processing needed (e.g., blank page detected)
-            # Mark as completed immediately - no workers to dispatch to
-            logger.info(f"Job {job.id} has empty route - completing without processing")
-            job.status = JobStatus.COMPLETED
-            job.completed_at = datetime.utcnow()
-            job.result = {
-                "skipped": True,
-                "reason": "blank_page" if (job.quality_score and job.quality_score.is_blank) else "empty_route",
-            }
+        if job.status == JobStatus.COMPLETED or job.id in self._active_jobs:
             return True
+        if not job.worker_route:
+            job.error = "No processing route is available for this file"
+            job.status = JobStatus.FAILED
+            if self.intake_manager:
+                await self.intake_manager.update_job_status(job.id, job.status, error=job.error)
+            return False
 
         # Get first worker pool (may include operation suffix like "cpu-image:downscale")
         pool_spec = job.worker_route[0]
@@ -604,9 +609,13 @@ class JobDispatcher:
             }
 
             # Add operation if specified in pool name
+            if job.file_info.category == FileCategory.IMAGE:
+                payload["image_path"] = file_path
             if operation:
                 payload["operation"] = operation
 
+            if self.intake_manager:
+                await self.intake_manager.update_job_status(job.id, JobStatus.QUEUED)
             # Enqueue to worker service
             await self.worker_service.enqueue(
                 pool=pool,
@@ -623,6 +632,8 @@ class JobDispatcher:
             logger.error(f"Failed to dispatch job {job.id}: {e}")
             job.status = JobStatus.FAILED
             job.error = str(e)
+            if self.intake_manager:
+                await self.intake_manager.update_job_status(job.id, job.status, error=job.error)
             return False
 
     async def advance(self, job: IngestJob, result: dict) -> bool:
@@ -643,11 +654,10 @@ class JobDispatcher:
         next_idx = current_idx + 1
 
         if next_idx >= len(job.worker_route):
-            # Route complete
-            job.status = JobStatus.COMPLETED
+            # Registration and text persistence must succeed before completion.
+            job.status = JobStatus.PROCESSING
             job.result = result
-            job.completed_at = datetime.utcnow()
-            del self._active_jobs[job.id]
+            self._active_jobs.pop(job.id, None)
             return False
 
         # Dispatch to next worker (may include operation suffix like "cpu-image:downscale")
@@ -694,5 +704,6 @@ class JobDispatcher:
             return False
 
         job.status = JobStatus.PENDING
+        self._active_jobs.pop(job.id, None)
         job.error = None
         return await self.dispatch(job)

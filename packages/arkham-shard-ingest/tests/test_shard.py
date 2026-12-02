@@ -28,8 +28,8 @@ from arkham_shard_ingest.models import (
 def mock_events():
     """Create a mock events service."""
     events = MagicMock()
-    events.subscribe = MagicMock()
-    events.unsubscribe = MagicMock()
+    events.subscribe = AsyncMock()
+    events.unsubscribe = AsyncMock()
     events.emit = AsyncMock()
     return events
 
@@ -45,10 +45,10 @@ def mock_workers():
 
 
 @pytest.fixture
-def mock_config():
+def mock_config(tmp_path):
     """Create a mock config."""
     return {
-        "data_silo_path": "/tmp/test_data_silo",
+        "data_silo_path": str(tmp_path),
     }
 
 
@@ -84,6 +84,7 @@ def sample_job(sample_file_info):
     """Create sample ingest job."""
     return IngestJob(
         id="job-123",
+        tenant_id="473cc173-c759-4d22-8901-515809384e3d",
         file_info=sample_file_info,
         priority=JobPriority.USER,
         status=JobStatus.PENDING,
@@ -424,6 +425,7 @@ class TestEventHandlers:
                 MockIntake.return_value = mock_intake
 
                 mock_dispatcher = MagicMock()
+                mock_intake.update_job_status = AsyncMock()
                 mock_dispatcher.advance = AsyncMock(return_value=False)  # No more workers
                 MockDispatcher.return_value = mock_dispatcher
 
@@ -434,10 +436,11 @@ class TestEventHandlers:
                     "job_id": "job-123",
                     "result": {"pages": 10},
                 }
+                shard._register_document = AsyncMock(return_value="doc-123")
                 await shard._on_job_completed(event)
-
-                # Should emit completion event
-                mock_events.emit.assert_called()
+                assert mock_events.emit.await_args.args[0] == "ingest.job.completed"
+                assert mock_events.emit.await_args.args[1]["result"]["document_id"] == "doc-123"
+                assert mock_intake.update_job_status.await_args.args[1] == JobStatus.COMPLETED
 
     @pytest.mark.asyncio
     async def test_on_job_completed_ignores_unknown_job(self, mock_frame):
@@ -470,7 +473,7 @@ class TestEventHandlers:
             with patch("arkham_shard_ingest.shard.JobDispatcher") as MockDispatcher:
                 mock_intake = MagicMock()
                 mock_intake.get_job = MagicMock(return_value=sample_job)
-                mock_intake.update_job_status = MagicMock()
+                mock_intake.update_job_status = AsyncMock()
                 MockIntake.return_value = mock_intake
 
                 mock_dispatcher = MagicMock()
@@ -498,7 +501,7 @@ class TestEventHandlers:
             with patch("arkham_shard_ingest.shard.JobDispatcher") as MockDispatcher:
                 mock_intake = MagicMock()
                 mock_intake.get_job = MagicMock(return_value=sample_job)
-                mock_intake.update_job_status = MagicMock()
+                mock_intake.update_job_status = AsyncMock()
                 MockIntake.return_value = mock_intake
                 MockDispatcher.return_value = MagicMock()
 
@@ -515,7 +518,8 @@ class TestEventHandlers:
                 emit_calls = mock_events.emit.call_args_list
                 # Check if any emit call was for job failure
                 failure_events = [c for c in emit_calls if "failed" in str(c)]
-                # The job should be marked as dead
+                assert failure_events
+                assert mock_intake.update_job_status.await_args.kwargs["status"] == JobStatus.DEAD
 
 
 # === Integration Tests ===
@@ -553,13 +557,16 @@ class TestIntegration:
                 assert status is not None
 
                 # 3. Simulate job completion
+                mock_intake.update_job_status = AsyncMock()
+                shard._register_document = AsyncMock(return_value="doc-123")
                 await shard._on_job_completed({
                     "job_id": "job-123",
                     "result": {"pages": 5, "text": "extracted text"},
                 })
 
                 # Verify advance was called
-                mock_dispatcher.advance.assert_called()
+                mock_dispatcher.advance.assert_awaited_once()
+                assert mock_intake.update_job_status.await_args.args[1] == JobStatus.COMPLETED
 
     @pytest.mark.asyncio
     async def test_batch_ingest_workflow(self, mock_frame, sample_batch, sample_job):

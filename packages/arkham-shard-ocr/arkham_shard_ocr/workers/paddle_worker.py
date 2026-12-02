@@ -291,6 +291,11 @@ class PaddleWorker(BaseWorker):
 
             full_text = "\n".join(text_lines)
 
+        if det_only:
+            full_text = ""
+            for line in lines:
+                line["text"] = ""
+
         # Calculate average confidence
         avg_confidence = 0.0
         if lines:

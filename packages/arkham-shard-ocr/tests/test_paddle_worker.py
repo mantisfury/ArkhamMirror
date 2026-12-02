@@ -54,7 +54,6 @@ class TestPaddleWorkerEngine:
             mock_paddleocr_class.assert_called_once_with(
                 use_angle_cls=True,
                 lang="en",
-                show_log=False,
             )
 
     def test_get_engine_reuses_instance(self):
@@ -85,7 +84,6 @@ class TestPaddleWorkerEngine:
             mock_paddleocr_class.assert_called_once_with(
                 use_angle_cls=True,
                 lang="zh",
-                show_log=False,
             )
 
     def test_get_engine_reinitializes_on_language_change(self):
@@ -118,7 +116,6 @@ class TestPaddleWorkerEngine:
             mock_paddleocr_class.assert_called_once_with(
                 use_angle_cls=False,
                 lang="en",
-                show_log=False,
             )
 
     def test_get_engine_missing_paddleocr(self):
@@ -315,7 +312,7 @@ class TestPaddleWorkerProcessJob:
         worker = PaddleWorker(database_url="postgresql://localhost/test")
 
         mock_engine = MagicMock()
-        mock_engine.ocr.return_value = [[]]
+        mock_engine.ocr.return_value = [[[[[0, 0], [4, 0], [4, 8], [0, 8]], ("text", 0.9)]]]
 
         with patch.object(PaddleWorker, "_get_engine", return_value=mock_engine), \
              patch("os.path.exists", return_value=True), \
@@ -328,10 +325,12 @@ class TestPaddleWorkerProcessJob:
 
             result = await worker.process_job("job-123", payload)
 
-            # Verify OCR was called with rec=False
+            # Paddle 3 omits rec. Detection-only output must omit text.
             mock_engine.ocr.assert_called_once()
             call_args = mock_engine.ocr.call_args
-            assert call_args.kwargs.get("rec") is False
+            assert "rec" not in call_args.kwargs
+            assert result["text"] == ""
+            assert result["lines"][0]["text"] == ""
             assert result["det_only"] is True
 
     @pytest.mark.asyncio

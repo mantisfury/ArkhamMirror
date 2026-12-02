@@ -269,17 +269,14 @@ class ExtractWorker(BaseWorker):
                     if hasattr(meta, 'keywords') and meta.keywords:
                         document_metadata["keywords"] = str(meta.keywords)
 
-                pages = []
-                for page in reader.pages:
-                    text = page.extract_text()
-                    if text:
-                        pages.append(text)
+                pages = [page.extract_text() or "" for page in reader.pages]
 
                 full_text = "\n\n".join(pages)
 
                 return {
                     "text": full_text,
                     "pages": len(reader.pages),
+                    "page_texts": pages,
                     "document_metadata": document_metadata,
                 }
 
