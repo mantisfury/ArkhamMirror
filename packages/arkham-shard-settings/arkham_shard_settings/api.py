@@ -685,6 +685,45 @@ async def list_models(
     )
 
 
+@router.get("/models/offline-status")
+async def get_offline_status(request: Request):
+    """
+    Get the current offline/air-gap mode status.
+
+    Returns information about whether the system is in offline mode
+    and which models are available for use.
+    """
+    shard = get_shard(request)
+    frame = shard._frame
+    models_service = frame.get_service("models")
+    config = frame.get_service("config")
+
+    offline_mode = config.offline_mode if config else False
+
+    if not models_service:
+        return {
+            "offline_mode": offline_mode,
+            "models_service_available": False,
+            "message": "Model service not initialized",
+        }
+
+    models = models_service.list_models()
+    installed = [m for m in models if m.status.value == "installed"]
+    not_installed = [m for m in models if m.status.value == "not_installed"]
+
+    return {
+        "offline_mode": offline_mode,
+        "models_service_available": True,
+        "cache_path": models_service.cache_path,
+        "total_models": len(models),
+        "installed_count": len(installed),
+        "not_installed_count": len(not_installed),
+        "installed_models": [m.id for m in installed],
+        "missing_models": [m.id for m in not_installed],
+        "ready_for_airgap": len(not_installed) == 0 or offline_mode,
+    }
+
+
 @router.get("/models/{model_id}", response_model=ModelInfoResponse)
 async def get_model_status(model_id: str, request: Request):
     """Get the status of a specific ML model."""
@@ -760,43 +799,242 @@ async def download_model(model_id: str, request: Request):
         raise HTTPException(status_code=500, detail=f"Download failed: {str(e)}")
 
 
-@router.get("/models/offline-status")
-async def get_offline_status(request: Request):
-    """
-    Get the current offline/air-gap mode status.
+# === Category Operations ===
 
-    Returns information about whether the system is in offline mode
-    and which models are available for use.
-    """
+
+@router.get("/category/{category}", response_model=List[SettingResponse])
+async def get_category_settings(category: str, request: Request):
+    """Get all settings in a category."""
     shard = get_shard(request)
-    frame = shard._frame
-    models_service = frame.get_service("models")
-    config = frame.get_service("config")
+    settings = await shard.get_category_settings(category)
+    cloud_api_available = _check_cloud_api_available(shard)
+    return [setting_to_response(s, cloud_api_available) for s in settings]
 
-    offline_mode = config.offline_mode if config else False
 
-    if not models_service:
-        return {
-            "offline_mode": offline_mode,
-            "models_service_available": False,
-            "message": "Model service not initialized",
-        }
-
-    models = models_service.list_models()
-    installed = [m for m in models if m.status.value == "installed"]
-    not_installed = [m for m in models if m.status.value == "not_installed"]
-
+@router.put("/category/{category}")
+async def update_category_settings(
+    category: str,
+    body: BulkSettingsUpdateRequest,
+    request: Request,
+):
+    """Bulk update settings in a category."""
+    shard = get_shard(request)
+    updated = await _validated(shard.update_category_settings(category, body.settings))
     return {
-        "offline_mode": offline_mode,
-        "models_service_available": True,
-        "cache_path": models_service.cache_path,
-        "total_models": len(models),
-        "installed_count": len(installed),
-        "not_installed_count": len(not_installed),
-        "installed_models": [m.id for m in installed],
-        "missing_models": [m.id for m in not_installed],
-        "ready_for_airgap": len(not_installed) == 0 or offline_mode,
+        "success": True,
+        "category": category,
+        "updated_count": len(updated),
     }
+
+
+# === Profiles ===
+
+
+async def _validated(operation):
+    try:
+        return await operation
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+def _profile_response(profile):
+    if not profile:
+        raise HTTPException(status_code=404, detail="Profile not found")
+    return ProfileResponse(
+        id=profile.id, name=profile.name, description=profile.description,
+        settings_count=len(profile.settings), is_default=profile.is_default,
+        is_builtin=profile.is_builtin, created_at=profile.created_at.isoformat(),
+        updated_at=profile.updated_at.isoformat(),
+    )
+
+
+@router.get("/profiles", response_model=List[ProfileResponse])
+async def list_profiles(request: Request):
+    return [_profile_response(p) for p in await get_shard(request).list_profiles()]
+
+
+@router.post("/profiles", response_model=ProfileResponse, status_code=201)
+async def create_profile(body: ProfileCreateRequest, request: Request):
+    settings = body.settings if body.use_current else body.settings or {}
+    return _profile_response(await _validated(
+        get_shard(request).create_profile(body.name, body.description, settings)
+    ))
+
+
+@router.get("/profiles/{profile_id}", response_model=ProfileResponse)
+async def get_profile(profile_id: str, request: Request):
+    return _profile_response(await get_shard(request).get_profile(profile_id))
+
+
+@router.put("/profiles/{profile_id}", response_model=ProfileResponse)
+async def update_profile(profile_id: str, body: ProfileCreateRequest, request: Request):
+    return _profile_response(await _validated(
+        get_shard(request).update_profile(profile_id, body.name, body.description, body.settings)
+    ))
+
+
+@router.delete("/profiles/{profile_id}")
+async def delete_profile(profile_id: str, request: Request):
+    if not await get_shard(request).delete_profile(profile_id):
+        raise HTTPException(status_code=404, detail="Profile not found")
+    return {"deleted": True, "profile_id": profile_id}
+
+
+@router.post("/profiles/{profile_id}/apply")
+async def apply_profile(profile_id: str, request: Request):
+    profile = await get_profile(profile_id, request)
+    if not await _validated(get_shard(request).apply_profile(profile_id)):
+        raise HTTPException(status_code=404, detail="Profile not found")
+    return {"success": True, "profile_id": profile_id, "applied_count": profile.settings_count}
+
+
+# === Shard Settings ===
+
+
+@router.get("/shards", response_model=List[ShardSettingsResponse])
+async def list_shard_settings():
+    """List settings for all shards."""
+    # Stub: return empty list
+    return []
+
+
+@router.get("/shards/{shard_name}", response_model=ShardSettingsResponse)
+async def get_shard_settings(shard_name: str):
+    """Get settings for a specific shard."""
+    raise HTTPException(status_code=404, detail=f"Shard not found: {shard_name}")
+
+
+@router.put("/shards/{shard_name}", response_model=ShardSettingsResponse)
+async def update_shard_settings(
+    shard_name: str,
+    request: BulkSettingsUpdateRequest,
+):
+    """Update settings for a shard."""
+    raise HTTPException(status_code=404, detail=f"Shard not found: {shard_name}")
+
+
+@router.delete("/shards/{shard_name}")
+async def reset_shard_settings(shard_name: str):
+    """Reset shard settings to defaults."""
+    raise HTTPException(status_code=404, detail=f"Shard not found: {shard_name}")
+
+
+# === Backup/Restore ===
+
+
+def _backup_response(backup):
+    if not backup:
+        raise HTTPException(status_code=404, detail="Backup not found")
+    return BackupResponse(
+        id=backup.id, name=backup.name, description=backup.description,
+        settings_count=backup.settings_count, file_size=backup.file_size,
+        created_at=backup.created_at.isoformat(),
+    )
+
+
+@router.get("/backups", response_model=List[BackupResponse])
+async def list_backups(request: Request):
+    return [_backup_response(b) for b in await get_shard(request).list_backups()]
+
+
+@router.post("/backup", response_model=BackupResponse, status_code=201)
+async def create_backup(body: BackupCreateRequest, request: Request):
+    """Save portable preferences in the installation database."""
+    return _backup_response(await _validated(
+        get_shard(request).create_backup(body.name, body.description)
+    ))
+
+
+@router.get("/backups/{backup_id}", response_model=BackupResponse)
+async def get_backup(backup_id: str, request: Request):
+    return _backup_response(await get_shard(request).get_backup(backup_id))
+
+
+@router.post("/restore/{backup_id}")
+async def restore_backup(backup_id: str, request: Request):
+    backup = await get_backup(backup_id, request)
+    if not await _validated(get_shard(request).restore_backup(backup_id)):
+        raise HTTPException(status_code=404, detail="Backup not found")
+    return {"success": True, "backup_id": backup_id, "restored_count": backup.settings_count}
+
+
+@router.delete("/backups/{backup_id}")
+async def delete_backup(backup_id: str, request: Request):
+    if not await get_shard(request).delete_backup(backup_id):
+        raise HTTPException(status_code=404, detail="Backup not found")
+    return {"deleted": True, "backup_id": backup_id}
+
+
+# === Export/Import ===
+
+
+@router.get("/export")
+async def export_settings(request: Request, include_profiles: bool = True):
+    """Export portable preferences. Endpoints and credentials stay on this installation."""
+    from datetime import datetime
+
+    shard = get_shard(request)
+    available = await shard.portable_settings()
+    profiles = None
+    if include_profiles:
+        profiles = [
+            {"name": p.name, "description": p.description,
+             "settings": {k: v for k, v in p.settings.items() if k in available}}
+            for p in await shard.list_profiles()
+        ]
+    return {
+        "version": "1.0",
+        "exported_at": datetime.utcnow().isoformat(),
+        "settings": {key: setting.value for key, setting in available.items()},
+        "profiles": profiles,
+    }
+
+
+class ProfileImport(BaseModel):
+    name: str = Field(..., min_length=1, max_length=100)
+    description: str = ""
+    settings: Dict[str, Any]
+
+
+class SettingsImport(BaseModel):
+    version: str = "1.0"
+    settings: Dict[str, Any]
+    profiles: Optional[List[ProfileImport]] = None
+
+
+@router.post("/import")
+async def import_settings(data: SettingsImport, request: Request, merge: bool = True):
+    """Import portable preferences. Imported profiles receive fresh IDs."""
+    if data.version != "1.0":
+        raise HTTPException(status_code=400, detail="Unknown settings version")
+    profiles = [p.model_dump() for p in data.profiles or []]
+    await _validated(get_shard(request).apply_settings(data.settings, merge=merge, profiles=profiles))
+    return {
+        "success": True, "imported_count": len(data.settings),
+        "profiles_imported": len(profiles), "merge": merge,
+    }
+
+
+# === Validation ===
+
+
+class ValidateRequest(BaseModel):
+    """Request to validate a setting."""
+    key: str
+    value: Any
+
+
+@router.post("/validate", response_model=ValidationResponse)
+async def validate_setting(body: ValidateRequest, request: Request):
+    """Validate a setting value without saving."""
+    shard = get_shard(request)
+    result = await shard.validate_setting(body.key, body.value)
+    return ValidationResponse(
+        is_valid=result.is_valid,
+        errors=result.errors,
+        warnings=result.warnings,
+        coerced_value=result.coerced_value,
+    )
 
 
 # === Individual Setting Operations ===
@@ -840,231 +1078,3 @@ async def reset_setting(key: str, request: Request):
         return setting_to_response(setting, cloud_api_available)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-
-
-# === Category Operations ===
-
-
-@router.get("/category/{category}", response_model=List[SettingResponse])
-async def get_category_settings(category: str, request: Request):
-    """Get all settings in a category."""
-    shard = get_shard(request)
-    settings = await shard.get_category_settings(category)
-    cloud_api_available = _check_cloud_api_available(shard)
-    return [setting_to_response(s, cloud_api_available) for s in settings]
-
-
-@router.put("/category/{category}")
-async def update_category_settings(
-    category: str,
-    body: BulkSettingsUpdateRequest,
-    request: Request,
-):
-    """Bulk update settings in a category."""
-    shard = get_shard(request)
-    updated = await shard.update_category_settings(category, body.settings)
-    return {
-        "success": True,
-        "category": category,
-        "updated_count": len(updated),
-    }
-
-
-# === Profiles ===
-
-
-@router.get("/profiles", response_model=List[ProfileResponse])
-async def list_profiles():
-    """List all settings profiles."""
-    # Stub: return empty list
-    return []
-
-
-@router.post("/profiles", response_model=ProfileResponse, status_code=201)
-async def create_profile(request: ProfileCreateRequest):
-    """Create a new settings profile."""
-    import uuid
-    from datetime import datetime
-
-    return ProfileResponse(
-        id=str(uuid.uuid4()),
-        name=request.name,
-        description=request.description,
-        settings_count=len(request.settings) if request.settings else 0,
-        is_default=False,
-        is_builtin=False,
-        created_at=datetime.utcnow().isoformat(),
-        updated_at=datetime.utcnow().isoformat(),
-    )
-
-
-@router.get("/profiles/{profile_id}", response_model=ProfileResponse)
-async def get_profile(profile_id: str):
-    """Get a profile by ID."""
-    raise HTTPException(status_code=404, detail="Profile not found")
-
-
-@router.put("/profiles/{profile_id}", response_model=ProfileResponse)
-async def update_profile(profile_id: str, request: ProfileCreateRequest):
-    """Update a profile."""
-    raise HTTPException(status_code=404, detail="Profile not found")
-
-
-@router.delete("/profiles/{profile_id}")
-async def delete_profile(profile_id: str):
-    """Delete a profile."""
-    return {"deleted": True, "profile_id": profile_id}
-
-
-@router.post("/profiles/{profile_id}/apply")
-async def apply_profile(profile_id: str):
-    """Apply a settings profile."""
-    # Stub: return success
-    return {
-        "success": True,
-        "profile_id": profile_id,
-        "applied_count": 0,
-    }
-
-
-# === Shard Settings ===
-
-
-@router.get("/shards", response_model=List[ShardSettingsResponse])
-async def list_shard_settings():
-    """List settings for all shards."""
-    # Stub: return empty list
-    return []
-
-
-@router.get("/shards/{shard_name}", response_model=ShardSettingsResponse)
-async def get_shard_settings(shard_name: str):
-    """Get settings for a specific shard."""
-    raise HTTPException(status_code=404, detail=f"Shard not found: {shard_name}")
-
-
-@router.put("/shards/{shard_name}", response_model=ShardSettingsResponse)
-async def update_shard_settings(
-    shard_name: str,
-    request: BulkSettingsUpdateRequest,
-):
-    """Update settings for a shard."""
-    raise HTTPException(status_code=404, detail=f"Shard not found: {shard_name}")
-
-
-@router.delete("/shards/{shard_name}")
-async def reset_shard_settings(shard_name: str):
-    """Reset shard settings to defaults."""
-    return {
-        "reset": True,
-        "shard_name": shard_name,
-    }
-
-
-# === Backup/Restore ===
-
-
-@router.get("/backups", response_model=List[BackupResponse])
-async def list_backups():
-    """List all settings backups."""
-    # Stub: return empty list
-    return []
-
-
-@router.post("/backup", response_model=BackupResponse, status_code=201)
-async def create_backup(request: BackupCreateRequest):
-    """Create a settings backup."""
-    if not _storage:
-        raise HTTPException(
-            status_code=503,
-            detail="Storage service not available for backups",
-        )
-
-    import uuid
-    from datetime import datetime
-
-    return BackupResponse(
-        id=str(uuid.uuid4()),
-        name=request.name or f"backup_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}",
-        description=request.description,
-        settings_count=0,
-        file_size=0,
-        created_at=datetime.utcnow().isoformat(),
-    )
-
-
-@router.get("/backups/{backup_id}", response_model=BackupResponse)
-async def get_backup(backup_id: str):
-    """Get a backup by ID."""
-    raise HTTPException(status_code=404, detail="Backup not found")
-
-
-@router.post("/restore/{backup_id}")
-async def restore_backup(backup_id: str):
-    """Restore settings from a backup."""
-    # Stub: return success
-    return {
-        "success": True,
-        "backup_id": backup_id,
-        "restored_count": 0,
-    }
-
-
-@router.delete("/backups/{backup_id}")
-async def delete_backup(backup_id: str):
-    """Delete a backup."""
-    return {"deleted": True, "backup_id": backup_id}
-
-
-# === Export/Import ===
-
-
-@router.get("/export")
-async def export_settings(
-    include_profiles: bool = Query(True, description="Include profiles in export"),
-):
-    """Export all settings as JSON."""
-    from datetime import datetime
-
-    return {
-        "version": "1.0",
-        "exported_at": datetime.utcnow().isoformat(),
-        "settings": {},
-        "profiles": [] if include_profiles else None,
-    }
-
-
-@router.post("/import")
-async def import_settings(
-    data: Dict[str, Any],
-    merge: bool = Query(True, description="Merge with existing settings"),
-):
-    """Import settings from JSON."""
-    return {
-        "success": True,
-        "imported_count": 0,
-        "profiles_imported": 0,
-        "merge": merge,
-    }
-
-
-# === Validation ===
-
-
-class ValidateRequest(BaseModel):
-    """Request to validate a setting."""
-    key: str
-    value: Any
-
-
-@router.post("/validate", response_model=ValidationResponse)
-async def validate_setting(body: ValidateRequest, request: Request):
-    """Validate a setting value without saving."""
-    shard = get_shard(request)
-    result = await shard.validate_setting(body.key, body.value)
-    return ValidationResponse(
-        is_valid=result.is_valid,
-        errors=result.errors,
-        warnings=result.warnings,
-        coerced_value=result.coerced_value,
-    )
