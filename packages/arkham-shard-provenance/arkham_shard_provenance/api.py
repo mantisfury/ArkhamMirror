@@ -1,11 +1,14 @@
 """Provenance Shard API endpoints."""
 
+import asyncio
 import logging
 from typing import Any, Literal, Dict, List, Optional, TYPE_CHECKING
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
+
+from arkham_frame.document_scans import read_scan_input
 
 if TYPE_CHECKING:
     from .shard import ProvenanceShard
@@ -1117,63 +1120,8 @@ async def scan_forensics(
             detail="Forensic analyzer not available"
         )
 
-    if not shard._db:
-        raise HTTPException(status_code=503, detail="Database not available")
-
-    # Get document metadata and file path
-    doc_row = await shard._db.fetch_one(
-        """SELECT id, filename, storage_id, mime_type, file_size, metadata
-           FROM arkham_frame.documents WHERE id = :doc_id""",
-        {"doc_id": body.doc_id}
-    )
-
-    if not doc_row:
-        raise HTTPException(status_code=404, detail=f"Document {body.doc_id} not found")
-
-    # Get storage path from storage_id or metadata
-    storage_id = doc_row.get("storage_id")
-    metadata = doc_row.get("metadata") or {}
-    if isinstance(metadata, str):
-        import json
-        try:
-            metadata = json.loads(metadata)
-        except json.JSONDecodeError:
-            metadata = {}
-
-    storage_path = metadata.get("storage_path")
-    if not storage_id and not storage_path:
-        raise HTTPException(
-            status_code=400,
-            detail="Document has no associated file storage"
-        )
-
-    # Read file content using storage service
-    try:
-        if _storage and storage_id:
-            file_data = (await _storage.retrieve(storage_id))[0]
-        elif storage_path:
-            from pathlib import Path
-            file_data = Path(storage_path).read_bytes()
-        else:
-            raise ValueError("No storage path available")
-    except Exception as e:
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to read file: {e}"
-        )
-
-    mime_type = doc_row.get("mime_type", "")
-
-    # Perform forensic scan (use storage_path for file path reference)
-    file_path = storage_path or storage_id
-    import asyncio
-    scan_result = await asyncio.to_thread(
-        shard.forensic_analyzer.full_scan,
-        doc_id=body.doc_id,
-        file_path=file_path,
-        file_data=file_data,
-        mime_type=mime_type,
-    )
+    original = await read_scan_input(shard._db, _storage, body.doc_id)
+    scan_result = await asyncio.to_thread(original.scan, shard.forensic_analyzer)
 
     # Store the scan result
     await shard._store_forensic_scan(scan_result)
