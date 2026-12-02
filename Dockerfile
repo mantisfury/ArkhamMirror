@@ -27,7 +27,7 @@ RUN npm run build
 # -----------------------------------------------------------------------------
 # Stage 2: Python Backend Build
 # -----------------------------------------------------------------------------
-FROM python:3.11-slim AS backend-builder
+FROM python:3.11-slim-trixie AS backend-builder
 
 # Install build dependencies
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -100,21 +100,44 @@ RUN python -m spacy download en_core_web_sm || echo "spaCy model download skippe
 # -----------------------------------------------------------------------------
 # Stage 3: Runtime
 # -----------------------------------------------------------------------------
-FROM python:3.11-slim AS runtime
+# Separate builders keep development dependencies out of the runtime.
+FROM python:3.11-slim-trixie AS native-builder
+WORKDIR /src
+ENV DEBIAN_FRONTEND=noninteractive
+# Use the same signed stable and security repositories as the runtime.
+RUN sed -i 's/^Types: deb$/Types: deb deb-src/' /etc/apt/sources.list.d/debian.sources
+
+FROM native-builder AS tesseract
+RUN apt-get update && apt-get -y --no-install-recommends --arch-only build-dep tesseract \
+    && apt-get source --only-source tesseract
+COPY docker/local-import-tools.sh /build-tools.sh
+RUN --network=none sh /build-tools.sh tesseract
+
+FROM native-builder AS poppler
+RUN apt-get update && apt-get -y --no-install-recommends --arch-only build-dep poppler \
+    && apt-get source --only-source poppler
+COPY docker/local-import-tools.sh /build-tools.sh
+RUN --network=none sh /build-tools.sh poppler
+
+FROM python:3.11-slim-trixie AS runtime
 
 LABEL org.opencontainers.image.source="https://github.com/mantisfury/ArkhamMirror"
 LABEL org.opencontainers.image.description="SHATTERED - Modular Document Analysis Platform"
 LABEL org.opencontainers.image.licenses="MIT"
 LABEL org.opencontainers.image.title="Shattered KANDOR"
 
-# Install runtime dependencies
-RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
-    libpq5 \
-    libgomp1 \
-    tesseract-ocr \
-    poppler-utils \
-    postgresql-client \
+# Install the local builds as Debian packages so audits retain version data.
+RUN --mount=type=bind,from=tesseract,source=/packages,target=/ocr \
+    --mount=type=bind,from=poppler,source=/packages,target=/pdf \
+    apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
+    libpq5 libgomp1 postgresql-client /ocr/*.deb /pdf/*.deb \
+    && apt-get check \
+    && test -z "$(find /usr/lib -name 'libcurl*.so*' -print -quit)" \
     && rm -rf /var/lib/apt/lists/*
+
+COPY --from=tesseract /sources /usr/share/doc/arkhammirror/tesseract/
+COPY --from=poppler /sources /usr/share/doc/arkhammirror/poppler/
+COPY docker/local-import-tools.sh /usr/share/doc/arkhammirror/
 
 RUN /usr/local/bin/python -m pip uninstall -y setuptools pip
 

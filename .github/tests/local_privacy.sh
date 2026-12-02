@@ -28,11 +28,26 @@ PY
 echo "Local browser policy and required worker checks passed."
 # The worker's Python wheels can use different codecs from the system packages.
 docker compose exec -T file-worker python - <<'PY'
+from pathlib import Path
 from shutil import which
+from subprocess import STDOUT, check_output
 
 from lxml import etree
 from PIL import __version__ as pillow_version, features
 
+for root in ("/usr/lib", "/usr/local/lib", "/opt/venv"):
+    assert not any(Path(root).rglob("libcurl*.so*")), f"Unexpected curl library in {root}"
+for tool in ("pdfinfo", "pdftoppm", "pdftocairo", "tesseract"):
+    links = check_output(["ldd", which(tool)], text=True)
+    assert "libcurl" not in links and "not found" not in links, tool
+languages = check_output(["tesseract", "--list-langs"], text=True, stderr=STDOUT)
+assert {"eng", "osd"}.issubset(languages.splitlines()), languages
+ocr_build = check_output(["tesseract", "--version"], text=True, stderr=STDOUT)
+assert "libarchive" in ocr_build and "libcurl" not in ocr_build
+for package in ("poppler-utils", "libpoppler147", "tesseract-ocr", "libtesseract5"):
+    version = check_output(["dpkg-query", "-W", "-f=${Version}", package], text=True)
+    print("Worker", package, version)
+    assert version.endswith("+arkham1"), package
 print(f"Worker Pillow {pillow_version}, libtiff {features.version('libtiff')}")
 print(f"Worker lxml {etree.LXML_VERSION}, libxml2 runtime {etree.LIBXML_VERSION}, "
       f"compiled {etree.LIBXML_COMPILED_VERSION}")

@@ -50,6 +50,28 @@ A pull request runs the checks. Merging to main runs them again. Neither action 
 3. To publish, repeat with the approval box checked. The workflow loads the tested images, checks their identities, publishes both versioned tags and verifies the registry digests. It moves `latest` and `latest-postgres` last. Record both digests in the release notes.
 4. Registry writes happen separately. If interrupted, check both tags and retry using the same run. If the images expire before publication, rerun **Docker Build** on main and review the new reports. If main has advanced, start a new release from the current tested commit.
 
+## Local import and database dependencies
+
+The [review of the draft images at `102a6b0`](https://github.com/mantisfury/ArkhamMirror/actions/runs/46862817825) started with 24 Critical package matches across 12 advisory IDs. Multiple packages can share the same affected source. Keep all scanner results visible and check the reports for the exact images before release. The controls below apply to new builds of this candidate.
+
+| Component | What changes for local use |
+| --- | --- |
+| TIFF ([CVE-2026-52490](https://security-tracker.debian.org/tracker/CVE-2026-52490)) | The affected program is [tiffcrop](https://packages.debian.org/trixie/amd64/libtiff-tools/filelist). The image keeps the TIFF codec and excludes that utility. The worker check requires the codec, and the installed OCR test reads a compressed TIFF. A package match can remain for the codec. |
+| XML ([CVE-2026-6653](https://security-tracker.debian.org/tracker/CVE-2026-6653)) | Open in the system libraries of both images. The worker's separate lxml parser must use libxml2 2.11 or later. OCR passes a freshly encoded raster to Tesseract. Its model loader still uses libarchive, which depends on system XML. PostgreSQL also uses system XML. A parser crash is possible if affected XML handling is used. |
+| curl (eight advisories below) | Tesseract and Poppler receive local input only. Both are built without their optional curl clients. Hosted AI connections, when explicitly enabled, use separate application clients. The worker stays disconnected. |
+| SQLite ([CVE-2025-7458](https://security-tracker.debian.org/tracker/CVE-2025-7458)) | The database image removes the unused GPG utilities and their SQLite library. Package signature verification and PostgreSQL encryption remain available. The app has a separate, newer SQLite. |
+| GNU C Library ([CVE-2026-5450](https://security-tracker.debian.org/tracker/CVE-2026-5450)) | Open in the database image. Four Debian package matches share one source. The supported workflow does not ask PostgreSQL to perform the affected formatted input operation. Retain the current database platform and check text ordering after upgrade. A change of locale libraries can [invalidate existing indexes](https://www.postgresql.org/docs/15/sql-altercollation.html). |
+
+The two former curl libraries were required by the packaged OCR and PDF tools. Each matched the same eight advisories. The first regular upstream releases with fixes are listed below.
+
+- 8.21.0 — [CVE-2026-10536](https://curl.se/docs/CVE-2026-10536.html), [CVE-2026-11856](https://curl.se/docs/CVE-2026-11856.html), [CVE-2026-8926](https://curl.se/docs/CVE-2026-8926.html), [CVE-2026-9079](https://curl.se/docs/CVE-2026-9079.html)
+- 8.22.0 — [CVE-2026-18924](https://curl.se/docs/CVE-2026-18924.html), [CVE-2026-19931](https://curl.se/docs/CVE-2026-19931.html)
+- 8.23.0 — [CVE-2026-86414](https://curl.se/docs/CVE-2026-86414.html), [CVE-2026-92388](https://curl.se/docs/CVE-2026-92388.html)
+
+Only the installed libraries in the final containers are covered by these dispositions. Build tools and older image layers can include additional files. Local builds take longer because they compile the two import tools from signed Debian repositories. The app image includes the source archives and build script in `/usr/share/doc/arkhammirror`. The custom packages carry a `+arkham1` suffix. Rebuild the image to update them. The main release workflow refreshes native package stages. Check the inventories, library versions and installed import tests whenever these packages change.
+
+Keep the default offline mode, use trusted OCR models, and back up both the database and the file volume. The separate worker reduces the consequences of parser failures. Imported files can still interrupt processing. These checks cover specific advisories and ordinary workflows. Remote and team use remain unsupported.
+
 ## Prior candidate checks
 
 On December 2, 2026, the Linux amd64 image built locally from `caa9e3d` passed 2,857 tests across 27 packages with no failures, errors or skips. Additional checks covered the browser project picker, upload and search, the same case with a cached MiniLM model, recovery of a scanned PDF from 2.2.0, an older backup restore and the shared document workflows. Testing used synthetic data. Live LLM responses, GPU OCR and large case collections remain outside this coverage.

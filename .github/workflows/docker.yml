@@ -54,6 +54,8 @@ jobs:
           pull: true
           load: true
           tags: shattered:local
+          # Images eligible for publication must use fresh Debian sources and packages.
+          no-cache-filters: ${{ github.ref == 'refs/heads/main' && 'tesseract,poppler,runtime' || '' }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
@@ -69,6 +71,7 @@ jobs:
           pull: true
           load: true
           tags: shattered-postgres:local
+          no-cache-filters: ${{ github.ref == 'refs/heads/main' && 'database' || '' }}
           labels: |
             org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
             org.opencontainers.image.revision=${{ github.sha }}
