@@ -1,0 +1,32 @@
+# Explicit outbound access only. Never changes the loopback listener.
+# Run "python scripts/local.py up --providers" after reviewing docs/local-network.md.
+services:
+  app:
+    networks:
+      - providers
+    dns: !reset []
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      ARKHAM_OFFLINE_MODE: "false"
+      HF_HUB_OFFLINE: "0"
+      TRANSFORMERS_OFFLINE: "0"
+      LLM_ENDPOINT: ${LLM_ENDPOINT:-}
+      LM_STUDIO_URL: ${LM_STUDIO_URL:-}
+      LLM_API_KEY: ${LLM_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      GROQ_API_KEY: ${GROQ_API_KEY:-}
+      TOGETHER_API_KEY: ${TOGETHER_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GOOGLE_VISION_API_KEY: ${GOOGLE_VISION_API_KEY:-}
+      TINEYE_API_KEY: ${TINEYE_API_KEY:-}
+      VLM_ENDPOINT: ${VLM_ENDPOINT:-}
+      VLM_API_KEY: ${VLM_API_KEY:-}
+      EMBED_API_URL: ${EMBED_API_URL:-}
+      EMBED_API_KEY: ${EMBED_API_KEY:-}
+
+networks:
+  providers:
+    driver: bridge
+    enable_ipv6: false
