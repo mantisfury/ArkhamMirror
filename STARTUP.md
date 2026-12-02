@@ -30,6 +30,8 @@ Open http://localhost:8100 and enter the one-time token in the setup screen. The
 
 ## Upgrading existing Docker installations
 
+Review the access changes before scheduling an upgrade, especially if multiple people use the installation. [Known limitations for existing accounts and case files](docs/known-limitations.md#existing-accounts-and-case-files)
+
 Preserve the original Compose project and its database and document volumes. Save a copy of your .env. A populated database needs its original PostgreSQL password. If an old installation relied on the documented default, set its actual current password in .env before starting this version. The configuration generator is for fresh installations only. Changing the environment variable alone does not rotate a password in an existing database.
 
 1. Before replacing the running release, stop the app's writes, take a PostgreSQL logical backup and a backup of the complete document volume, and verify you can read both. Keep the previous image reference so both volumes can be restored together if required.

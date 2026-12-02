@@ -15,7 +15,7 @@
 
 </div>
 
-**Deployment scope for this revision:** Use the default local Docker installation for one operator on a trusted machine. Shared LAN, public proxy, and multi-organization hosting remain unqualified. Existing accounts retain their data. The legacy investigation and administration features require the installation owner on a single-organization database. See [installation and upgrade instructions](STARTUP.md#upgrading-existing-docker-installations).
+**Recommended deployment.** Use the default Docker installation for one investigator on a trusted machine. Shared and internet-facing deployments remain experimental. Existing accounts retain their data, with access restrictions for older features. [Known limitations and test results](docs/known-limitations.md) · [Upgrade instructions](STARTUP.md#upgrading-existing-docker-installations)
 
 <details>
 <summary><strong>Screenshots</strong> (click to expand)</summary>
@@ -318,7 +318,7 @@ For the permissions, export changes and recovery procedure in the document secur
 |-----------|------------|
 | **Runtime** | Python 3.10+ |
 | **API Framework** | FastAPI with async/await |
-| **Database** | PostgreSQL 14+ with pgvector extension |
+| **Database** | PostgreSQL 15+ with pgvector extension |
 | **Job Queue** | PostgreSQL (SKIP LOCKED pattern) |
 | **Vector Store** | pgvector (PostgreSQL extension) |
 
@@ -342,7 +342,7 @@ For the permissions, export changes and recovery procedure in the document secur
 | **NER** | spaCy (en_core_web_sm/lg/trf) |
 | **OCR** | Tesseract, optional PaddleOCR, Vision LLM (Qwen-VL local, or cloud GPT-4o/Claude) |
 | **Embeddings** | sentence-transformers, OpenAI |
-| **Reverse Image Search** | TinEye, Google Vision, SerpAPI (optional APIs for Media Forensics) |
+| **Reverse Image Search** | TinEye and Google Vision (optional APIs for Media Forensics) |
 
 ---
 
@@ -352,14 +352,14 @@ For the permissions, export changes and recovery procedure in the document secur
 
 - Python 3.10+
 - Node.js 22+ (for local UI development only)
-- PostgreSQL 14+ with pgvector extension
+- PostgreSQL 15+ with pgvector extension
 
 ### Installation
 
 ```bash
 # Clone the repository
-git clone https://github.com/yourusername/SHATTERED.git
-cd SHATTERED
+git clone https://github.com/mantisfury/ArkhamMirror.git
+cd ArkhamMirror
 
 # Install the Frame
 cd packages/arkham-frame
@@ -597,7 +597,7 @@ SHATTERED is **100% air-gap capable** when configured correctly. Deploy in isola
 
 ### Requirements
 
-- PostgreSQL 14+ with pgvector extension
+- PostgreSQL 15+ with pgvector extension
 - Local LLM server (LM Studio, Ollama, or vLLM)
 - Pre-cached embedding models
 

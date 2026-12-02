@@ -209,15 +209,16 @@ jobs:
         if: always()
         run: docker compose down -v
 
-      - name: Publish the tested local image
+      - name: Publish the tested application and database images
         id: publish
+        shell: bash
         if: github.event_name != 'pull_request'
         env:
           IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           while IFS= read -r tag; do
             [[ -n "$tag" ]] || continue
-            db_tag="${tag%:*}-postgres:${tag##*:}"
+            db_tag="${tag}-postgres"
             docker tag shattered-postgres:local "$db_tag"
             docker push "$db_tag"
             docker push "$tag" | tee "$RUNNER_TEMP/arkham-image-push.log"

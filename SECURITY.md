@@ -1,6 +1,6 @@
 # SHATTERED Security Guide
 
-**Current support scope.** The release candidate targets one operator on a trusted local Docker host. Existing multi-organization installations cannot use legacy casework or installation maintenance through the web API. The Traefik examples below describe an experimental configuration. Keep shared and public deployments restricted pending a separate review. [Installation and upgrade guidance](STARTUP.md#upgrading-existing-docker-installations)
+**Current support scope.** This release targets one operator on a trusted local Docker host. Shared hosting and the Traefik configuration below remain experimental. [Known limitations, account restrictions and test results](docs/known-limitations.md) · [Installation and upgrade guidance](STARTUP.md#upgrading-existing-docker-installations)
 
 
 This document covers security best practices for deploying and operating SHATTERED.
