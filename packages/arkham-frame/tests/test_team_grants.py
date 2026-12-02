@@ -30,7 +30,7 @@ def group(worker_database_url):
                     ('A','A',:org,NULL), ('B','B',:org,NULL), ('C','unknown',NULL,NULL)"""), {"org": org})
             members = []
             for i, role in enumerate(("admin", "admin", "analyst", "analyst", "viewer")):
-                user = SimpleNamespace(id=uuid4(), tenant_id=org)
+                user = SimpleNamespace(id=uuid4(), tenant_id=org, session_revision=0)
                 db.execute(text("""INSERT INTO arkham_auth.users
                         (id,tenant_id,email,hashed_password,is_active,is_superuser,is_verified,role)
                         VALUES (:id,:tenant_id,:email,'',true,:owner,true,:role)"""),
@@ -53,6 +53,9 @@ def test_project_grants_and_supervision(group):
     rejected(403, team._projects, db, viewer)
     assert team._enable(db, owner)["enabled"]
     assert team._enable(db, owner)["enabled"]
+    rejected(403, team._projects, db, lead)
+    for person in (admin, lead, other, viewer):
+        person.session_revision = 1
     assert team._projects(db, lead)["items"] == []
     assert len(team._projects(db, admin)["items"]) == 2
     grant = team._grant
@@ -90,6 +93,8 @@ def test_project_grants_and_supervision(group):
 def test_old_rights_never_return(group, transition):
     db, owner, admin, lead, _, viewer = group
     team._enable(db, owner)
+    for person in (admin, lead, viewer):
+        person.session_revision = 1
     team._grant(db, admin, "assignment", True, lead.id, project_id="A")
     team._grant(db, admin, "supervisor", True, lead.id, viewer.id)
     team._grant(db, lead, "delegation", True, lead.id, viewer.id, "A")
@@ -105,5 +110,8 @@ def test_old_rights_never_return(group, transition):
     }
     for sql in changes[transition]:
         db.execute(text(sql), dict(lead=lead.id, viewer=viewer.id, org=owner.tenant_id))
+    if transition == "active":
+        rejected(403, team.check_team_project, db, viewer, "A")
+        viewer.session_revision = 3
     assert not team._access(db, admin)["delegations"]
     rejected(404, team.check_team_project, db, viewer, "A")

@@ -89,6 +89,9 @@ async def require_api_access(
     installation = await session.get(Installation, 1)
     if installation is None:
         raise HTTPException(status_code=503, detail="Installation state is unavailable")
+    if (installation.team_enabled and module == "fastapi_users.router.users"
+            and name not in {"me", "update_me"} and request.method not in {"GET", "HEAD"}):
+        raise HTTPException(status_code=403, detail="Use the owner account management page")
     team_route = is_team_route(request)
     if team_route:
         response.headers["Cache-Control"] = "private, no-store"

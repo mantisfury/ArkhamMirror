@@ -66,7 +66,17 @@ def verify(client):
     call(client, "DELETE", f"team/supervisors/{aid}/{vid}", headers=admin)
     call(client, "GET", case + "documents/" + doc, 404, headers=viewer)
     assert call(client, "GET", "team/projects", headers=viewer)["items"] == []
-    print("Installed team permission checks and restart passed.")
+    owner_id = call(client, "GET", "auth/me", headers=owner)["id"]
+    call(client, "PATCH", f"auth/tenant/users/{owner_id}", 409, headers=owner, json={"role": "viewer"})
+    call(client, "PATCH", f"auth/tenant/users/{aid}", headers=owner, json={"role": "viewer"})
+    call(client, "GET", "team/projects", 401, headers=analyst)
+    call(client, "PATCH", f"auth/tenant/users/{aid}", headers=owner, json={"role": "analyst"})
+    call(client, "GET", "team/projects", 401, headers=analyst)
+    assert not call(client, "GET", "team/projects", headers=login(client, "analyst"))["items"]
+    call(client, "PATCH", "auth/users/me", headers=viewer, json={"password": os.environ["ARKHAM_TEST_PASSWORD"]})
+    call(client, "GET", "team/status", 401, headers=viewer)
+    call(client, "GET", "team/status", headers=login(client, "viewer"))
+    print("Installed team permission checks, account changes and restart passed.")
 
 
 if __name__ == "__main__":

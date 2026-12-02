@@ -1,7 +1,7 @@
 """Authentication schemas."""
 
 from datetime import datetime
-from typing import Optional
+from typing import Literal, Optional
 import uuid
 
 from fastapi_users import schemas
@@ -20,14 +20,16 @@ class UserRead(schemas.BaseUser[uuid.UUID]):
 class UserCreate(schemas.BaseUserCreate):
     """User create schema."""
     display_name: Optional[str] = None
-    role: str = "analyst"
+    role: Literal["admin", "analyst", "viewer"] = "viewer"
+    password: str = Field(min_length=8)
     tenant_id: Optional[uuid.UUID] = None  # Set by system for tenant-scoped registration
 
 
 class UserUpdate(schemas.BaseUserUpdate):
     """User update schema."""
     display_name: Optional[str] = None
-    role: Optional[str] = None
+    role: Literal["admin", "analyst", "viewer"] | None = None
+    password: Optional[str] = Field(default=None, min_length=8)
 
     def create_update_dict(self):
         # FastAPI Users calls this method for self-service profile changes.

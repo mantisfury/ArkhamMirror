@@ -30,6 +30,18 @@ def create_schema(conn):
             tenant_id uuid NOT NULL, actor_id uuid NOT NULL, action text NOT NULL,
             project_id text, subject_id text
         )""",
+        """CREATE FUNCTION arkham_auth.invalidate_team_sessions() RETURNS trigger
+        LANGUAGE plpgsql AS $$
+        BEGIN
+            NEW.session_revision := OLD.session_revision + 1;
+            RETURN NEW;
+        END $$""",
+        """CREATE TRIGGER invalidate_team_sessions BEFORE UPDATE ON arkham_auth.users
+        FOR EACH ROW WHEN (
+            (OLD.role, OLD.is_active, OLD.tenant_id, OLD.is_superuser, OLD.hashed_password)
+            IS DISTINCT FROM
+            (NEW.role, NEW.is_active, NEW.tenant_id, NEW.is_superuser, NEW.hashed_password)
+        ) EXECUTE FUNCTION arkham_auth.invalidate_team_sessions()""",
         # Cover all account-management paths, including the built-in users router.
         """CREATE FUNCTION arkham_auth.clear_team_account() RETURNS trigger
         LANGUAGE plpgsql AS $$

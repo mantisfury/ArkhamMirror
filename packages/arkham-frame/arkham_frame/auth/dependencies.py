@@ -6,6 +6,8 @@ from typing import AsyncGenerator, Optional
 
 from fastapi import Depends, HTTPException, status
 from fastapi_users import FastAPIUsers
+from fastapi_users.jwt import decode_jwt, generate_jwt
+from jwt import PyJWTError
 from fastapi_users.authentication import (
     AuthenticationBackend,
     BearerTransport,
@@ -46,6 +48,10 @@ async def create_db_and_tables():
             ALTER TABLE arkham_auth.installation
             ADD COLUMN IF NOT EXISTS team_enabled BOOLEAN NOT NULL DEFAULT FALSE
         """))
+        await conn.execute(text("""
+            ALTER TABLE arkham_auth.users
+            ADD COLUMN IF NOT EXISTS session_revision INTEGER NOT NULL DEFAULT 0
+        """))
         # Existing installations retain their owner and never re-enter bootstrap.
         # An already-shared database cannot be treated as a single tenant later.
         await conn.execute(text("""
@@ -73,9 +79,28 @@ async def get_user_manager(user_db=Depends(get_user_db)):
     yield UserManager(user_db)
 
 
+class AccountStrategy(JWTStrategy):
+    """Require a fresh login after a team account's access or password changes."""
+
+    async def write_token(self, user):
+        claims = {"sub": str(user.id), "aud": self.token_audience, "rev": user.session_revision}
+        return generate_jwt(claims, self.encode_key, self.lifetime_seconds, algorithm=self.algorithm)
+
+    async def read_token(self, token, user_manager):
+        user = await super().read_token(token, user_manager)
+        if user is None:
+            return None
+        try:
+            claims = decode_jwt(token, self.decode_key, self.token_audience, algorithms=[self.algorithm])
+        except PyJWTError:
+            return None
+        # Existing logins issued before this migration belong to revision zero.
+        return user if claims.get("rev", 0) == user.session_revision else None
+
+
 def get_jwt_strategy() -> JWTStrategy:
     """Create JWT strategy."""
-    return JWTStrategy(secret=SECRET_KEY, lifetime_seconds=JWT_LIFETIME)
+    return AccountStrategy(secret=SECRET_KEY, lifetime_seconds=JWT_LIFETIME)
 
 
 # Transport and backend

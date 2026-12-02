@@ -28,10 +28,13 @@ def _status(conn, user, *, lock=False):
                         AND NOT EXISTS (SELECT 1 FROM arkham_auth.tenants WHERE id<>t.id) AS eligible
              FROM arkham_auth.installation i
              CROSS JOIN arkham_auth.users u JOIN arkham_auth.tenants t ON t.id=u.tenant_id
-             WHERE i.id=1 AND u.id=:id AND t.id=:tenant AND t.is_active AND u.is_active"""
+             WHERE i.id=1 AND u.id=:id AND t.id=:tenant AND t.is_active AND u.is_active
+               AND u.session_revision=:revision"""
     if lock:
         sql += " FOR UPDATE OF i FOR SHARE OF u, t"
-    row = conn.execute(text(sql), {"id": user.id, "tenant": user.tenant_id}).mappings().one_or_none()
+    row = conn.execute(text(sql), {
+        "id": user.id, "tenant": user.tenant_id, "revision": user.session_revision
+    }).mappings().one_or_none()
     if row is None or row["role"] not in {"admin", "analyst", "viewer"}:
         raise HTTPException(403, "Active account required")
     return dict(row, can_enable=row["owner"] and row["eligible"] and not row["enabled"])
@@ -126,6 +129,10 @@ def _enable(conn, user):
     team_schema.create_schema(conn)
     team_casework.create_schema(conn)
     conn.execute(text("UPDATE arkham_auth.installation SET team_enabled=TRUE WHERE id=1"))
+    conn.execute(text("""
+        UPDATE arkham_auth.users SET session_revision=session_revision+1
+        WHERE tenant_id=:org AND id<>:owner
+    """), {"org": user.tenant_id, "owner": user.id})
     audit_team(conn, user, "team.enabled")
     return dict(state, enabled=True, can_enable=False)
 

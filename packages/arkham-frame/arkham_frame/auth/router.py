@@ -266,7 +266,7 @@ async def create_tenant_user(
         hashed_password=password_helper.hash(data.password),
         tenant_id=user.tenant_id,
         display_name=data.display_name,
-        role=data.role if data.role in ["admin", "analyst", "viewer"] else "analyst",
+        role=data.role,
         is_active=True,
         is_verified=True,
     )
@@ -318,6 +318,9 @@ async def update_tenant_user(
         raise HTTPException(status_code=404, detail="User not found")
     if target_user.is_superuser and not user.is_superuser:
         raise HTTPException(status_code=403, detail="Installation owner required")
+
+    if target_user.is_superuser and (data.role not in (None, "admin") or data.is_active is False):
+        raise HTTPException(status_code=409, detail="The installation owner must remain an active admin")
 
     # Track changes for audit
     changes = {}
