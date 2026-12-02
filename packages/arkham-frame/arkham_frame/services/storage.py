@@ -84,7 +84,7 @@ class StorageService:
         "projects": "projects",
     }
 
-    def __init__(self, config=None):
+    def __init__(self, config=None, db=None):
         """
         Initialize StorageService.
 
@@ -92,6 +92,7 @@ class StorageService:
             config: ConfigService instance for settings
         """
         self.config = config
+        self.db = db
         self.base_path: Optional[Path] = None
         self.max_file_size_mb: int = 500
         self.cleanup_temp_after_hours: int = 24
@@ -177,13 +178,21 @@ class StorageService:
         # Validate and sanitize path
         safe_path = self._sanitize_path(path)
 
-        # Generate storage ID
-        storage_id = self._generate_storage_id(category, safe_path)
-
-        # Determine full path
         if category not in self.STORAGE_CATEGORIES:
-            category = "documents"
+            raise InvalidPathError("Unknown storage category")
         full_path = self.base_path / self.STORAGE_CATEGORIES[category] / safe_path
+        if category == "documents":
+            # Keep the database reference short regardless of filename length.
+            if not metadata or not metadata.get("tenant_id") or not metadata.get("document_id"):
+                raise InvalidPathError("An original requires an organization and a document")
+            parts = Path(safe_path).parts
+            if (len(parts) != 5 or parts[0] != metadata["tenant_id"]
+                    or parts[-2] != metadata["document_id"]
+                    or full_path.resolve() != full_path or full_path.exists()):
+                raise InvalidPathError("Invalid original file location")
+            storage_id = f"documents:{uuid.uuid4().hex}"
+        else:
+            storage_id = self._generate_storage_id(category, safe_path)
 
         # Ensure parent directory exists
         full_path.parent.mkdir(parents=True, exist_ok=True)
@@ -232,7 +241,7 @@ class StorageService:
         """
         self._ensure_initialized()
 
-        file_info = self._metadata_cache.get(storage_id)
+        file_info = await self.get_file_info(storage_id)
         if not file_info:
             raise FileNotFoundError(f"File not found: {storage_id}")
 
@@ -259,10 +268,23 @@ class StorageService:
         """
         self._ensure_initialized()
 
-        file_info = self._metadata_cache.get(storage_id)
+        file_info = await self.get_file_info(storage_id)
         if not file_info:
             return False
 
+        return await self._remove(file_info)
+
+    async def _discard_uncommitted(self, storage_id: str, doc_id: str) -> None:
+        """Roll back only the new file belonging to this failed insertion."""
+        info = self._metadata_cache.get(storage_id)
+        if info and info.metadata.get("document_id") == doc_id:
+            await self._remove(info)
+
+    async def _remove(self, file_info: FileInfo) -> bool:
+        """Remove the exact entry authorized before the document row was deleted."""
+        storage_id = file_info.storage_id
+        if self._metadata_cache.get(storage_id) is not file_info:
+            return False
         full_path = self.base_path / file_info.path
 
         try:
@@ -283,7 +305,7 @@ class StorageService:
         """Check if a file exists."""
         self._ensure_initialized()
 
-        file_info = self._metadata_cache.get(storage_id)
+        file_info = await self.get_file_info(storage_id)
         if not file_info:
             return False
 
@@ -293,7 +315,35 @@ class StorageService:
     async def get_file_info(self, storage_id: str) -> Optional[FileInfo]:
         """Get file information without retrieving content."""
         self._ensure_initialized()
-        return self._metadata_cache.get(storage_id)
+        info = self._metadata_cache.get(storage_id)
+        if not info or info.storage_id != storage_id:
+            return None
+        if not storage_id.startswith("documents:") and "document_id" not in info.metadata:
+            return info
+
+        from arkham_frame.middleware.tenant import get_current_tenant_id
+        owner = get_current_tenant_id()
+        doc_id = info.metadata.get("document_id")
+        if not owner or not doc_id or not self.db:
+            return None
+        # Old files lack a tenant tag. Require a live, owned document that
+        # references this exact original, including for tagged files.
+        parts = Path(info.path).parts
+        tag = info.metadata.get("tenant_id")
+        if tag is not None and (tag != str(owner) or parts[:2] != ("documents", tag)):
+            return None
+        if (len(parts) != (6 if tag else 5) or parts[0] != "documents"
+                or parts[-2] != doc_id or parts[-1] != info.filename):
+            return None
+        path = self.base_path / info.path
+        if path.resolve() != path:
+            return None
+        row = await self.db.fetch_one(
+            """SELECT id FROM arkham_frame.documents
+               WHERE id=:id AND storage_id=:storage AND tenant_id=:owner""",
+            {"id": doc_id, "storage": storage_id, "owner": str(owner)},
+        )
+        return info if row else None
 
     # =========================================================================
     # Temp File Operations
@@ -404,10 +454,11 @@ class StorageService:
         self._ensure_initialized()
 
         results = []
-        for storage_id, file_info in self._metadata_cache.items():
+        for storage_id, file_info in list(self._metadata_cache.items()):
             if storage_id.startswith(f"{category}:"):
                 if not prefix or file_info.path.startswith(prefix):
-                    results.append(file_info)
+                    if await self.get_file_info(storage_id):
+                        results.append(file_info)
 
         # Sort by modified date descending
         results.sort(key=lambda f: f.modified_at, reverse=True)
@@ -491,9 +542,12 @@ class StorageService:
         self._ensure_initialized()
 
         # Get current file info
-        file_info = self._metadata_cache.get(storage_id)
+        file_info = await self.get_file_info(storage_id)
         if not file_info:
             raise FileNotFoundError(f"File not found: {storage_id}")
+
+        if "document_id" in file_info.metadata:
+            raise StorageError("Move the document's project link without moving its original")
 
         # Read content
         content, metadata = await self.retrieve(storage_id)

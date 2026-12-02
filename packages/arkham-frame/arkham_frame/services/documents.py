@@ -295,13 +295,10 @@ class DocumentService:
         doc_id = str(uuid.uuid4())
         now = datetime.utcnow()
 
-        # Store file if storage service available
+        owner = uuid.UUID(str(owner))
+        if not filename or filename in (".", "..") or "/" in filename or "\\" in filename:
+            raise DocumentError("Expected a filename without a directory")
         storage_id = None
-        if self.storage:
-            storage_path = f"{now.year}/{now.month:02d}/{doc_id}/{filename}"
-            storage_id = await self.storage.store(
-                storage_path, content, metadata={"document_id": doc_id}
-            )
 
         # Detect mime type
         import mimetypes
@@ -311,16 +308,31 @@ class DocumentService:
         import json
         from psycopg2.extras import Json
 
+        def check_project(conn, *, lock):
+            query = """
+                SELECT id FROM arkham_frame.projects
+                WHERE id=:project AND tenant_id=:tenant
+                  AND coalesce(settings->>'status', 'active') <> 'archived'
+            """
+            row = conn.execute(text(query + (" FOR SHARE" if lock else "")),
+                               {"project": project_id, "tenant": str(owner)}).first()
+            if not row:
+                raise DocumentError("The selected project is no longer available")
+
+        committing = False
         try:
+            if self.storage:
+                # Do not hold a PostgreSQL connection or lock across async file I/O.
+                if project_id:
+                    with self.db._engine.connect() as conn:
+                        check_project(conn, lock=False)
+                storage_id = await self.storage.store(
+                    f"{owner}/{now.year}/{now.month:02d}/{doc_id}/{filename}",
+                    content, metadata={"document_id": doc_id, "tenant_id": str(owner)},
+                )
             with self.db._engine.connect() as conn:
                 if project_id:
-                    project = conn.execute(text("""
-                        SELECT id FROM arkham_frame.projects
-                        WHERE id=:project AND tenant_id=:tenant
-                          AND coalesce(settings->>'status', 'active') <> 'archived' FOR SHARE
-                    """), {"project": project_id, "tenant": str(owner)}).first()
-                    if not project:
-                        raise DocumentError("The selected project is no longer available")
+                    check_project(conn, lock=True)
                 conn.execute(
                     text(f"""
                         INSERT INTO {self.SCHEMA}.documents
@@ -344,6 +356,7 @@ class DocumentService:
                         "metadata": Json(metadata or {}),  # Wrap dict for JSONB
                     },
                 )
+                committing = True
                 conn.commit()
 
             return Document(
@@ -362,6 +375,9 @@ class DocumentService:
             )
 
         except Exception as e:
+            # Keep the evidence if a lost connection makes commit uncertain.
+            if storage_id and not committing:
+                await self.storage._discard_uncommitted(storage_id, doc_id)
             logger.error(f"Failed to create document: {e}")
             raise DocumentError(f"Document creation failed: {e}")
 
@@ -378,13 +394,18 @@ class DocumentService:
         if not self.db or not self.db._engine:
             return None
 
+        from arkham_frame.middleware.tenant import get_current_tenant_id
+        owner = get_current_tenant_id()
+        if not owner:
+            return None
+
         from sqlalchemy import text
 
         try:
             with self.db._engine.connect() as conn:
                 result = conn.execute(
-                    text(f"SELECT * FROM {self.SCHEMA}.documents WHERE id = :id"),
-                    {"id": doc_id},
+                    text(f"SELECT * FROM {self.SCHEMA}.documents WHERE id=:id AND tenant_id=:owner"),
+                    {"id": doc_id, "owner": str(owner)},
                 )
                 row = result.fetchone()
 
@@ -547,28 +568,36 @@ class DocumentService:
         if not self.db or not self.db._engine:
             return False
 
-        # Get document first for cleanup
-        doc = await self.get_document(doc_id)
-        if not doc:
-            return False
-
+        from arkham_frame.middleware.tenant import get_current_tenant_id
         from sqlalchemy import text
 
+        owner = get_current_tenant_id()
+        doc = await self.get_document(doc_id)
+        if not owner or not doc:
+            return False
+
         try:
+            # Resolve the file while its authoritative record still exists.
+            info = None
+            if self.storage and doc.storage_id:
+                info = await self.storage.get_file_info(doc.storage_id)
+                if info and info.metadata.get("document_id") != doc_id:
+                    return False
+
             with self.db._engine.connect() as conn:
-                # Delete from DB (cascades to chunks and pages)
                 result = conn.execute(
-                    text(f"DELETE FROM {self.SCHEMA}.documents WHERE id = :id"),
-                    {"id": doc_id},
+                    text(f"""DELETE FROM {self.SCHEMA}.documents
+                             WHERE id=:id AND tenant_id=:owner
+                               AND storage_id IS NOT DISTINCT FROM :storage"""),
+                    {"id": doc_id, "owner": str(owner), "storage": doc.storage_id},
                 )
                 conn.commit()
 
                 if result.rowcount == 0:
                     return False
 
-            # Clean up storage
-            if self.storage and doc.storage_id:
-                await self.storage.delete(doc.storage_id)
+            if info:
+                await self.storage._remove(info)
 
             # Clean up vectors
             if self.vectors:

@@ -43,18 +43,36 @@ async def seed_file():
     )
     content, _ = await storage.retrieve(document.storage_id)
     assert content == ORIGINAL
+    relative = (await storage.get_file_info(document.storage_id)).path
     await storage.shutdown()
-    return {"document_id": document.id, "storage_id": document.storage_id}
+    return {"document_id": document.id, "storage_id": document.storage_id, "relative": relative}
 
 
 async def verify_files(state, phase):
-    storage = StorageService(ConfigService())
+    from uuid import UUID
+    from arkham_frame.middleware.tenant import set_current_tenant_id
+
+    config = ConfigService()
+    database = DatabaseService(config)
+    await database.initialize()
+    storage = StorageService(config, db=database)
     await storage.initialize()
-    content, _ = await storage.retrieve(state["storage_id"])
-    assert content == ORIGINAL
-    marker = await storage.store(f"upgrade-checks/{phase}.txt", b"Candidate can write and read.")
-    assert (await storage.retrieve(marker))[0] == b"Candidate can write and read."
-    await storage.shutdown()
+    set_current_tenant_id(UUID(state["tenant_id"]))
+    try:
+        # This older fixture has no document owner. Verify retention offline
+        # without granting the signed-in organization access to its bytes.
+        assert await storage.get_file_info(state["storage_id"]) is None
+        original = (storage.base_path / state["relative"]).resolve()
+        assert original.is_relative_to(storage.base_path)
+        assert original.read_bytes() == ORIGINAL
+        marker = await storage.store(
+            f"upgrade-checks/{phase}.txt", b"Candidate can write and read.", category="temp"
+        )
+        assert (await storage.retrieve(marker))[0] == b"Candidate can write and read."
+        assert await storage.delete(marker)
+    finally:
+        set_current_tenant_id(None)
+        await database.shutdown()
 
 
 def seed(client):

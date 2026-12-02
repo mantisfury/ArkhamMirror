@@ -185,6 +185,8 @@ class ArkhamFrame:
             from arkham_frame.services.entities import EntityService
             from arkham_frame.services.projects import ProjectService
 
+            if self.storage is not None:
+                self.storage.db = self.db
             self.documents = DocumentService(
                 db=self.db, vectors=self.vectors, storage=self.storage, config=self.config
             )
