@@ -16,7 +16,6 @@ jobs:
     runs-on: ubuntu-latest
     env:
       POSTGRES_PASSWORD: release_test_disposable
-      COMPOSE_FILE: docker-compose.yml:.github/tests/compose.offline.yml
     steps:
       - name: Free disk space
         run: |
@@ -79,16 +78,14 @@ jobs:
 
       - name: Test the release candidate with PostgreSQL
         run: |
-          docker compose up -d --no-build --wait --wait-timeout 240
+          python3 scripts/test_local.py
+          python3 scripts/local.py up
+          python3 scripts/local.py status
+          python3 scripts/test_local.py --running
           test "$(docker inspect --format '{{.RestartCount}}' "$(docker compose ps -q postgres)")" = 0
-          test "$(docker compose port app 8100)" = "127.0.0.1:8100"
-          docker compose -f docker-compose.yml config --format json |
-            jq -e '(.services.postgres.ports // []) == []'
+          test "$(docker compose port browser 8100)" = "127.0.0.1:8100"
           test "$(docker compose exec -T app id -u)" = 10001
-          DOMAIN=arkham.invalid ACME_EMAIL=ci@example.org docker compose \
-            -f docker-compose.yml -f docker-compose.traefik.yml config --format json |
-            jq -e '(.services.app.ports // []) == [] and (.services.postgres.ports // []) == []
-              and ([.services.traefik.ports[].target] | sort) == [80, 443]'
+          bash .github/tests/local_privacy.sh
           ARKHAM_TEST_OWNER_PASSWORD="$(openssl rand -hex 24)"
           export ARKHAM_TEST_OWNER_PASSWORD
           ARKHAM_TEST_SETUP_TOKEN="$(docker compose exec -T app python -m arkham_frame.auth.bootstrap)" \
@@ -96,19 +93,14 @@ jobs:
           docker compose exec -T -e ARKHAM_TEST_OWNER_PASSWORD app python - < .github/tests/ocr_smoke.py
           docker compose exec -T -e ARKHAM_TEST_OWNER_PASSWORD app python - create < .github/tests/casework_smoke.py
           docker compose restart app
-          docker compose up -d --no-build --wait --wait-timeout 240
+          python3 scripts/local.py up
           docker compose exec -T -e ARKHAM_TEST_OWNER_PASSWORD app python - restart < .github/tests/casework_smoke.py
 
+          npm ci --ignore-scripts --prefix .github/tests/browser
+          node .github/tests/browser/local_sessions.cjs http://127.0.0.1:8100
+
       - name: Run all backend suites against the installed release candidate
-        run: |
-          docker compose exec -T postgres createdb -U arkham arkham_release_tests
-          docker run --rm --network "container:$(docker compose ps -q app)" \
-            --entrypoint sh -w /review -v "$PWD:/review:ro" \
-            -e ARKHAM_TEST_DATABASE_URL=postgresql://arkham:release_test_disposable@postgres:5432/arkham_release_tests \
-            -e ARKHAM_OFFLINE_MODE=true -e HF_HUB_OFFLINE=1 shattered:local -ec '
-              pip install --target=/tmp/harness pytest==9.2.0 pytest-asyncio==1.5.0
-              PYTHONPATH=/tmp/harness python .github/tests/all_packages.py
-            '
+        run: bash .github/tests/installed_suites.sh
 
       # The suite above separates the two HTTP checks by a rate-limit window.
       - name: Verify shared document workflows across organizations
@@ -121,7 +113,6 @@ jobs:
 
       - name: Upgrade 2.2.0 and recover an older scan through the browser
         run: |
-          npm ci --ignore-scripts --prefix .github/tests/browser
           bash .github/tests/upgrade_casework.sh shattered:local shattered-postgres:local
 
       - name: Install Syft

@@ -2,6 +2,7 @@
 # Run on a Linux Docker host with Node 20+ and Chrome or Chromium installed.
 set -euo pipefail
 umask 077
+source .github/tests/file_worker.sh
 previous=ghcr.io/mantisfury/arkhammirror@sha256:06f96da05c1cacb1dced4a75ec7708d961a9af51559dc4ad004ef03c72c43bdc
 candidate=${1:-shattered:local}
 postgres=${2:-shattered-postgres:local}
@@ -19,6 +20,7 @@ signing_secret=$(random_secret)
 
 cleanup() {
     docker rm -fv "$app" "$pg" >/dev/null 2>&1 || true
+    stop_worker "$id"
     docker network rm "$net" >/dev/null 2>&1 || true
     docker volume rm "$id-files" >/dev/null 2>&1 || true
 }
@@ -34,7 +36,11 @@ healthy() {
     return 1
 }
 start_app() {
-    docker run -d --name "$app" --network "$net" --health-interval=2s \
+    local socket=()
+    if [[ "$1" == "$candidate" ]]; then
+        socket=(-v "$id-socket:/run/arkham-worker:ro")
+    fi
+    docker run -d "${socket[@]}" --name "$app" --network "$net" --health-interval=2s \
         -e DATABASE_URL="postgresql://arkham:$db_password@database:5432/arkhamdb" \
         -e AUTH_SECRET_KEY="$signing_secret" -e ARKHAM_SERVE_SHELL=true \
         -e ARKHAM_OFFLINE_MODE=true -e HF_HUB_OFFLINE=1 \
@@ -54,6 +60,8 @@ docker run -d --name "$pg" --network "$net" --network-alias database \
     -e POSTGRES_DB=arkhamdb -e POSTGRES_USER=arkham -e POSTGRES_PASSWORD="$db_password" \
     --health-cmd='pg_isready -q -h 127.0.0.1 -U arkham -d arkhamdb' --health-interval=2s \
     "$postgres" >/dev/null
+start_worker "$id" "$candidate"
+healthy "$id-worker"
 healthy "$pg"
 start_app "$previous"
 ARKHAM_TEST_SETUP_TOKEN=$(docker exec "$app" python -m arkham_frame.auth.bootstrap)

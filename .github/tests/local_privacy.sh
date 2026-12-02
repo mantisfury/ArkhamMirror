@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Run against the fresh disposable release stack.
+set -euo pipefail
+base=http://127.0.0.1:8100
+for url in "$base/" "$base/api/auth/setup-required"; do
+    curl -fsS -o /dev/null -D - "$url" | grep -i "content-security-policy:.*connect-src 'self'"
+    for header in 'Host: example.org' 'Origin: http://example.org' 'Sec-Fetch-Site: cross-site'; do
+        test "$(curl -sS -H "$header" -o /dev/null -w '%{http_code}' "$url")" = 403
+    done
+done
+# Check both the control case and absence of an in-process fallback.
+docker compose exec -T app python - <<'PY'
+from arkham_frame.file_worker import process_file, required
+assert required()
+result = process_file("packet", b'{"packet":{"name":"Demo"},"contents":[]}')
+assert result["packet"]["name"] == "Demo"
+PY
+docker run --rm -i --network none --entrypoint python shattered:local - <<'PY'
+from arkham_frame.file_worker import WorkerError, process_file, required
+assert required()
+try:
+    process_file("packet", b'{"packet":{"name":"Demo"},"contents":[]}')
+except WorkerError:
+    pass
+else:
+    raise AssertionError("Expected refusal without an isolated worker")
+PY
+echo "Local browser policy and required worker checks passed."
+docker compose exec -T app python - < .github/tests/file_worker_smoke.py
+python3 .github/tests/offline_model.py shattered:local
