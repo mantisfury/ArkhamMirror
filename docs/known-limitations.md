@@ -20,16 +20,19 @@ Using a cloud model or an external image service can send case material to that 
 
 ## Working with cases after the casework update
 
-- Project selection persists across restarts and applies to the whole organization. A new upload uses the project selected when intake begins. Older projects with no recorded owner stay hidden. [Review the recovery procedure](document-security-upgrade.md) before assigning a project. Records in older shard tables may need to be recreated.
+- Project selection persists across restarts and applies to the whole organization. A new upload uses the project selected when intake begins. Ask AI searches that case. Switch the header to Global to choose a different case in the chat panel. Older projects with no recorded owner stay hidden. [Review the recovery procedure](document-security-upgrade.md) before assigning a project. Records in older shard tables may need to be recreated.
 - Check the document status, page count and text against the original. Automatic PDF OCR runs only on pages without extracted text. A page with a text header and an image of the body can still require manual OCR. Automatic PDF OCR supports up to 100 scanned pages and has a time limit. An unreadable page, including a truly blank one, flags the job for review. Existing scans are not reprocessed during upgrade. Run document OCR on those you need to recover.
 - Repeating a parse refreshes derived text and mentions. Timeline entries from older versions or changed text can remain alongside new entries. Check for duplicates. Unowned analysis records stay hidden.
 - Keyword search works without a model. Hybrid search reports when it falls back to keywords. Vector search requires compatible embeddings. Rebuild older indexes if the model changed. Search performance on large collections has not been measured. API clients should send regular expressions to `POST /api/search/regex`.
 - Check extracted dates, claims and summaries against the original. A project summary uses up to ten documents. Graph and the curated entity list use different records. Provenance verification checks record links and cannot establish a file's authenticity.
+- Rapid navigation or multiple clients can exhaust the request limit. If the app reports HTTP 429, wait one minute and retry.
 - Settings backups contain portable preferences only. Keep separate backups of the database, file volume and private configuration. Some schedules and notification transports require optional dependencies.
 
 ## Release checks
 
 The Docker workflow runs each backend package in a separate process against disposable PostgreSQL databases. A failure, collection error or skipped test stops publication. The installed app must also process a six-document case, flag a blank image, and retain the searchable documents, project and exports after restart. The automated check runs offline. Tests for optional model and provider integrations use substitutes where needed.
+
+On December 2, 2026, the Linux amd64 image built locally from `caa9e3d` passed 2,857 tests across 27 packages with no failures, errors or skips. Additional checks covered the browser project picker, upload and search, the same case with a cached MiniLM model, recovery of a scanned PDF from 2.2.0, an older backup restore and the shared document workflows. Testing used synthetic data. Live LLM responses, GPU OCR and large case collections remain outside this coverage.
 
 ## Earlier release review
 

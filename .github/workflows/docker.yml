@@ -139,8 +139,6 @@ jobs:
           docker compose restart app
           docker compose up -d --no-build --wait --wait-timeout 240
           docker compose exec -T -e ARKHAM_TEST_OWNER_PASSWORD app python - restart < .github/tests/casework_smoke.py
-          docker compose exec -T -e ARKHAM_TEST_DATABASE_URL=postgresql://arkham:release_test_disposable@postgres:5432/arkhamdb \
-            app python - < .github/tests/document_smoke.py
 
       - name: Run all backend suites against the installed release candidate
         run: |
@@ -152,6 +150,12 @@ jobs:
               pip install --target=/tmp/harness pytest==9.2.0 pytest-asyncio==1.5.0
               PYTHONPATH=/tmp/harness python .github/tests/all_packages.py
             '
+
+      # The suite above separates the two HTTP checks by a rate-limit window.
+      - name: Verify shared document workflows across organizations
+        run: |
+          docker compose exec -T -e ARKHAM_TEST_DATABASE_URL=postgresql://arkham:release_test_disposable@postgres:5432/arkhamdb \
+            app python - < .github/tests/document_smoke.py
 
       - name: Rehearse upgrade and restore on disposable volumes
         run: bash .github/tests/upgrade_security.sh shattered:local
