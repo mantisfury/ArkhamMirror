@@ -5,15 +5,16 @@
  */
 
 import { useState } from 'react';
-import { useNavigate, useLocation } from 'react-router-dom';
+import { Navigate, useNavigate, useLocation } from 'react-router-dom';
 import { Icon } from '../../components/common/Icon';
 import { useAuth } from '../../context/AuthContext';
+import { notice } from '../../utils/session';
 import './AuthPages.css';
 
 export function LoginPage() {
   const navigate = useNavigate();
   const location = useLocation();
-  const { login, isLoading } = useAuth();
+  const { login, isLoading, isAuthenticated } = useAuth();
 
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
@@ -39,6 +40,8 @@ export function LoginPage() {
     }
   };
 
+  if (isAuthenticated) return <Navigate to={from} replace />;
+
   if (isLoading) {
     return (
       <div className="auth-page">
@@ -58,7 +61,8 @@ export function LoginPage() {
             <Icon name="Shield" size={40} />
           </div>
           <h1>Sign In</h1>
-          <p>Welcome back to SHATTERED</p>
+          <p>Sign-ins lock after 15 minutes without activity. Save your work before leaving.</p>
+          {notice() && <p role="status">{notice()}</p>}
         </div>
 
         <form onSubmit={handleSubmit} className="auth-form">

@@ -15,6 +15,8 @@ from .dependencies import (
     fastapi_users,
     auth_backend,
     current_active_user,
+    get_jwt_strategy,
+    bearer_transport,
     require_admin,
     get_async_session,
 )
@@ -56,6 +58,17 @@ router.include_router(
 )
 
 
+@router.post("/session/activity", status_code=204)
+async def session_activity(
+    user: User = Depends(current_active_user),
+    token: str = Depends(bearer_transport.scheme),
+    strategy=Depends(get_jwt_strategy),
+):
+    """Acknowledge active use. An expired sign-in cannot be renewed."""
+    await strategy.record_activity(token, user)
+    return Response(status_code=204)
+
+
 # --- Current User Endpoints ---
 
 @router.get("/me", response_model=UserRead)
@@ -84,6 +97,8 @@ async def update_current_user(
     session: AsyncSession = Depends(get_async_session),
 ):
     """Update current user's profile (display name only, not role)."""
+    if update.password is not None:
+        raise HTTPException(status_code=400, detail="Use your personal password change endpoint")
     if update.display_name is not None:
         user.display_name = update.display_name
     # Don't allow self-role change
@@ -266,7 +281,7 @@ async def create_tenant_user(
         hashed_password=password_helper.hash(data.password),
         tenant_id=user.tenant_id,
         display_name=data.display_name,
-        role=data.role if data.role in ["admin", "analyst", "viewer"] else "analyst",
+        role=data.role,
         is_active=True,
         is_verified=True,
     )
@@ -318,6 +333,11 @@ async def update_tenant_user(
         raise HTTPException(status_code=404, detail="User not found")
     if target_user.is_superuser and not user.is_superuser:
         raise HTTPException(status_code=403, detail="Installation owner required")
+
+    if target_user.is_superuser and (data.role not in (None, "admin") or data.is_active is False):
+        raise HTTPException(status_code=409, detail="The installation owner must remain an active admin")
+    if data.password is not None:
+        raise HTTPException(status_code=400, detail="Use your personal password change endpoint")
 
     # Track changes for audit
     changes = {}

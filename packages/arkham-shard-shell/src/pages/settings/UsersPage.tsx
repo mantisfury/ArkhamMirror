@@ -328,7 +328,7 @@ export function UsersPage() {
                     <Icon name="Edit2" size={16} />
                   </button>
 
-                  {user.id !== currentUser?.id && (
+                  {user.id !== currentUser?.id && !user.is_superuser && (
                     <>
                       <button
                         className="icon-btn"

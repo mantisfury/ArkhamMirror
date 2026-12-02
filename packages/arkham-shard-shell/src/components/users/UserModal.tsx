@@ -47,7 +47,7 @@ export function UserModal({ user, onClose, onSave }: UserModalProps) {
   const [email, setEmail] = useState(user?.email || '');
   const [password, setPassword] = useState('');
   const [displayName, setDisplayName] = useState(user?.display_name || '');
-  const [role, setRole] = useState<UserRole>(user?.role || 'analyst');
+  const [role, setRole] = useState<UserRole>(user?.role || 'viewer');
   const [isActive, setIsActive] = useState(user?.is_active ?? true);
   const [saving, setSaving] = useState(false);
   const [errors, setErrors] = useState<Record<string, string>>({});
@@ -64,8 +64,8 @@ export function UserModal({ user, onClose, onSave }: UserModalProps) {
 
       if (!password) {
         newErrors.password = 'Password is required';
-      } else if (password.length < 8) {
-        newErrors.password = 'Password must be at least 8 characters';
+      } else if (Array.from(password).length < 12) {
+        newErrors.password = 'Password must be at least 12 characters';
       }
     }
 
@@ -156,7 +156,7 @@ export function UserModal({ user, onClose, onSave }: UserModalProps) {
                 type="password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                placeholder="Minimum 8 characters"
+                placeholder="Minimum 12 characters"
                 className={errors.password ? 'error' : ''}
               />
               {errors.password && (
@@ -186,24 +186,25 @@ export function UserModal({ user, onClose, onSave }: UserModalProps) {
             <select
               id="user-role"
               value={role}
+              disabled={user?.is_superuser}
               onChange={(e) => setRole(e.target.value as UserRole)}
             >
-              <option value="admin">Admin - Full access, can manage users</option>
+              <option value="admin">Admin - Manage users and shared records</option>
               <option value="analyst">Analyst - Read and write access</option>
               <option value="viewer">Viewer - Read-only access</option>
             </select>
             <div className="role-descriptions">
               <div className={`role-desc ${role === 'admin' ? 'active' : ''}`}>
                 <Icon name="Shield" size={14} />
-                <span>Can manage users, settings, and all data</span>
+                <span>Manage organization users and shared records</span>
               </div>
               <div className={`role-desc ${role === 'analyst' ? 'active' : ''}`}>
                 <Icon name="FileEdit" size={14} />
-                <span>Can create, edit, and analyze data</span>
+                <span>Read and edit shared records</span>
               </div>
               <div className={`role-desc ${role === 'viewer' ? 'active' : ''}`}>
                 <Icon name="Eye" size={14} />
-                <span>Can view and export data, but not modify</span>
+                <span>Read shared records</span>
               </div>
             </div>
           </div>
@@ -219,6 +220,7 @@ export function UserModal({ user, onClose, onSave }: UserModalProps) {
                   <input
                     type="checkbox"
                     checked={isActive}
+                    disabled={user?.is_superuser}
                     onChange={(e) => setIsActive(e.target.checked)}
                   />
                   <span className="toggle-slider"></span>
@@ -228,7 +230,8 @@ export function UserModal({ user, onClose, onSave }: UserModalProps) {
                 </span>
               </label>
               <span className="form-hint">
-                Inactive users cannot log in but their data is preserved.
+                {user?.is_superuser ? 'The installation owner must remain an active administrator.'
+                  : 'Role changes and deactivation end all sign-ins for this account. Saved data is preserved.'}
               </span>
             </div>
           )}

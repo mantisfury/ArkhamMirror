@@ -28,7 +28,7 @@ CREATE TABLE IF NOT EXISTS arkham_auth.users (
     is_verified BOOLEAN NOT NULL DEFAULT false,
     tenant_id UUID NOT NULL REFERENCES arkham_auth.tenants(id) ON DELETE CASCADE,
     display_name VARCHAR(255),
-    role VARCHAR(50) NOT NULL DEFAULT 'analyst',
+    role VARCHAR(50) NOT NULL DEFAULT 'viewer',
     created_at TIMESTAMP NOT NULL DEFAULT NOW(),
     last_login TIMESTAMP,
     CONSTRAINT valid_role CHECK (role IN ('admin', 'analyst', 'viewer'))

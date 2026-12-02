@@ -20,7 +20,7 @@ _TENANT_SHARDS = frozenset({
 })
 
 _ACCOUNT_HANDLERS = frozenset({
-    "get_current_user", "get_current_tenant", "update_current_user",
+    "get_current_user", "get_current_tenant", "update_current_user", "session_activity",
     "list_tenants", "create_tenant", "list_tenant_users", "create_tenant_user",
     "update_tenant_user", "delete_tenant_user", "list_audit_events",
     "audit_statistics", "export_audit", "list_event_types",
@@ -55,6 +55,12 @@ async def require_api_access(
     if user is None:
         raise HTTPException(status_code=401, detail="Authentication required", headers={"WWW-Authenticate": "Bearer"})
     await check_active_tenant(user, session)
+
+    # Mutations by ID must go through the organization router, where owner
+    # protections, audit logging and organization boundaries are enforced.
+    if (module == "fastapi_users.router.users" and name != "update_me"
+            and request.method not in {"GET", "HEAD"}):
+        raise HTTPException(status_code=403, detail="Use the organization user management page")
 
     scoped_shard = module in _TENANT_SHARDS and has_tenant_guard(request.scope["route"].dependant)
     if scoped_shard and request.method not in {"GET", "HEAD"} and not UserRole.has_permission(user.role, "write"):

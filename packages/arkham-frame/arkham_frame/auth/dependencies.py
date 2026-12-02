@@ -9,7 +9,6 @@ from fastapi_users import FastAPIUsers
 from fastapi_users.authentication import (
     AuthenticationBackend,
     BearerTransport,
-    JWTStrategy,
 )
 from fastapi_users.db import SQLAlchemyUserDatabase
 from sqlalchemy import exists, select, text
@@ -17,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sess
 
 from ..database_url import database_url
 from .models import User, UserRole, Base, Tenant, Installation
+from .sessions import AccountStrategy, install_sessions
 from ..middleware.tenant import get_current_tenant_id, set_current_tenant_id
 from .manager import SECRET_KEY, UserManager
 
@@ -42,6 +42,8 @@ async def create_db_and_tables():
         # Create schema if not exists
         await conn.execute(text("CREATE SCHEMA IF NOT EXISTS arkham_auth"))
         await conn.run_sync(Base.metadata.create_all)
+        await conn.execute(text("ALTER TABLE arkham_auth.users ALTER COLUMN role SET DEFAULT 'viewer'"))
+        await install_sessions(conn)
         # Existing installations retain their owner and never re-enter bootstrap.
         # An already-shared database cannot be treated as a single tenant later.
         await conn.execute(text("""
@@ -69,9 +71,8 @@ async def get_user_manager(user_db=Depends(get_user_db)):
     yield UserManager(user_db)
 
 
-def get_jwt_strategy() -> JWTStrategy:
-    """Create JWT strategy."""
-    return JWTStrategy(secret=SECRET_KEY, lifetime_seconds=JWT_LIFETIME)
+def get_jwt_strategy(session: AsyncSession = Depends(get_async_session)) -> AccountStrategy:
+    return AccountStrategy(session, secret=SECRET_KEY, lifetime_seconds=JWT_LIFETIME)
 
 
 # Transport and backend

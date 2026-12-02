@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime
 from typing import Optional
 
-from fastapi import Request
+from fastapi import HTTPException, Request
 from fastapi_users import BaseUserManager, UUIDIDMixin
 import logging
 
@@ -48,6 +48,15 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
             return None
         tenant = await self.user_db.session.get(Tenant, user.tenant_id)
         return user if tenant is not None and tenant.is_active else None
+
+    async def update(self, user_update, user, safe=False, request=None):
+        if user_update.password is not None or user_update.email is not None:
+            current = user_update.current_password
+            if not current or not self.password_helper.verify_and_update(
+                current.get_secret_value(), user.hashed_password
+            )[0]:
+                raise HTTPException(403, "Current password required")
+        return await super().update(user_update, user, safe=safe, request=request)
 
     async def on_after_register(self, user: User, request: Optional[Request] = None):
         """Called after a user registers."""
