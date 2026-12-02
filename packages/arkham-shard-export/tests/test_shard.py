@@ -74,10 +74,21 @@ def mock_frame(mock_db, mock_events, mock_storage):
 
 
 @pytest.fixture
-async def initialized_shard(mock_frame):
+async def initialized_shard(mock_frame, tmp_path):
     """Create an initialized ExportShard."""
     shard = ExportShard()
     await shard.initialize(mock_frame)
+    shard._export_dir = str(tmp_path)
+    from fastapi import FastAPI
+
+    mock_frame.app = FastAPI()
+
+    @mock_frame.app.get("/api/documents/items")
+    @mock_frame.app.get("/api/entities/items")
+    @mock_frame.app.get("/api/claims/")
+    async def source():
+        return {"items": [{"id": "sample-1", "title": "Sample"}]}
+
     return shard
 
 
@@ -397,7 +408,7 @@ class TestFormatsAndTargets:
 
         # Check placeholder status
         pdf_format = next(f for f in formats if f.format == ExportFormat.PDF)
-        assert pdf_format.placeholder is True
+        assert pdf_format.placeholder is False
 
         json_format = next(f for f in formats if f.format == ExportFormat.JSON)
         assert json_format.placeholder is False
@@ -449,8 +460,8 @@ class TestFileGeneration:
         import json
         with open(file_path, "r") as f:
             data = json.load(f)
-        assert data["target"] == "documents"
-        assert "records" in data
+        assert data["export_info"]["target"] == "documents"
+        assert data["data"][0]["id"] == "sample-1"
 
     @pytest.mark.asyncio
     async def test_generate_csv_file(self, initialized_shard, mock_frame):
@@ -471,8 +482,8 @@ class TestFileGeneration:
         assert os.path.exists(file_path)
 
     @pytest.mark.asyncio
-    async def test_generate_pdf_placeholder(self, initialized_shard, mock_frame):
-        """Test generating PDF placeholder file."""
+    async def test_generate_pdf_file(self, initialized_shard, mock_frame):
+        """Test generating a real PDF."""
         from arkham_shard_export.models import ExportJob
 
         job = ExportJob(
@@ -485,6 +496,8 @@ class TestFileGeneration:
 
         assert file_path is not None
         assert file_path.endswith(".pdf")
+        with open(file_path, "rb") as pdf:
+            assert pdf.read(5) == b"%PDF-"
 
     def test_get_file_extension(self):
         """Test getting file extension for formats."""
