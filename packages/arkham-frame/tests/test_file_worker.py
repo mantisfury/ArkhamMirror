@@ -24,6 +24,7 @@ async def test_missing_decoder_does_not_fall_back(required, tmp_path, monkeypatc
     def unexpected(*args, **kwargs):
         pytest.fail("Attempted to use a decoder in the application process")
 
+    monkeypatch.setattr("arkham_shard_ingest.intake.get_current_tenant_id", lambda: "a" * 32)
     intake = IntakeManager(tmp_path, min_file_size=1)
     monkeypatch.setattr(intake.file_classifier, "_detect_mime", unexpected)
     monkeypatch.setattr(tesseract.Image, "open", unexpected)

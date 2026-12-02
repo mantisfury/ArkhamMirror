@@ -10,7 +10,8 @@ from arkham_shard_ingest.workers.archive_worker import ArchiveWorker
 
 
 @pytest.mark.asyncio
-async def test_receive_enforces_limit_before_writing_and_removes_partial_file(tmp_path):
+async def test_receive_enforces_limit_before_writing_and_removes_partial_file(tmp_path, monkeypatch):
+    monkeypatch.setattr("arkham_shard_ingest.intake.get_current_tenant_id", lambda: "a" * 32)
     manager = IntakeManager(tmp_path, min_file_size=0)
     manager.max_file_size = 65537
     with pytest.raises(SizeLimitExceeded):

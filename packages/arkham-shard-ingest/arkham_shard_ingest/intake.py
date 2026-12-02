@@ -145,8 +145,11 @@ class IntakeManager:
         Returns:
             Created IngestJob
         """
-        current_tenant = get_current_tenant_id()
-        owner = str(current_tenant) if current_tenant else None
+        # Snapshot the organization before reading bytes or looking up duplicates.
+        try:
+            owner = str(uuid.UUID(str(get_current_tenant_id())))
+        except ValueError as exc:
+            raise ValidationError("File intake requires a valid organization") from exc
         destination = destination if destination is not None else self.upload_destination()
         project_id = None if destination == "global" else str(destination)
 
@@ -156,8 +159,8 @@ class IntakeManager:
         job_id = str(uuid.uuid4())
 
         # Save to temp location
-        safe_filename = self._sanitize_filename(filename)
-        temp_file = self.temp_path / f"{job_id}_{safe_filename}"
+        suffix = Path(self._sanitize_filename(filename)).suffix
+        temp_file = self.temp_path / f"{owner}_{job_id}{suffix}"
 
         # Calculate checksum while saving
         checksum = hashlib.sha256()
@@ -270,9 +273,13 @@ class IntakeManager:
             ) or ["gpu-paddle"]  # A nearly blank image can still contain evidence.
 
         # Move to permanent storage
-        permanent_path = self._get_storage_path(job_id, file_info)
-        permanent_path.parent.mkdir(parents=True, exist_ok=True)
-        shutil.move(temp_file, permanent_path)
+        try:
+            permanent_path = self._get_storage_path(owner, job_id, file_info)
+            permanent_path.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(temp_file, permanent_path)
+        except BaseException:
+            temp_file.unlink(missing_ok=True)
+            raise
         job.file_info.path = permanent_path
 
         # Never acknowledge an upload that failed to reach the durable job store.
@@ -460,14 +467,17 @@ class IntakeManager:
         """Determine initial worker route for file."""
         return self.file_classifier.get_route(file_info)
 
-    def _get_storage_path(self, job_id: str, file_info: FileInfo) -> Path:
-        """Get permanent storage path for a file."""
-        # Organize by date and category
+    def _get_storage_path(self, owner: str, job_id: str, file_info: FileInfo) -> Path:
+        """Place new copies under the owner. Existing jobs retain their saved paths."""
         date_str = datetime.utcnow().strftime("%Y/%m/%d")
         category = file_info.category.value
         ext = file_info.extension
 
-        return self.storage_path / date_str / category / f"{job_id}{ext}"
+        root = self.storage_path.parent.resolve() / self.storage_path.name
+        path = root / owner / date_str / category / f"{job_id}{ext}"
+        if path.resolve() != path:
+            raise ValidationError("Evidence directory is unavailable")
+        return path
 
     def _sanitize_filename(self, filename: str) -> str:
         """Sanitize filename for safe storage."""
