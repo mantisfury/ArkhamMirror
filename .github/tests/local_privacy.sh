@@ -26,5 +26,21 @@ else:
     raise AssertionError("Expected refusal without an isolated worker")
 PY
 echo "Local browser policy and required worker checks passed."
+# The worker's Python wheels can use different codecs from the system packages.
+docker compose exec -T file-worker python - <<'PY'
+from shutil import which
+
+from lxml import etree
+from PIL import __version__ as pillow_version, features
+
+print(f"Worker Pillow {pillow_version}, libtiff {features.version('libtiff')}")
+print(f"Worker lxml {etree.LXML_VERSION}, libxml2 runtime {etree.LIBXML_VERSION}, "
+      f"compiled {etree.LIBXML_COMPILED_VERSION}")
+assert features.check("libtiff"), "Missing TIFF codec"
+assert which("tiffcrop") is None, "Unexpected tiffcrop utility (CVE-2026-52490)"
+assert min(etree.LIBXML_VERSION, etree.LIBXML_COMPILED_VERSION) >= (2, 11, 0), (
+    "Office parser needs libxml2 with the CVE-2026-6653 fix"
+)
+PY
 docker compose exec -T app python - < .github/tests/file_worker_smoke.py
 python3 .github/tests/offline_model.py shattered:local
