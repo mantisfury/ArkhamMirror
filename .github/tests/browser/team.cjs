@@ -11,7 +11,7 @@ const button = (page, name) => page.getByRole('button', { name, exact: true });
 const heading = (page, name) => page.getByRole('heading', { name, exact: true });
 const label = (page, name) => page.getByLabel(name, { exact: true });
 
-async function signIn(browser, role, landing) {
+async function signIn(browser, role, landing, start) {
   // Each account gets a separate browser context and independent storage.
   const page = await browser.newPage({ viewport: { width: 1420, height: 940 } });
   page.setDefaultTimeout(30000);
@@ -34,6 +34,8 @@ async function signIn(browser, role, landing) {
     }
     return route.continue();
   });
+  // Install the analyst's clock before the app starts its session timers.
+  if (start !== undefined) await page.clock.setFixedTime(new Date(start));
   await page.goto(origin + landing);
   await label(page, 'Email').fill(`${role}@example.org`);
   await label(page, 'Password').fill(password);
@@ -58,8 +60,8 @@ async function chooseCase(page, name) {
 
 // Only advance this account's browser clock. The real service must still
 // acknowledge activity and revoke the sign-in at the team's idle lock.
-async function checkIdleLock(page) {
-  const start = Date.now();
+async function checkIdleLock(page, start) {
+  assert.equal(await page.evaluate(() => Date.now()), start);
   await page.clock.setFixedTime(new Date(start + 14 * 60000));
   const keep = button(page, 'Keep working');
   await keep.waitFor();
@@ -136,8 +138,17 @@ async function exercise(browser) {
   await label(analyst, 'Project').selectOption({ label: 'Case A' });
   await button(analyst, 'Delegate project').click();
   await analyst.getByRole('listitem').filter({ hasText: 'Case A' }).waitFor();
-  await checkIdleLock(analyst);
+  await button(analyst, 'Sign out').click();
+  await button(analyst, 'Sign In').waitFor();
   await analyst.close();
+
+  // Casework refreshes need a moving clock. Simulate inactivity only in
+  // a fresh sign-in, after the real-time delegation check above.
+  const start = Date.now();
+  const idle = await signIn(browser, 'analyst', '/documents', start);
+  await button(idle, 'Manage access').waitFor();
+  await checkIdleLock(idle, start);
+  await idle.close();
 
   const viewer = await signIn(browser, 'viewer', '/reports');
   assert.equal(await label(viewer, 'Open project').inputValue(), '');
@@ -159,6 +170,15 @@ async function exercise(browser) {
   await button(assignment('Case A'), 'Revoke').click();
   await button(assignment('Case A'), 'Confirm revoke').click();
   await assignment('Case A').waitFor({ state: 'detached' });
+  // Finish the administrator's session while it is active. Waiting for the
+  // viewer poll first can race an activity ping against a successful logout.
+  const [closed] = await Promise.all([
+    admin.waitForResponse(r => new URL(r.url()).pathname === '/api/auth/jwt/logout'),
+    button(admin, 'Sign out').click(),
+  ]);
+  assert.equal(closed.status(), 204);
+  await button(admin, 'Sign In').waitFor();
+
   await viewer.bringToFront();
   await viewer.getByText('No active projects available.', { exact: false }).waitFor({ timeout: 45000 });
   const remaining = await viewer.locator('body').textContent();
@@ -179,13 +199,6 @@ async function exercise(browser) {
   assert.ok(changed.ok(), 'Password update failed');
   await button(viewer, 'Sign In').waitFor();
   await viewer.getByText('Password updated.', { exact: false }).waitFor();
-  await admin.bringToFront();
-  const [closed] = await Promise.all([
-    admin.waitForResponse(r => new URL(r.url()).pathname === '/api/auth/jwt/logout'),
-    button(admin, 'Sign out').click(),
-  ]);
-  assert.equal(closed.status(), 204);
-  await button(admin, 'Sign In').waitFor();
   assert.deepEqual(errors, []);
   console.log('Owner activation, assignment, delegation, upload, note editing, read-only search, revocation, activity, idle lock, sign-out and password update passed.');
 }
