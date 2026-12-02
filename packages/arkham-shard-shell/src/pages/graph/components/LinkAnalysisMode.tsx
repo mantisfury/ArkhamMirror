@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../../utils/api';
 /**
  * LinkAnalysisMode - i2 Analyst's Notebook-style manual graph positioning
  *
@@ -326,7 +327,7 @@ export function useLinkAnalysisMode(projectId: string) {
         pinned: pos.pinned,
       }));
 
-      const response = await fetch('/api/graph/positions', {
+      const response = await authenticatedFetch('/api/graph/positions', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -352,7 +353,7 @@ export function useLinkAnalysisMode(projectId: string) {
   // Load positions from backend
   const loadPositions = useCallback(async () => {
     try {
-      const response = await fetch(`/api/graph/positions/${projectId}`);
+      const response = await authenticatedFetch(`/api/graph/positions/${projectId}`);
       if (!response.ok) {
         throw new Error('Failed to load positions');
       }
@@ -377,7 +378,7 @@ export function useLinkAnalysisMode(projectId: string) {
   // Clear all positions
   const clearPositions = useCallback(async () => {
     try {
-      const response = await fetch(`/api/graph/positions/${projectId}`, {
+      const response = await authenticatedFetch(`/api/graph/positions/${projectId}`, {
         method: 'DELETE',
       });
 

@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../../../utils/api';
 /**
  * LinkedDocumentsSection - Manage documents linked to an ACH matrix
  *
@@ -53,7 +54,7 @@ export function LinkedDocumentsSection({
   const fetchAvailableDocuments = useCallback(async () => {
     setLoadingDocs(true);
     try {
-      const response = await fetch('/api/documents/items?status=processed&page_size=100');
+      const response = await authenticatedFetch('/api/documents/items?status=processed&page_size=100');
       if (response.ok) {
         const data: DocumentsResponse = await response.json();
         // Filter out already linked documents

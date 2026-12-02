@@ -3,6 +3,7 @@ EXIF/XMP metadata extraction service.
 Uses multiple extraction methods for comprehensive coverage.
 """
 
+from arkham_frame.file_limits import open_raster
 from typing import Dict, Any, Optional, List
 from pathlib import Path
 import re
@@ -99,7 +100,7 @@ class ExifExtractor:
     async def _extract_pillow(self, file_path: Path) -> Optional[Dict]:
         """Extract EXIF using Pillow."""
         try:
-            with Image.open(file_path) as img:
+            with open_raster(file_path) as img:
                 basic = {
                     "width": img.width,
                     "height": img.height,

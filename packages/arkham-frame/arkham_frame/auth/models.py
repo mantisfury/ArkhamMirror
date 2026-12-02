@@ -5,7 +5,7 @@ from typing import Optional
 import uuid
 
 from fastapi_users_db_sqlalchemy import SQLAlchemyBaseUserTableUUID
-from sqlalchemy import Column, String, DateTime, ForeignKey, Boolean, Integer, Text
+from sqlalchemy import Column, String, DateTime, ForeignKey, Boolean, Integer, Text, CheckConstraint
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import relationship, DeclarativeBase
 
@@ -13,6 +13,18 @@ from sqlalchemy.orm import relationship, DeclarativeBase
 class Base(DeclarativeBase):
     """Base class for auth models."""
     pass
+
+
+class Installation(Base):
+    """One durable first-owner claim and the original single-organization boundary."""
+    __tablename__ = "installation"
+    __table_args__ = (CheckConstraint("id = 1"), {"schema": "arkham_auth"})
+
+    id = Column(Integer, primary_key=True, autoincrement=False)
+    claimed = Column(Boolean, nullable=False)
+    token_digest = Column(String(64), nullable=True)
+    # Intentionally keep the original ID even if the tenant is removed.
+    legacy_tenant_id = Column(UUID(as_uuid=True), nullable=True)
 
 
 class Tenant(Base):

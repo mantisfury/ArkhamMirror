@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * Media Forensics API Service
  *
@@ -24,7 +25,7 @@ const API_PREFIX = '/api/media-forensics';
 
 // Generic fetch wrapper with error handling
 async function fetchAPI<T>(endpoint: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_PREFIX}${endpoint}`, {
+  const response = await authenticatedFetch(`${API_PREFIX}${endpoint}`, {
     headers: {
       'Content-Type': 'application/json',
       ...options?.headers,
@@ -105,7 +106,7 @@ export async function uploadAndAnalyze(
   if (options?.run_ela) params.set('run_ela', 'true');
 
   const query = params.toString();
-  const response = await fetch(`${API_PREFIX}/upload${query ? `?${query}` : ''}`, {
+  const response = await authenticatedFetch(`${API_PREFIX}/upload${query ? `?${query}` : ''}`, {
     method: 'POST',
     body: formData,
     // Note: Don't set Content-Type header - browser sets it with boundary for FormData

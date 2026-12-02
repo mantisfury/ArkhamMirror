@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * GraphPage - Entity relationship graph visualization
  *
@@ -436,7 +437,7 @@ export function GraphPage() {
       // Determine if any documents are selected
       const hasDocuments = (dataSources.selectedDocumentIds === null || (dataSources.selectedDocumentIds && dataSources.selectedDocumentIds.length > 0)) || dataSources.documentEntities;
 
-      const response = await fetch('/api/graph/build', {
+      const response = await authenticatedFetch('/api/graph/build', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -494,7 +495,7 @@ export function GraphPage() {
 
     setLayoutCalculating(true);
     try {
-      const response = await fetch('/api/graph/layout', {
+      const response = await authenticatedFetch('/api/graph/layout', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -586,7 +587,7 @@ export function GraphPage() {
   // Find path between two nodes
   const findPath = async (sourceId: string, targetId: string) => {
     try {
-      const response = await fetch('/api/graph/path', {
+      const response = await authenticatedFetch('/api/graph/path', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -619,7 +620,7 @@ export function GraphPage() {
   // Export graph
   const exportGraph = async (format: string) => {
     try {
-      const response = await fetch('/api/graph/export', {
+      const response = await authenticatedFetch('/api/graph/export', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -937,7 +938,7 @@ export function GraphPage() {
   const loadSankeyFlows = useCallback(async () => {
     setSankeyLoading(true);
     try {
-      const response = await fetch('/api/graph/flows', {
+      const response = await authenticatedFetch('/api/graph/flows', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

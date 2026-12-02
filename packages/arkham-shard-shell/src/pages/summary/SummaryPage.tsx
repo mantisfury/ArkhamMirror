@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * SummaryPage - AI-powered summary management
  *
@@ -150,7 +151,7 @@ export function SummaryPage() {
       if (filterStatus) params.set('status', filterStatus);
       if (searchQuery) params.set('q', searchQuery);
 
-      const response = await fetch('/api/summary/?' + params.toString());
+      const response = await authenticatedFetch('/api/summary/?' + params.toString());
       if (!response.ok) throw new Error('Failed to load summaries');
 
       const data = await response.json();
@@ -205,7 +206,7 @@ export function SummaryPage() {
         tags: formData.tags.split(',').map(s => s.trim()).filter(s => s.length > 0),
       };
 
-      const response = await fetch('/api/summary/', {
+      const response = await authenticatedFetch('/api/summary/', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(requestBody),
@@ -248,7 +249,7 @@ export function SummaryPage() {
     if (!confirm('Are you sure you want to delete this summary?')) return;
 
     try {
-      const response = await fetch('/api/summary/' + summaryId, { method: 'DELETE' });
+      const response = await authenticatedFetch('/api/summary/' + summaryId, { method: 'DELETE' });
       if (!response.ok) {
         const errorData = await response.json();
         throw new Error(errorData.detail || 'Failed to delete summary');
@@ -267,7 +268,7 @@ export function SummaryPage() {
 
     setGenerating(true);
     try {
-      const response = await fetch('/api/summary/', {
+      const response = await authenticatedFetch('/api/summary/', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -291,7 +292,7 @@ export function SummaryPage() {
         toast.success('Summary regenerated successfully');
         loadSummaries();
         refetchStats();
-        const newSummary = await fetch('/api/summary/' + result.summary_id).then(r => r.json());
+        const newSummary = await authenticatedFetch('/api/summary/' + result.summary_id).then(r => r.json());
         setSelectedSummary(newSummary);
       } else {
         toast.error(result.error_message || 'Regeneration failed');
@@ -826,7 +827,7 @@ function SourcePickerModal({
         params.set('page_size', '20');
         if (searchQuery) params.set('q', searchQuery);
 
-        const response = await fetch(getEndpoint() + '?' + params.toString());
+        const response = await authenticatedFetch(getEndpoint() + '?' + params.toString());
         if (!response.ok) throw new Error('Failed to load sources');
 
         const data: SourceListResponse = await response.json();

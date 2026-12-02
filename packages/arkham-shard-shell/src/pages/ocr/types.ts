@@ -5,7 +5,7 @@
  */
 
 // OCR Engine options
-export type OCREngine = 'paddle' | 'qwen';
+export type OCREngine = 'tesseract' | 'paddle' | 'qwen';
 
 // Bounding box for detected text
 export interface BoundingBox {
@@ -69,6 +69,7 @@ export interface TextLine {
 export interface OCRHealthResponse {
   status: string;
   shard: string;
+  tesseract_available?: boolean;
   paddle_available?: boolean;
   qwen_available?: boolean;
 }
@@ -103,11 +104,13 @@ export interface OCRResultSummary {
 
 // Engine option labels
 export const ENGINE_LABELS: Record<OCREngine, string> = {
-  paddle: 'PaddleOCR (Fast)',
+  tesseract: 'Tesseract (offline)',
+  paddle: 'PaddleOCR (optional)',
   qwen: 'Qwen-VL (Accurate)',
 };
 
 export const ENGINE_DESCRIPTIONS: Record<OCREngine, string> = {
-  paddle: 'Fast and efficient OCR for clean documents',
+  tesseract: 'Recognizes printed text on this computer. The Docker image includes English.',
+  paddle: 'Uses a separately installed PaddleOCR engine.',
   qwen: 'High accuracy OCR using vision-language model',
 };

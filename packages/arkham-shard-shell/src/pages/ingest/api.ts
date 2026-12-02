@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * Ingest API Service
  *
@@ -110,7 +111,7 @@ export type IngestSettingsUpdate = Partial<IngestSettings>;
 // --- API Functions ---
 
 async function fetchAPI<T>(endpoint: string, options?: RequestInit): Promise<T> {
-  const response = await fetch(`${API_PREFIX}${endpoint}`, {
+  const response = await authenticatedFetch(`${API_PREFIX}${endpoint}`, {
     ...options,
   });
 

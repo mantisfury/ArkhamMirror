@@ -3,25 +3,19 @@ Health check endpoints.
 """
 
 from .. import __version__
-import os
-from pathlib import Path
-from fastapi import APIRouter
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi import APIRouter, Request
+from fastapi.responses import JSONResponse
 from typing import Dict, Any
 
 router = APIRouter()
 
 
 @router.get("/")
-async def root():
+async def root(request: Request):
     """Root endpoint - serves Shell UI in production, API info otherwise."""
-    # Check if we should serve the Shell UI
-    if os.environ.get("ARKHAM_SERVE_SHELL", "false").lower() == "true":
-        # Look for the built frontend
-        shell_dist = Path("/app/frontend/dist")
-        index_path = shell_dist / "index.html"
-        if index_path.exists():
-            return FileResponse(index_path)
+    shell_mount = getattr(request.app.state, "shell_mount", None)
+    if shell_mount is not None:
+        return await shell_mount.app.get_response("index.html", request.scope)
 
     # Default API response
     return JSONResponse({"message": "ArkhamFrame API", "version": __version__})
@@ -31,19 +25,9 @@ async def root():
 @router.get("/api/health")
 async def health_check() -> Dict[str, Any]:
     """Health check endpoint (available at /health and /api/health)."""
-    from ..main import get_frame
-
-    try:
-        frame = get_frame()
-        return {
-            "status": "healthy",
-            "frame": frame.get_state(),
-        }
-    except Exception as e:
-        return {
-            "status": "unhealthy",
-            "error": str(e),
-        }
+    # The lifespan finishes startup before the server accepts connections.
+    # Detailed state includes private project information; it has its own API.
+    return {"status": "healthy"}
 
 
 @router.get("/api/status")
@@ -55,17 +39,9 @@ async def api_status() -> Dict[str, Any]:
 
     services = {}
 
-    # Database status
-    if frame.db:
-        # Only expose host/database, never credentials
-        db_url = frame.config.database_url if frame.config else ""
-        safe_url = db_url.split("@")[-1] if "@" in db_url else "configured"
-        services["database"] = {
-            "available": True,
-            "url": safe_url,
-        }
-    else:
-        services["database"] = {"available": False}
+    # Connection strings can contain passwords, tokens and client TLS settings.
+    # The status screen only needs service availability.
+    services["database"] = {"available": bool(frame.db)}
 
     # Vector store status
     if frame.vectors:
@@ -79,7 +55,6 @@ async def api_status() -> Dict[str, Any]:
     if frame.llm:
         services["llm"] = {
             "available": frame.llm.is_available(),
-            "endpoint": frame.llm.get_endpoint() if frame.llm.is_available() else None,
         }
     else:
         services["llm"] = {"available": False}

@@ -3,6 +3,7 @@ Perceptual hash computation for image similarity detection.
 Computes pHash, dHash, and aHash.
 """
 
+from arkham_frame.file_limits import open_raster
 from typing import Dict, List
 from pathlib import Path
 import hashlib
@@ -61,7 +62,7 @@ class PerceptualHashService:
         """
         from scipy.fftpack import dct
 
-        with Image.open(file_path) as img:
+        with open_raster(file_path) as img:
             # Convert to grayscale and resize to 32x32
             img = img.convert("L").resize((32, 32), Image.Resampling.LANCZOS)
             pixels = np.array(img, dtype=np.float64)
@@ -84,7 +85,7 @@ class PerceptualHashService:
         Compute average hash (aHash).
         Fast but less robust than pHash.
         """
-        with Image.open(file_path) as img:
+        with open_raster(file_path) as img:
             img = img.convert("L").resize((8, 8), Image.Resampling.LANCZOS)
             pixels = np.array(img)
             avg = pixels.mean()
@@ -96,7 +97,7 @@ class PerceptualHashService:
         Compute difference hash (dHash).
         Good for detecting subtle modifications.
         """
-        with Image.open(file_path) as img:
+        with open_raster(file_path) as img:
             img = img.convert("L").resize((9, 8), Image.Resampling.LANCZOS)
             pixels = np.array(img)
             # Compare adjacent pixels
@@ -132,7 +133,7 @@ class PerceptualHashService:
         return 1.0 - (distance / max_distance)
 
     async def find_similar(
-        self, target_hash: str, hash_type: str = "phash", threshold: int = 10
+        self, target_hash: str, hash_type: str = "phash", threshold: int = 10, *, tenant_id
     ) -> List[Dict]:
         """
         Find images with similar hashes in the database.
@@ -145,7 +146,9 @@ class PerceptualHashService:
         Returns:
             List of dicts with analysis_id, hash, hamming_distance, similarity_score
         """
-        db = self.frame.database if self.frame else None
+        if hash_type not in {"phash", "ahash", "dhash"} or not tenant_id:
+            raise ValueError("An allowed hash type and an organization are required")
+        db = self.frame.get_service("database") if self.frame else None
         if not db:
             logger.warning("Database not available for similarity search")
             return []
@@ -153,7 +156,9 @@ class PerceptualHashService:
         # Get all hashes from database
         try:
             rows = await db.fetch_all(
-                f"SELECT id, {hash_type} FROM arkham_media_analyses WHERE {hash_type} IS NOT NULL"
+                f"SELECT id, {hash_type} FROM arkham_media_analyses "
+                f"WHERE tenant_id = :owner AND {hash_type} IS NOT NULL",
+                {"owner": str(tenant_id)},
             )
         except Exception as e:
             logger.warning("Failed to query hashes from database", error=str(e))

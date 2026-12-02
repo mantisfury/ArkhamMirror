@@ -4,6 +4,9 @@ import logging
 from datetime import datetime
 from typing import Any, TYPE_CHECKING
 
+import httpx
+from arkham_frame.middleware.tenant import get_current_tenant_id
+from arkham_frame.sibling_api import sibling_api_client
 from fastapi import APIRouter, HTTPException, Query, Request, Body
 from pydantic import BaseModel
 
@@ -895,15 +898,22 @@ async def get_relationship_types() -> dict[str, Any]:
 # ========== Cross-Shard Data Integration ==========
 
 
+def _sibling_client(request: Request, timeout: float) -> httpx.AsyncClient:
+    # Call the same application and run each sibling route's authentication.
+    # No network resolver, proxy, cookies, redirects or caller-supplied host.
+    authorization = request.headers.get("authorization")
+    address = (request.client.host, request.client.port) if request.client else ("127.0.0.1", 0)
+    return sibling_api_client(request.app, authorization, timeout=timeout, peer=address)
+
+
 @router.get("/sources/status")
-async def get_sources_status() -> dict[str, Any]:
+async def get_sources_status(http_request: Request) -> dict[str, Any]:
     """
     Get availability status of cross-shard data sources.
 
     Returns count and availability for each shard that can contribute
     nodes or edges to the graph.
     """
-    import httpx
 
     sources = {
         "claims": {"endpoint": "/api/claims/", "available": False, "count": 0},
@@ -916,7 +926,7 @@ async def get_sources_status() -> dict[str, Any]:
         "credibilityRatings": {"endpoint": "/api/credibility/", "available": False, "count": 0},
     }
 
-    async with httpx.AsyncClient(base_url="http://127.0.0.1:8100", timeout=5.0) as client:
+    async with _sibling_client(http_request, timeout=5.0) as client:
         for key, source in sources.items():
             try:
                 response = await client.get(source["endpoint"])
@@ -937,6 +947,7 @@ async def get_sources_status() -> dict[str, Any]:
 
 @router.post("/sources/nodes")
 async def get_cross_shard_nodes(
+    http_request: Request,
     project_id: str = Query(...),
     include_claims: bool = Query(False),
     include_ach_evidence: bool = Query(False),
@@ -949,16 +960,15 @@ async def get_cross_shard_nodes(
 
     Transforms data from other shards into graph nodes.
     """
-    import httpx
 
     nodes: list[dict] = []
     errors: list[str] = []
 
-    async with httpx.AsyncClient(base_url="http://127.0.0.1:8100", timeout=10.0) as client:
+    async with _sibling_client(http_request, timeout=10.0) as client:
         # Claims as nodes
         if include_claims:
             try:
-                response = await client.get(f"/api/claims?project_id={project_id}&limit=500")
+                response = await client.get("/api/claims/", params={"project_id": project_id, "limit": 500})
                 if response.status_code == 200:
                     data = response.json()
                     for item in data.get("items", data.get("claims", [])):
@@ -979,7 +989,7 @@ async def get_cross_shard_nodes(
         # ACH Evidence as nodes
         if include_ach_evidence:
             try:
-                response = await client.get(f"/api/ach/evidence?project_id={project_id}&limit=500")
+                response = await client.get("/api/ach/evidence", params={"project_id": project_id, "limit": 500})
                 if response.status_code == 200:
                     data = response.json()
                     for item in data.get("items", data.get("evidence", [])):
@@ -1001,7 +1011,7 @@ async def get_cross_shard_nodes(
         # ACH Hypotheses as nodes
         if include_ach_hypotheses:
             try:
-                response = await client.get(f"/api/ach/hypotheses?project_id={project_id}&limit=500")
+                response = await client.get("/api/ach/hypotheses", params={"project_id": project_id, "limit": 500})
                 if response.status_code == 200:
                     data = response.json()
                     for item in data.get("items", data.get("hypotheses", [])):
@@ -1022,7 +1032,7 @@ async def get_cross_shard_nodes(
         # Provenance Artifacts as nodes
         if include_provenance:
             try:
-                response = await client.get(f"/api/provenance/artifacts?project_id={project_id}&limit=500")
+                response = await client.get("/api/provenance/artifacts", params={"project_id": project_id, "limit": 500})
                 if response.status_code == 200:
                     data = response.json()
                     for item in data.get("items", data.get("artifacts", [])):
@@ -1043,7 +1053,7 @@ async def get_cross_shard_nodes(
         # Timeline Events as nodes
         if include_timeline:
             try:
-                response = await client.get(f"/api/timeline/events?project_id={project_id}&limit=500")
+                response = await client.get("/api/timeline/events", params={"project_id": project_id, "limit": 500})
                 if response.status_code == 200:
                     data = response.json()
                     for item in data.get("items", data.get("events", [])):
@@ -1070,6 +1080,7 @@ async def get_cross_shard_nodes(
 
 @router.post("/sources/edges")
 async def get_cross_shard_edges(
+    http_request: Request,
     project_id: str = Query(...),
     include_contradictions: bool = Query(False),
     include_patterns: bool = Query(False),
@@ -1079,16 +1090,15 @@ async def get_cross_shard_edges(
 
     Transforms data from other shards into graph edges.
     """
-    import httpx
 
     edges: list[dict] = []
     errors: list[str] = []
 
-    async with httpx.AsyncClient(base_url="http://127.0.0.1:8100", timeout=10.0) as client:
+    async with _sibling_client(http_request, timeout=10.0) as client:
         # Contradictions as edges
         if include_contradictions:
             try:
-                response = await client.get(f"/api/contradictions?project_id={project_id}&limit=500")
+                response = await client.get("/api/contradictions/list", params={"project_id": project_id, "limit": 500})
                 if response.status_code == 200:
                     data = response.json()
                     for item in data.get("items", data.get("contradictions", [])):
@@ -1114,7 +1124,7 @@ async def get_cross_shard_edges(
         # Patterns as edges
         if include_patterns:
             try:
-                response = await client.get(f"/api/patterns/matches?project_id={project_id}&limit=500")
+                response = await client.get("/api/patterns/matches", params={"project_id": project_id, "limit": 500})
                 if response.status_code == 200:
                     data = response.json()
                     for item in data.get("items", data.get("matches", [])):
@@ -1146,6 +1156,7 @@ async def get_cross_shard_edges(
 
 @router.get("/sources/credibility")
 async def get_credibility_weights(
+    http_request: Request,
     project_id: str = Query(...),
 ) -> dict[str, Any]:
     """
@@ -1153,13 +1164,12 @@ async def get_credibility_weights(
 
     Returns source credibility scores that can be applied to edges.
     """
-    import httpx
 
     ratings: dict[str, float] = {}
 
     try:
-        async with httpx.AsyncClient(base_url="http://127.0.0.1:8100", timeout=10.0) as client:
-            response = await client.get(f"/api/credibility/ratings?project_id={project_id}&limit=1000")
+        async with _sibling_client(http_request, timeout=10.0) as client:
+            response = await client.get("/api/credibility/ratings", params={"project_id": project_id, "limit": 1000})
             if response.status_code == 200:
                 data = response.json()
                 for item in data.get("items", data.get("ratings", [])):
@@ -1183,6 +1193,7 @@ async def get_credibility_weights(
 
 
 async def _enrich_graph_with_cross_shard_data(
+    http_request: Request,
     graph,
     project_id: str,
     include_claims: bool = False,
@@ -1200,20 +1211,19 @@ async def _enrich_graph_with_cross_shard_data(
     Returns:
         Tuple of (added_nodes, added_edges, credibility_ratings)
     """
-    import httpx
     from .models import GraphNode, GraphEdge
 
     added_nodes = []
     added_edges = []
     credibility_ratings = {}
 
-    async with httpx.AsyncClient(base_url="http://127.0.0.1:8100", timeout=10.0) as client:
+    async with _sibling_client(http_request, timeout=10.0) as client:
         # === NODE SOURCES ===
 
         # Claims as nodes
         if include_claims:
             try:
-                response = await client.get(f"/api/claims?project_id={project_id}&limit=500")
+                response = await client.get("/api/claims/", params={"project_id": project_id, "limit": 500})
                 if response.status_code == 200:
                     data = response.json()
                     for item in data.get("items", data.get("claims", [])):
@@ -1237,7 +1247,7 @@ async def _enrich_graph_with_cross_shard_data(
         # ACH Evidence as nodes
         if include_ach_evidence:
             try:
-                response = await client.get(f"/api/ach/evidence?project_id={project_id}&limit=500")
+                response = await client.get("/api/ach/evidence", params={"project_id": project_id, "limit": 500})
                 if response.status_code == 200:
                     data = response.json()
                     for item in data.get("items", data.get("evidence", [])):
@@ -1262,7 +1272,7 @@ async def _enrich_graph_with_cross_shard_data(
         # ACH Hypotheses as nodes
         if include_ach_hypotheses:
             try:
-                response = await client.get(f"/api/ach/hypotheses?project_id={project_id}&limit=500")
+                response = await client.get("/api/ach/hypotheses", params={"project_id": project_id, "limit": 500})
                 if response.status_code == 200:
                     data = response.json()
                     for item in data.get("items", data.get("hypotheses", [])):
@@ -1286,7 +1296,7 @@ async def _enrich_graph_with_cross_shard_data(
         # Provenance Artifacts as nodes
         if include_provenance_artifacts:
             try:
-                response = await client.get(f"/api/provenance/artifacts?project_id={project_id}&limit=500")
+                response = await client.get("/api/provenance/artifacts", params={"project_id": project_id, "limit": 500})
                 if response.status_code == 200:
                     data = response.json()
                     for item in data.get("items", data.get("artifacts", [])):
@@ -1311,7 +1321,7 @@ async def _enrich_graph_with_cross_shard_data(
         timeline_event_entities: dict[str, list[str]] = {}  # event_id -> entity_ids
         if include_timeline:
             try:
-                response = await client.get(f"/api/timeline/events?limit=500")
+                response = await client.get("/api/timeline/events", params={"project_id": project_id, "limit": 500})
                 if response.status_code == 200:
                     data = response.json()
                     events = data.get("items", data.get("events", []))
@@ -1356,7 +1366,7 @@ async def _enrich_graph_with_cross_shard_data(
         # Contradictions as edges
         if include_contradictions:
             try:
-                response = await client.get(f"/api/contradictions?project_id={project_id}&limit=500")
+                response = await client.get("/api/contradictions/list", params={"project_id": project_id, "limit": 500})
                 if response.status_code == 200:
                     data = response.json()
                     edge_count = 0
@@ -1385,7 +1395,7 @@ async def _enrich_graph_with_cross_shard_data(
         # Patterns as edges
         if include_patterns:
             try:
-                response = await client.get(f"/api/patterns/matches?project_id={project_id}&limit=500")
+                response = await client.get("/api/patterns/matches", params={"project_id": project_id, "limit": 500})
                 if response.status_code == 200:
                     data = response.json()
                     edge_count = 0
@@ -1517,7 +1527,7 @@ async def _enrich_graph_with_cross_shard_data(
 
         if apply_credibility_weights:
             try:
-                response = await client.get(f"/api/credibility/ratings?project_id={project_id}&limit=1000")
+                response = await client.get("/api/credibility/ratings", params={"project_id": project_id, "limit": 1000})
                 if response.status_code == 200:
                     data = response.json()
                     for item in data.get("items", data.get("ratings", [])):
@@ -1534,7 +1544,7 @@ async def _enrich_graph_with_cross_shard_data(
 
 
 @router.post("/build")
-async def build_graph(request: BuildGraphRequest) -> dict[str, Any]:
+async def build_graph(request: BuildGraphRequest, http_request: Request) -> dict[str, Any]:
     """
     Build entity relationship graph.
 
@@ -1585,6 +1595,7 @@ async def build_graph(request: BuildGraphRequest) -> dict[str, Any]:
         added_edges_count = 0
         if cross_shard_sources:
             added_nodes, added_edges, credibility_ratings = await _enrich_graph_with_cross_shard_data(
+                http_request=http_request,
                 graph=graph,
                 project_id=request.project_id,
                 include_claims=request.include_claims,
@@ -3108,9 +3119,9 @@ async def get_argumentation_graph(
             """
             SELECT id, title, description, status, project_id, created_at, updated_at
             FROM arkham_ach.matrices
-            WHERE id = :matrix_id
+            WHERE id = :matrix_id AND tenant_id = :tenant_id
             """,
-            {"matrix_id": matrix_id}
+            {"matrix_id": matrix_id, "tenant_id": get_current_tenant_id()}
         )
 
         if not matrix_result:
@@ -3121,10 +3132,12 @@ async def get_argumentation_graph(
             """
             SELECT id, title, description, column_index, is_lead
             FROM arkham_ach.hypotheses
-            WHERE matrix_id = :matrix_id
+            WHERE matrix_id = :matrix_id AND matrix_id IN (
+                    SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id
+                )
             ORDER BY column_index
             """,
-            {"matrix_id": matrix_id}
+            {"matrix_id": matrix_id, "tenant_id": get_current_tenant_id()}
         )
 
         hypotheses = [
@@ -3143,10 +3156,12 @@ async def get_argumentation_graph(
             """
             SELECT id, description, source, evidence_type, credibility, relevance, row_index
             FROM arkham_ach.evidence
-            WHERE matrix_id = :matrix_id
+            WHERE matrix_id = :matrix_id AND matrix_id IN (
+                    SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id
+                )
             ORDER BY row_index
             """,
-            {"matrix_id": matrix_id}
+            {"matrix_id": matrix_id, "tenant_id": get_current_tenant_id()}
         )
 
         evidence = [
@@ -3166,9 +3181,11 @@ async def get_argumentation_graph(
             """
             SELECT evidence_id, hypothesis_id, rating, notes
             FROM arkham_ach.ratings
-            WHERE matrix_id = :matrix_id
+            WHERE matrix_id = :matrix_id AND matrix_id IN (
+                    SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id
+                )
             """,
-            {"matrix_id": matrix_id}
+            {"matrix_id": matrix_id, "tenant_id": get_current_tenant_id()}
         )
 
         ratings = [
@@ -3201,10 +3218,12 @@ async def get_argumentation_graph(
                     SELECT hypothesis_id, consistency_score, inconsistency_count,
                            weighted_score, normalized_score, rank
                     FROM arkham_ach.hypothesis_scores
-                    WHERE matrix_id = :matrix_id
+                    WHERE matrix_id = :matrix_id AND matrix_id IN (
+                    SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id
+                )
                     ORDER BY rank
                     """,
-                    {"matrix_id": matrix_id}
+                    {"matrix_id": matrix_id, "tenant_id": get_current_tenant_id()}
                 )
 
                 scores = [
@@ -3327,11 +3346,12 @@ async def list_ach_matrices_for_graph(
             FROM arkham_ach.matrices m
             LEFT JOIN arkham_ach.hypotheses h ON h.matrix_id = m.id
             LEFT JOIN arkham_ach.evidence e ON e.matrix_id = m.id
-            WHERE m.project_id = :project_id OR m.project_id IS NULL OR m.project_id = ''
+            WHERE m.tenant_id = :tenant_id
+              AND (m.project_id = :project_id OR m.project_id IS NULL OR m.project_id = '')
             GROUP BY m.id, m.title, m.description, m.status, m.created_at
             ORDER BY m.created_at DESC
             """,
-            {"project_id": project_id}
+            {"project_id": project_id, "tenant_id": get_current_tenant_id()}
         )
 
         matrices = [

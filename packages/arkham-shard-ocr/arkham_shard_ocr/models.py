@@ -7,6 +7,7 @@ from enum import Enum
 
 class OCREngine(str, Enum):
     """Available OCR engines."""
+    TESSERACT = "tesseract"
     PADDLE = "paddle"
     QWEN = "qwen"
 
@@ -34,7 +35,7 @@ class PageOCRResult(BaseModel):
     text: str
     blocks: List[TextBlock] = []
     language: str = "en"
-    engine: OCREngine = OCREngine.PADDLE
+    engine: OCREngine = OCREngine.TESSERACT
     confidence: float = 0.0
     processing_time_ms: float = 0.0
 
@@ -44,5 +45,5 @@ class DocumentOCRResult(BaseModel):
     document_id: str
     pages: List[PageOCRResult] = []
     total_text: str = ""
-    engine: OCREngine = OCREngine.PADDLE
+    engine: OCREngine = OCREngine.TESSERACT
     total_processing_time_ms: float = 0.0

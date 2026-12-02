@@ -119,6 +119,7 @@ def sample_batch(sample_job):
 def mock_intake_manager():
     """Create a mock IntakeManager."""
     manager = MagicMock()
+    manager.max_file_size = 100 * 1024 * 1024
     manager.receive_file = AsyncMock()
     manager.receive_batch = AsyncMock()
     manager.receive_path = AsyncMock()

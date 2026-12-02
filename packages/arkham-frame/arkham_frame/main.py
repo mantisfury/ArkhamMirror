@@ -5,11 +5,15 @@ The main entry point for the Frame REST API.
 """
 
 from . import __version__
+import asyncio
 from contextlib import asynccontextmanager
 import os
 from pathlib import Path
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.routing import APIRoute
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.staticfiles import StaticFiles
 import logging
 
 # Load .env file before anything else accesses environment variables
@@ -27,6 +31,38 @@ logger = logging.getLogger(__name__)
 
 # Global frame instance
 frame: ArkhamFrame = None
+
+
+def mount_shard_router(app: FastAPI, name: str, router) -> None:
+    # Keep runtime reloads under the same dependencies as startup and ahead of
+    # the final UI mount. Track actual Route objects, including nested routers.
+    # Raw ASGI mounts and Starlette Route objects do not run FastAPI
+    # dependencies. An installed API shard must use the protected route type.
+    pending = list(router.routes)
+    while pending:
+        route = pending.pop()
+        nested = getattr(route, "original_router", None)
+        if nested is not None:
+            pending.extend(nested.routes)
+        elif not isinstance(route, APIRoute):
+            raise ValueError(f"Unsupported API route in shard {name}")
+    routes = app.router.routes
+    first = len(routes)
+    app.include_router(router, tags=[name.capitalize()])
+    added = routes[first:]
+    shell_mount = getattr(app.state, "shell_mount", None)
+    if shell_mount in routes:
+        del routes[first:]
+        index = routes.index(shell_mount)
+        routes[index:index] = added
+    app.state.shard_routes[name] = added
+    app.openapi_schema = None
+
+
+def unmount_shard_router(app: FastAPI, name: str) -> None:
+    for route in app.state.shard_routes.pop(name, []):
+        app.router.routes.remove(route)
+    app.openapi_schema = None
 
 
 async def load_shards(frame: ArkhamFrame, app: FastAPI) -> None:
@@ -62,11 +98,7 @@ async def load_shards(frame: ArkhamFrame, app: FastAPI) -> None:
             router = shard.get_routes() or shard.get_api_router()
 
             if router:
-                # Routes already include /api prefix
-                app.include_router(
-                    router,
-                    tags=[shard_name.capitalize()],
-                )
+                mount_shard_router(app, shard_name, router)
 
             frame.shards[shard_name] = shard
             logger.info(f"Shard loaded: {shard_name}")
@@ -99,6 +131,7 @@ async def lifespan(app: FastAPI):
 
     # Store app reference on frame for shards to access
     frame.app = app
+    app.state.shard_lock = asyncio.Lock()
 
     # Load shards
     await load_shards(frame, app)
@@ -114,6 +147,7 @@ async def lifespan(app: FastAPI):
     # Shutdown shards
     for name, shard in frame.shards.items():
         try:
+            unmount_shard_router(app, name)
             await shard.shutdown()
             logger.info(f"Shard {name} shut down")
         except Exception as e:
@@ -122,6 +156,10 @@ async def lifespan(app: FastAPI):
     # Shutdown frame
     logger.info("Stopping ArkhamFrame...")
     await frame.shutdown()
+    shell_mount = getattr(app.state, "shell_mount", None)
+    if shell_mount in app.router.routes:
+        app.router.routes.remove(shell_mount)
+    app.state.shell_mount = None
 
 
 def get_cors_origins() -> list[str]:
@@ -140,19 +178,25 @@ def get_cors_origins() -> list[str]:
 
 
 # Create FastAPI app
+from .auth.access import require_api_access
+
 app = FastAPI(
     title="ArkhamFrame",
     description="ArkhamMirror Shattered Frame - Core Infrastructure API",
     version=__version__,
     lifespan=lifespan,
+    dependencies=[Depends(require_api_access)],
 )
+app.state.shard_routes = {}
 
 # Security middleware
 from .middleware import SecurityHeadersMiddleware, limiter, rate_limit_handler, TenantContextMiddleware
+from .middleware.request_limits import RequestLimitsMiddleware
 from slowapi.errors import RateLimitExceeded
 
 app.add_middleware(SecurityHeadersMiddleware)
 app.add_middleware(TenantContextMiddleware)
+app.add_middleware(RequestLimitsMiddleware)
 
 # Rate limiting
 app.state.limiter = limiter
@@ -194,12 +238,22 @@ app.include_router(scheduler.router, prefix="/api/scheduler", tags=["Scheduler"]
 
 # Static file serving for Shell UI
 # In production/Docker, Frame serves the built React app
+class ShellStaticFiles(StaticFiles):
+    async def get_response(self, path, scope):
+        request_path = scope["path"].lstrip("/")
+        if request_path == "api" or request_path.startswith("api/"):
+            raise StarletteHTTPException(404)
+        try:
+            return await super().get_response(path, scope)
+        except StarletteHTTPException as error:
+            if error.status_code != 404 or path.startswith("assets" + os.sep):
+                raise
+            # Frontend navigation always serves the fixed index inside dist.
+            return await super().get_response("index.html", scope)
+
+
 def setup_static_serving():
     """Set up static file serving for the Shell UI."""
-    import os
-    from pathlib import Path
-    from fastapi.staticfiles import StaticFiles
-    from fastapi.responses import FileResponse
 
     # Look for Shell dist directory
     # Try multiple paths for different deployment scenarios
@@ -224,25 +278,8 @@ def setup_static_serving():
     if shell_dist:
         logger.info(f"Serving Shell UI from: {shell_dist}")
 
-        # Mount static assets
-        assets_path = shell_dist / "assets"
-        if assets_path.exists():
-            app.mount("/assets", StaticFiles(directory=assets_path), name="assets")
-
-        # Serve index.html for all non-API routes (SPA fallback)
-        @app.get("/{path:path}")
-        async def serve_spa(path: str):
-            # API routes are handled by routers above
-            if path.startswith("api/"):
-                return {"error": "Not found"}
-
-            # Serve static files if they exist
-            file_path = shell_dist / path
-            if file_path.exists() and file_path.is_file():
-                return FileResponse(file_path)
-
-            # SPA fallback - serve index.html
-            return FileResponse(shell_dist / "index.html")
+        app.mount("/", ShellStaticFiles(directory=shell_dist), name="shell")
+        app.state.shell_mount = app.router.routes[-1]
     else:
         logger.info("Shell UI dist not found - static serving disabled")
         logger.info("Build the Shell with 'npm run build' in arkham-shard-shell/")

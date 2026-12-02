@@ -1,3 +1,5 @@
+import { apiDownload } from '../../utils/api';
+import { authenticatedFetch } from '../../utils/api';
 /**
  * SettingsPage - Application settings management
  *
@@ -298,7 +300,7 @@ export function SettingsPage() {
     try {
       // Save each changed setting
       for (const [key, value] of Object.entries(pendingChanges)) {
-        const response = await fetch(`/api/settings/${key}`, {
+        const response = await authenticatedFetch(`/api/settings/${key}`, {
           method: 'PUT',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ value }),
@@ -323,7 +325,7 @@ export function SettingsPage() {
 
   const resetSetting = async (key: string) => {
     try {
-      const response = await fetch(`/api/settings/${key}`, {
+      const response = await authenticatedFetch(`/api/settings/${key}`, {
         method: 'DELETE',
       });
 
@@ -361,7 +363,7 @@ export function SettingsPage() {
     setTogglingShards(prev => new Set(prev).add(shardName));
 
     try {
-      const response = await fetch(`/api/shards/${shardName}`, {
+      const response = await authenticatedFetch(`/api/shards/${shardName}`, {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ enabled: enable }),
@@ -395,7 +397,7 @@ export function SettingsPage() {
 
     setSavingChannel(true);
     try {
-      const response = await fetch('/api/notifications/channels/email', {
+      const response = await authenticatedFetch('/api/notifications/channels/email', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -452,7 +454,7 @@ export function SettingsPage() {
 
     setSavingChannel(true);
     try {
-      const response = await fetch('/api/notifications/channels/webhook', {
+      const response = await authenticatedFetch('/api/notifications/channels/webhook', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -490,7 +492,7 @@ export function SettingsPage() {
 
     setDeletingChannel(channelName);
     try {
-      const response = await fetch(`/api/notifications/channels/${channelName}`, {
+      const response = await authenticatedFetch(`/api/notifications/channels/${channelName}`, {
         method: 'DELETE',
       });
 
@@ -514,7 +516,7 @@ export function SettingsPage() {
     setShowConfirmDialog(null);
 
     try {
-      const response = await fetch(`/api/settings/data/${action}`, {
+      const response = await authenticatedFetch(`/api/settings/data/${action}`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
       });
@@ -547,7 +549,7 @@ export function SettingsPage() {
   const downloadModel = async (modelId: string) => {
     setDownloadingModel(modelId);
     try {
-      const response = await fetch(`/api/settings/models/${modelId}/download`, {
+      const response = await authenticatedFetch(`/api/settings/models/${modelId}/download`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
       });
@@ -575,7 +577,7 @@ export function SettingsPage() {
 
     setReindexingCollection(collectionName || 'all');
     try {
-      const response = await fetch(endpoint, {
+      const response = await authenticatedFetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
       });
@@ -1276,14 +1278,14 @@ export function SettingsPage() {
                   Export your settings for backup or to transfer to another instance.
                 </p>
                 <div className="export-actions">
-                  <a
-                    href="/api/settings/export"
+                  <button
+                    onClick={() => apiDownload('/api/settings/export', 'json', 'shattered-settings.json').catch(() => toast.error('Settings export failed'))}
                     className="btn btn-secondary"
-                    download="shattered-settings.json"
+                    type="button"
                   >
                     <Icon name="Download" size={16} />
                     Export Settings JSON
-                  </a>
+                  </button>
                 </div>
               </section>
 

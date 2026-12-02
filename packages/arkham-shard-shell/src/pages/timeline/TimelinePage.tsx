@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * TimelinePage - Temporal event visualization
  *
@@ -204,7 +205,7 @@ export function TimelinePage() {
   const extractTimeline = async (documentId: string) => {
     setExtracting(documentId);
     try {
-      const response = await fetch(`/api/timeline/extract/${documentId}`, { method: 'POST' });
+      const response = await authenticatedFetch(`/api/timeline/extract/${documentId}`, { method: 'POST' });
       if (response.ok) {
         const result = await response.json();
         toast.success(`Extracted ${result.count} events in ${Math.round(result.duration_ms)}ms`);
@@ -225,7 +226,7 @@ export function TimelinePage() {
   const deleteEvent = async (eventId: string) => {
     setDeleting(eventId);
     try {
-      const response = await fetch(`/api/timeline/events/${eventId}`, { method: 'DELETE' });
+      const response = await authenticatedFetch(`/api/timeline/events/${eventId}`, { method: 'DELETE' });
       if (response.ok) {
         toast.success('Event deleted');
         refetchEvents();
@@ -246,7 +247,7 @@ export function TimelinePage() {
   const deleteDocumentEvents = async (documentId: string) => {
     setDeleting(documentId);
     try {
-      const response = await fetch(`/api/timeline/document/${documentId}/events`, { method: 'DELETE' });
+      const response = await authenticatedFetch(`/api/timeline/document/${documentId}/events`, { method: 'DELETE' });
       if (response.ok) {
         const result = await response.json();
         toast.success(`Deleted ${result.deleted} events`);
@@ -268,7 +269,7 @@ export function TimelinePage() {
   const deleteAllEvents = async () => {
     setDeleting('all');
     try {
-      const response = await fetch('/api/timeline/events?confirm=true', { method: 'DELETE' });
+      const response = await authenticatedFetch('/api/timeline/events?confirm=true', { method: 'DELETE' });
       if (response.ok) {
         const result = await response.json();
         toast.success(`Deleted all ${result.deleted} events`);
@@ -317,7 +318,7 @@ export function TimelinePage() {
 
     setSaving(true);
     try {
-      const response = await fetch(`/api/timeline/events/${editingEvent.id}`, {
+      const response = await authenticatedFetch(`/api/timeline/events/${editingEvent.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -350,7 +351,7 @@ export function TimelinePage() {
     setLoadingNotes(true);
     setShowNotesFor(eventId);
     try {
-      const response = await fetch(`/api/timeline/events/${eventId}/notes`);
+      const response = await authenticatedFetch(`/api/timeline/events/${eventId}/notes`);
       if (response.ok) {
         const data = await response.json();
         setNotes(data.notes || []);
@@ -366,7 +367,7 @@ export function TimelinePage() {
     if (!showNotesFor || !newNote.trim()) return;
 
     try {
-      const response = await fetch(`/api/timeline/events/${showNotesFor}/notes`, {
+      const response = await authenticatedFetch(`/api/timeline/events/${showNotesFor}/notes`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ note: newNote.trim() }),
@@ -390,7 +391,7 @@ export function TimelinePage() {
     if (!showNotesFor) return;
 
     try {
-      const response = await fetch(`/api/timeline/events/${showNotesFor}/notes/${noteId}`, {
+      const response = await authenticatedFetch(`/api/timeline/events/${showNotesFor}/notes/${noteId}`, {
         method: 'DELETE',
       });
 
@@ -410,7 +411,7 @@ export function TimelinePage() {
   const analyzeGaps = async () => {
     setAnalyzingGaps(true);
     try {
-      const response = await fetch('/api/timeline/gaps?min_gap_days=30');
+      const response = await authenticatedFetch('/api/timeline/gaps?min_gap_days=30');
       if (response.ok) {
         const data = await response.json();
         setGapsData(data);
@@ -427,7 +428,7 @@ export function TimelinePage() {
   const analyzeConflicts = async () => {
     setAnalyzingConflicts(true);
     try {
-      const response = await fetch('/api/timeline/conflicts/analyze');
+      const response = await authenticatedFetch('/api/timeline/conflicts/analyze');
       if (response.ok) {
         const data = await response.json();
         setConflictsData(data);

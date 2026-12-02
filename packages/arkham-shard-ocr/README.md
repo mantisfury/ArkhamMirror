@@ -8,7 +8,7 @@
 
 ## Overview
 
-The OCR shard provides optical character recognition capabilities for SHATTERED. It extracts text from document images using PaddleOCR and Qwen VL engines, with automatic quality-based routing and escalation for difficult documents.
+The OCR shard provides optical character recognition capabilities for SHATTERED. The default Docker image reads printed text offline with Tesseract and English language data. Each page returns detected lines, bounding boxes and confidence. Qwen VL and PaddleOCR are optional engines.
 
 ### Key Capabilities
 
@@ -24,7 +24,8 @@ The OCR shard provides optical character recognition capabilities for SHATTERED.
 
 | Engine | Best For | Speed | Quality |
 |--------|----------|-------|---------|
-| `paddle` | Clean documents, tables | Fast | Good |
+| `tesseract` | Printed documents, offline | Fast | Good |
+| `paddle` | Optional Paddle installation | Fast | Good |
 | `qwen` | Messy documents, handwriting | Slow | Excellent |
 
 ### VLM Backend Options
@@ -62,7 +63,9 @@ When PaddleOCR produces low-confidence results, the shard can automatically esca
 pip install -e packages/arkham-shard-ocr
 ```
 
-The shard auto-registers via entry point on Frame startup.
+The shard auto-registers via entry point on Frame startup. Source installations need the system Tesseract executable, language data and Poppler for PDF rendering. Image OCR supports up to 16 megapixels per page. PDF OCR renders up to 100 pages per document.
+
+The standard Docker build omits PaddleOCR. Its current OpenCV dependency bundles an older FFmpeg library with known security advisories. An existing `paddle` selection uses Tesseract when PaddleOCR is absent. Installing `pip install -e 'packages/arkham-shard-ocr[paddle]'` in a custom environment enables the optional engine and requires its native dependencies and models. That custom configuration is outside the tested Docker release.
 
 ## API Endpoints
 

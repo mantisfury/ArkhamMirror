@@ -8,9 +8,9 @@ import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
-from urllib.parse import quote, urlencode
 
 from arkham_frame.shard_interface import ArkhamShard
+from arkham_frame.file_limits import confined_file, evidence_root, tenant_media_directory
 
 
 def _make_json_safe(obj: Any) -> Any:
@@ -421,6 +421,29 @@ class MediaForensicsShard(ArkhamShard):
     # Public API Methods
     # ===========================================
 
+    async def _document_file(self, document_id, tenant_id) -> Path:
+        doc = await self._db.fetch_one(
+            "SELECT storage_id FROM arkham_frame.documents WHERE id = :id AND tenant_id = :tenant",
+            {"id": document_id, "tenant": str(tenant_id)},
+        )
+        storage = self._frame.get_service("storage")
+        info = await storage.get_file_info(doc["storage_id"]) if doc and storage else None
+        if info is None:
+            raise FileNotFoundError("Document unavailable")
+        return confined_file(evidence_root(self._frame), info.path)
+
+    async def analysis_file(self, analysis) -> Path:
+        """Use owned storage metadata or this organization's upload directory."""
+        tenant_id = self.get_tenant_id()
+        if analysis.get("file_path"):
+            try:
+                return confined_file(tenant_media_directory(self._frame, tenant_id), analysis["file_path"])
+            except FileNotFoundError:
+                pass
+        if analysis.get("document_id"):
+            return await self._document_file(analysis["document_id"], tenant_id)
+        raise FileNotFoundError("Image file unavailable")
+
     async def analyze_document(self, document_id: str) -> Dict[str, Any]:
         """
         Perform full media analysis on a document.
@@ -440,22 +463,9 @@ class MediaForensicsShard(ArkhamShard):
         if not self._db:
             raise RuntimeError("Database service not available")
 
-        # Get document from frame
-        doc = await self._db.fetch_one(
-            "SELECT id, path, doc_type FROM arkham_frame.documents WHERE id = :id",
-            {"id": document_id},
-        )
-
-        if not doc:
-            raise FileNotFoundError(f"Document {document_id} not found")
-
-        file_path = Path(doc["path"])
-        if not file_path.exists():
-            raise FileNotFoundError(f"File not found: {file_path}")
-
-        # Create analysis record
+        tenant_id = self.get_tenant_id()
+        file_path = await self._document_file(document_id, tenant_id)
         analysis_id = str(uuid.uuid4())
-        tenant_id = self.get_tenant_id_or_none()
 
         # Extract metadata
         exif_data = {}
@@ -527,7 +537,7 @@ class MediaForensicsShard(ArkhamShard):
                 "document_id": document_id,
                 "tenant_id": str(tenant_id) if tenant_id else None,
                 "filename": file_path.name,
-                "file_type": doc["doc_type"],
+                "file_type": file_path.suffix.lower().lstrip("."),
                 "width": exif_data.get("basic", {}).get("width"),
                 "height": exif_data.get("basic", {}).get("height"),
                 "sha256": hashes.get("sha256"),
@@ -629,7 +639,7 @@ class MediaForensicsShard(ArkhamShard):
 
         # Create analysis record
         analysis_id = str(uuid.uuid4())
-        tenant_id = self.get_tenant_id_or_none()
+        tenant_id = self.get_tenant_id()
 
         # Get file info
         file_size = file_path.stat().st_size
@@ -808,8 +818,8 @@ class MediaForensicsShard(ArkhamShard):
             return None
 
         row = await self._db.fetch_one(
-            "SELECT * FROM arkham_media_analyses WHERE id = :id",
-            {"id": analysis_id}
+            "SELECT * FROM arkham_media_analyses WHERE id = :id AND tenant_id = :tenant",
+            {"id": analysis_id, "tenant": str(self.get_tenant_id())}
         )
 
         if not row:
@@ -823,8 +833,9 @@ class MediaForensicsShard(ArkhamShard):
             return None
 
         row = await self._db.fetch_one(
-            "SELECT * FROM arkham_media_analyses WHERE document_id = :document_id ORDER BY created_at DESC LIMIT 1",
-            {"document_id": document_id}
+            "SELECT * FROM arkham_media_analyses WHERE document_id = :document_id "
+            "AND tenant_id = :tenant ORDER BY created_at DESC LIMIT 1",
+            {"document_id": document_id, "tenant": str(self.get_tenant_id())}
         )
 
         if not row:
@@ -853,10 +864,8 @@ class MediaForensicsShard(ArkhamShard):
         params: Dict[str, Any] = {"limit": limit, "offset": offset}
 
         # Add tenant filtering
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            query += " AND tenant_id = :tenant_id"
-            params["tenant_id"] = str(tenant_id)
+        query += " AND tenant_id = :tenant_id"
+        params["tenant_id"] = str(self.get_tenant_id())
 
         # Status filters (map to integrity_status for now as we don't have a separate status column)
         if status:
@@ -905,10 +914,8 @@ class MediaForensicsShard(ArkhamShard):
         query = "SELECT COUNT(*) as count FROM arkham_media_analyses WHERE 1=1"
         params: Dict[str, Any] = {}
 
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            query += " AND tenant_id = :tenant_id"
-            params["tenant_id"] = str(tenant_id)
+        query += " AND tenant_id = :tenant_id"
+        params["tenant_id"] = str(self.get_tenant_id())
 
         row = await self._db.fetch_one(query, params)
         return row["count"] if row else 0
@@ -937,27 +944,10 @@ class MediaForensicsShard(ArkhamShard):
         if not analysis:
             return {"success": False, "error": "Analysis not found"}
 
-        # Get file path - first try from analysis record, then from documents table
-        file_path = None
-
-        # Check if file_path is stored directly on the analysis
-        if analysis.get("file_path"):
-            file_path = Path(analysis["file_path"])
-
-        # Fall back to documents table if we have a document_id
-        if (not file_path or not file_path.exists()) and analysis.get("document_id"):
-            doc = await self._db.fetch_one(
-                "SELECT path FROM arkham_frame.documents WHERE id = :id",
-                {"id": analysis["document_id"]}
-            )
-            if doc and doc.get("path"):
-                file_path = Path(doc["path"])
-
-        if not file_path:
-            return {"success": False, "error": "File path not found in analysis or documents"}
-
-        if not file_path.exists():
-            return {"success": False, "error": f"File not found: {file_path}"}
+        try:
+            file_path = await self.analysis_file(analysis)
+        except FileNotFoundError:
+            return {"success": False, "error": "Image file unavailable"}
 
         # Generate ELA
         result = await self.ela_analyzer.analyze(file_path, quality=quality, scale=scale)
@@ -1021,7 +1011,9 @@ class MediaForensicsShard(ArkhamShard):
         if not target_hash:
             return []
 
-        similar = await self.hash_service.find_similar(target_hash, hash_type=hash_type, threshold=threshold)
+        similar = await self.hash_service.find_similar(
+            target_hash, hash_type=hash_type, threshold=threshold, tenant_id=self.get_tenant_id(),
+        )
 
         # Filter out self
         similar = [s for s in similar if s["analysis_id"] != analysis_id]
@@ -1039,7 +1031,7 @@ class MediaForensicsShard(ArkhamShard):
 
         Args:
             analysis_id: Source analysis ID
-            base_url: Base URL for constructing image URL (e.g., http://localhost:8100)
+            base_url: Retained for compatibility. Private file URLs are never shared.
 
         Returns:
             Dict containing search URLs and any API-based results
@@ -1048,16 +1040,13 @@ class MediaForensicsShard(ArkhamShard):
         if not analysis:
             return {"search_urls": [], "api_results": [], "error": "Analysis not found"}
 
-        file_path = analysis.get("file_path")
-        if not file_path:
-            return {"search_urls": [], "api_results": [], "error": "No file path in analysis"}
-
-        # Check if file exists
-        if not Path(file_path).exists():
-            return {"search_urls": [], "api_results": [], "error": "Image file not found"}
+        try:
+            file_path = str(await self.analysis_file(analysis))
+        except FileNotFoundError:
+            return {"search_urls": [], "api_results": [], "error": "Image file unavailable"}
 
         # Generate search URLs for manual reverse image search
-        search_urls = await self._generate_search_urls(analysis_id, file_path, base_url)
+        search_urls = self._manual_search_urls()
 
         # Try API-based searches if configured
         api_results = []
@@ -1084,12 +1073,6 @@ class MediaForensicsShard(ArkhamShard):
                     google_results = await self._google_vision_search(file_path, google_key)
                     api_results.extend(google_results)
 
-                # Use SerpAPI for Google Reverse Image Search (has free tier)
-                serpapi_key = os.environ.get("SERPAPI_KEY")
-                if serpapi_key and base_url:
-                    serpapi_results = await self._serpapi_search(analysis_id, base_url, serpapi_key)
-                    api_results.extend(serpapi_results)
-
             except ImportError:
                 logger.debug("aiohttp not installed - API-based reverse image search unavailable")
 
@@ -1098,142 +1081,27 @@ class MediaForensicsShard(ArkhamShard):
             "api_results": api_results,
             "has_api_keys": bool(
                 os.environ.get("TINEYE_API_KEY") or
-                os.environ.get("GOOGLE_VISION_API_KEY") or
-                os.environ.get("SERPAPI_KEY")
+                os.environ.get("GOOGLE_VISION_API_KEY")
             ),
         }
 
-    async def _generate_search_urls(
-        self, analysis_id: str, file_path: str, base_url: Optional[str] = None
-    ) -> List[Dict[str, Any]]:
-        """Generate URLs for reverse image search engines."""
-        search_urls = []
-
-        # If we have a base URL, generate a URL to the served image
-        image_url = None
-        if base_url:
-            # Use the image endpoint to serve the analysis image
-            image_url = f"{base_url}/api/media-forensics/image/{analysis_id}"
-
-        # Google Images reverse search (supports URL-based search)
-        if image_url:
-            google_url = f"https://lens.google.com/uploadbyurl?url={quote(image_url)}"
-            search_urls.append({
-                "engine": "Google Lens",
-                "url": google_url,
-                "icon": "search",
-                "description": "Search with Google Lens (URL-based)",
-                "type": "url_search",
-            })
-
-        # Google Images upload page (always available)
-        search_urls.append({
-            "engine": "Google Images",
-            "url": "https://images.google.com/",
-            "icon": "image",
-            "description": "Upload image to Google Images",
-            "type": "upload_search",
-            "instructions": "Click the camera icon and upload the image",
-        })
-
-        # TinEye (upload-based)
-        search_urls.append({
-            "engine": "TinEye",
-            "url": "https://tineye.com/",
-            "icon": "eye",
-            "description": "Upload image to TinEye",
-            "type": "upload_search",
-            "instructions": "Upload the image to search for matches",
-        })
-
-        # Yandex Images (supports URL-based search)
-        if image_url:
-            yandex_url = f"https://yandex.com/images/search?url={quote(image_url)}&rpt=imageview"
-            search_urls.append({
-                "engine": "Yandex Images",
-                "url": yandex_url,
-                "icon": "globe",
-                "description": "Search with Yandex Images (URL-based)",
-                "type": "url_search",
-            })
-
-        # Yandex upload page (always available)
-        search_urls.append({
-            "engine": "Yandex Images",
-            "url": "https://yandex.com/images/",
-            "icon": "globe",
-            "description": "Upload image to Yandex Images",
-            "type": "upload_search",
-            "instructions": "Click the camera icon and upload the image",
-        })
-
-        # Bing Visual Search (URL-based)
-        if image_url:
-            bing_url = f"https://www.bing.com/images/search?view=detailv2&iss=sbi&q=imgurl:{quote(image_url)}"
-            search_urls.append({
-                "engine": "Bing Visual Search",
-                "url": bing_url,
-                "icon": "search",
-                "description": "Search with Bing Visual Search (URL-based)",
-                "type": "url_search",
-            })
-
-        return search_urls
-
-    async def _serpapi_search(
-        self, analysis_id: str, base_url: str, api_key: str
-    ) -> List[Dict[str, Any]]:
-        """Search using SerpAPI Google Reverse Image Search."""
-        try:
-            import aiohttp
-
-            image_url = f"{base_url}/api/media-forensics/image/{analysis_id}"
-
-            params = {
-                "engine": "google_reverse_image",
-                "image_url": image_url,
-                "api_key": api_key,
+    @staticmethod
+    def _manual_search_urls() -> List[Dict[str, Any]]:
+        """Let the user choose an image to share without exposing private case URLs."""
+        providers = (
+            ("Google Images", "https://images.google.com/", "image"),
+            ("TinEye", "https://tineye.com/", "eye"),
+            ("Yandex Images", "https://yandex.com/images/", "globe"),
+            ("Bing Visual Search", "https://www.bing.com/visualsearch", "search"),
+        )
+        return [
+            {
+                "engine": name, "url": url, "icon": icon, "type": "upload_search",
+                "description": f"Upload an image to {name}",
+                "instructions": "Select and upload the image you want to share.",
             }
-
-            async with aiohttp.ClientSession() as session:
-                async with session.get(
-                    "https://serpapi.com/search",
-                    params=params,
-                    timeout=aiohttp.ClientTimeout(total=30),
-                ) as resp:
-                    if resp.status == 200:
-                        data = await resp.json()
-                        results = []
-
-                        # Process image results
-                        for match in data.get("image_results", [])[:10]:
-                            results.append({
-                                "url": match.get("link"),
-                                "domain": match.get("source"),
-                                "title": match.get("title", "SerpAPI Match"),
-                                "thumbnail_url": match.get("thumbnail"),
-                                "similarity_score": 0.75,
-                                "source": "serpapi",
-                            })
-
-                        # Process inline images
-                        for match in data.get("inline_images", [])[:5]:
-                            if match.get("link"):
-                                results.append({
-                                    "url": match.get("link"),
-                                    "domain": match.get("source"),
-                                    "title": match.get("title", "SerpAPI Match"),
-                                    "thumbnail_url": match.get("thumbnail"),
-                                    "similarity_score": 0.7,
-                                    "source": "serpapi",
-                                })
-
-                        return results
-                    else:
-                        logger.warning(f"SerpAPI search returned status {resp.status}")
-        except Exception as e:
-            logger.warning(f"SerpAPI search failed: {e}")
-        return []
+            for name, url, icon in providers
+        ]
 
     async def _tineye_search(self, file_path: str, api_key: str) -> List[Dict[str, Any]]:
         """Search TinEye for matching images."""
@@ -1250,6 +1118,7 @@ class MediaForensicsShard(ArkhamShard):
                     "https://api.tineye.com/rest/search/",
                     data={"image": image_data},
                     headers={"x-api-key": api_key},
+                    allow_redirects=False,
                     timeout=aiohttp.ClientTimeout(total=30),
                 ) as resp:
                     if resp.status == 200:
@@ -1266,7 +1135,7 @@ class MediaForensicsShard(ArkhamShard):
                             })
                         return results
         except Exception as e:
-            logger.warning(f"TinEye search failed: {e}")
+            logger.warning("TinEye search failed (%s)", type(e).__name__)
         return []
 
     async def _google_vision_search(self, file_path: str, api_key: str) -> List[Dict[str, Any]]:
@@ -1281,7 +1150,9 @@ class MediaForensicsShard(ArkhamShard):
 
             async with aiohttp.ClientSession() as session:
                 async with session.post(
-                    f"https://vision.googleapis.com/v1/images:annotate?key={api_key}",
+                    "https://vision.googleapis.com/v1/images:annotate",
+                    headers={"x-goog-api-key": api_key},
+                    allow_redirects=False,
                     json={
                         "requests": [{
                             "image": {"content": image_data},
@@ -1308,7 +1179,7 @@ class MediaForensicsShard(ArkhamShard):
                             })
                         return results
         except Exception as e:
-            logger.warning(f"Google Vision search failed: {e}")
+            logger.warning("Google Vision search failed (%s)", type(e).__name__)
         return []
 
     async def calculate_sun_position(
@@ -1417,10 +1288,11 @@ class MediaForensicsShard(ArkhamShard):
             "by_file_type": {},
         }
 
+        owner = {"owner": str(self.get_tenant_id())}
         try:
             # Total count
             total_row = await self._db.fetch_one(
-                "SELECT COUNT(*) as count FROM arkham_media_analyses"
+                "SELECT COUNT(*) as count FROM arkham_media_analyses WHERE tenant_id = :owner", owner,
             )
             total = total_row["count"] if total_row else 0
             stats["total_analyses"] = total
@@ -1429,25 +1301,25 @@ class MediaForensicsShard(ArkhamShard):
 
             # With EXIF (camera_make not null)
             exif_row = await self._db.fetch_one(
-                "SELECT COUNT(*) as count FROM arkham_media_analyses WHERE camera_make IS NOT NULL"
+                "SELECT COUNT(*) as count FROM arkham_media_analyses WHERE tenant_id = :owner AND camera_make IS NOT NULL", owner,
             )
             stats["with_exif"] = exif_row["count"] if exif_row else 0
 
             # With GPS
             gps_row = await self._db.fetch_one(
-                "SELECT COUNT(*) as count FROM arkham_media_analyses WHERE gps_latitude IS NOT NULL"
+                "SELECT COUNT(*) as count FROM arkham_media_analyses WHERE tenant_id = :owner AND gps_latitude IS NOT NULL", owner,
             )
             stats["with_gps"] = gps_row["count"] if gps_row else 0
 
             # With C2PA
             c2pa_row = await self._db.fetch_one(
-                "SELECT COUNT(*) as count FROM arkham_media_analyses WHERE has_c2pa = 1"
+                "SELECT COUNT(*) as count FROM arkham_media_analyses WHERE tenant_id = :owner AND has_c2pa = 1", owner,
             )
             stats["with_c2pa"] = c2pa_row["count"] if c2pa_row else 0
 
             # With warnings/findings
             warnings_row = await self._db.fetch_one(
-                "SELECT COUNT(*) as count FROM arkham_media_analyses WHERE warnings != '[]'"
+                "SELECT COUNT(*) as count FROM arkham_media_analyses WHERE tenant_id = :owner AND warnings != '[]'", owner,
             )
             warnings_count = warnings_row["count"] if warnings_row else 0
             stats["with_warnings"] = warnings_count
@@ -1455,13 +1327,13 @@ class MediaForensicsShard(ArkhamShard):
 
             # AI generated (check warnings for AI_GENERATED)
             ai_row = await self._db.fetch_one(
-                "SELECT COUNT(*) as count FROM arkham_media_analyses WHERE warnings LIKE '%AI_GENERATED%'"
+                "SELECT COUNT(*) as count FROM arkham_media_analyses WHERE tenant_id = :owner AND warnings LIKE '%AI_GENERATED%'", owner,
             )
             stats["ai_generated_detected"] = ai_row["count"] if ai_row else 0
 
             # By integrity status (maps to by_verification)
             status_rows = await self._db.fetch_all(
-                "SELECT integrity_status, COUNT(*) as count FROM arkham_media_analyses GROUP BY integrity_status"
+                "SELECT integrity_status, COUNT(*) as count FROM arkham_media_analyses WHERE tenant_id = :owner GROUP BY integrity_status", owner,
             )
             by_integrity = {row["integrity_status"]: row["count"] for row in status_rows}
             stats["by_integrity_status"] = by_integrity
@@ -1473,7 +1345,7 @@ class MediaForensicsShard(ArkhamShard):
 
             # By file type
             type_rows = await self._db.fetch_all(
-                "SELECT file_type, COUNT(*) as count FROM arkham_media_analyses WHERE file_type IS NOT NULL GROUP BY file_type"
+                "SELECT file_type, COUNT(*) as count FROM arkham_media_analyses WHERE tenant_id = :owner AND file_type IS NOT NULL GROUP BY file_type", owner,
             )
             stats["by_file_type"] = {row["file_type"]: row["count"] for row in type_rows}
 

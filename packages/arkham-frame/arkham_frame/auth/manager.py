@@ -1,6 +1,7 @@
 """User manager for FastAPI-Users."""
 
 import os
+import hashlib
 import secrets
 import uuid
 from datetime import datetime
@@ -10,9 +11,13 @@ from fastapi import Request
 from fastapi_users import BaseUserManager, UUIDIDMixin
 import logging
 
-from .models import User
+from .models import Tenant, User
 
 logger = logging.getLogger(__name__)
+
+def token_digest(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
 
 def _signing_secret() -> str:
     configured = os.environ.get("AUTH_SECRET_KEY")
@@ -36,6 +41,13 @@ class UserManager(UUIDIDMixin, BaseUserManager[User, uuid.UUID]):
 
     reset_password_token_secret = SECRET_KEY
     verification_token_secret = SECRET_KEY
+
+    async def authenticate(self, credentials):
+        user = await super().authenticate(credentials)
+        if user is None:
+            return None
+        tenant = await self.user_db.session.get(Tenant, user.tenant_id)
+        return user if tenant is not None and tenant.is_active else None
 
     async def on_after_register(self, user: User, request: Optional[Request] = None):
         """Called after a user registers."""

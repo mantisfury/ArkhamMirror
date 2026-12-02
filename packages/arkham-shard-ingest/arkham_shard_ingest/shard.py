@@ -5,6 +5,9 @@ import logging
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from uuid import UUID
+
+from arkham_frame.middleware.tenant import get_current_tenant_id, set_current_tenant_id
 
 from arkham_frame.shard_interface import ArkhamShard
 
@@ -216,6 +219,21 @@ class IngestShard(ArkhamShard):
         if not job:
             return  # Not our job
 
+        if not job.tenant_id:
+            logger.warning("Ignoring notification for unowned ingest job %s", job.id)
+            return
+        owner = UUID(str(job.tenant_id))
+        previous = get_current_tenant_id()
+        if previous and str(previous) != str(owner):
+            return
+        set_current_tenant_id(owner)
+        try:
+            await self._handle_completed_job(job, payload)
+        finally:
+            set_current_tenant_id(previous)
+
+    async def _handle_completed_job(self, job: IngestJob, payload: dict) -> None:
+        job_id = job.id
         # Result may not be in the event payload (pg_notify has 8KB limit)
         # Fetch it from the database if not present
         result = payload.get("result")
@@ -269,6 +287,9 @@ class IngestShard(ArkhamShard):
             Document ID if successfully registered, None otherwise.
         """
         doc_service = self._frame.get_service("documents")
+        if not job.tenant_id:
+            logger.warning("Skipping document registration for an unowned ingest job")
+            return None
         if not doc_service:
             logger.warning("Document service not available, skipping registration")
             return None
@@ -312,6 +333,7 @@ class IngestShard(ArkhamShard):
                 content=content,
                 project_id=None,  # Could be extracted from job metadata
                 metadata=metadata,
+                tenant_id=job.tenant_id,
             )
 
             # Update status to processed
@@ -399,6 +421,21 @@ class IngestShard(ArkhamShard):
         if not job:
             return  # Not our job
 
+        if not job.tenant_id:
+            logger.warning("Ignoring notification for unowned ingest job %s", job.id)
+            return
+        owner = UUID(str(job.tenant_id))
+        previous = get_current_tenant_id()
+        if previous and str(previous) != str(owner):
+            return
+        set_current_tenant_id(owner)
+        try:
+            await self._handle_failed_job(job, payload)
+        finally:
+            set_current_tenant_id(previous)
+
+    async def _handle_failed_job(self, job: IngestJob, payload: dict) -> None:
+        job_id = job.id
         error = payload.get("error", "Unknown error")
         logger.warning(f"Job {job_id} failed: {error}")
 
@@ -623,7 +660,7 @@ class IngestShard(ArkhamShard):
             })
 
         # Get tenant_id for multi-tenancy
-        tenant_id = self.get_tenant_id_or_none()
+        tenant_id = job.tenant_id
 
         await self._db.execute(
             """
@@ -1037,16 +1074,16 @@ class IngestShard(ArkhamShard):
 
         return jobs
 
-    async def _load_checksums(self) -> dict[str, str]:
+    async def _load_checksums(self) -> dict[tuple[str, str], str]:
         """Load all checksums from database for deduplication cache."""
         if not self._db:
             return {}
 
         rows = await self._db.fetch_all(
-            "SELECT checksum, job_id FROM arkham_ingest.checksums"
+            "SELECT tenant_id, checksum, job_id FROM arkham_ingest.checksums WHERE tenant_id IS NOT NULL"
         )
 
-        return {row["checksum"]: row["job_id"] for row in rows}
+        return {(str(row["tenant_id"]), row["checksum"]): row["job_id"] for row in rows}
 
     def _row_to_job(self, row) -> IngestJob:
         """Convert a database row to an IngestJob object."""
@@ -1095,6 +1132,7 @@ class IngestShard(ArkhamShard):
         # Build IngestJob
         return IngestJob(
             id=row["id"],
+            tenant_id=str(row["tenant_id"]) if row.get("tenant_id") else None,
             file_info=file_info,
             priority=priority,
             status=status,

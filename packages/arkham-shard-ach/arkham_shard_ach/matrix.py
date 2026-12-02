@@ -40,8 +40,15 @@ class MatrixManager:
                    If not provided, persistence is disabled and matrices are
                    stored only in memory.
         """
-        self._matrices: Dict[str, ACHMatrix] = {}
+        self._tenant_matrices: dict[uuid.UUID | None, Dict[str, ACHMatrix]] = {}
         self._shard: Optional["ACHShard"] = shard
+
+    @property
+    def _matrices(self) -> Dict[str, ACHMatrix]:
+        # Standalone in-memory managers have no account context. A running shard
+        # must always have an authenticated organization to access its cache.
+        owner = self._shard.get_tenant_id() if self._shard else None
+        return self._tenant_matrices.setdefault(owner, {})
 
     def set_shard(self, shard: "ACHShard") -> None:
         """
@@ -158,21 +165,18 @@ class MatrixManager:
 
     async def get_matrix_async(self, matrix_id: str) -> ACHMatrix | None:
         """Get a matrix by ID asynchronously, loading from database if not in cache."""
-        # Check cache first
-        if matrix_id in self._matrices:
-            return self._matrices[matrix_id]
+        cache = self._matrices
+        if not self._shard or self._shard._db is None:
+            return cache.get(matrix_id)
 
-        # Try to load from database
-        if self._shard:
-            try:
-                matrix = await self._shard._load_matrix(matrix_id)
-                if matrix:
-                    self._matrices[matrix_id] = matrix
-                    return matrix
-            except Exception as e:
-                logger.error(f"Failed to load matrix {matrix_id} from database: {e}")
-
-        return None
+        # A reset, deletion, or separate application worker can invalidate a
+        # previously loaded item. Confirm ownership and existence in PostgreSQL.
+        matrix = await self._shard._load_matrix(matrix_id)
+        if matrix is None:
+            cache.pop(matrix_id, None)
+        else:
+            cache[matrix_id] = matrix
+        return matrix
 
     def update_matrix(
         self,
@@ -300,7 +304,7 @@ class MatrixManager:
     def remove_hypothesis(self, matrix_id: str, hypothesis_id: str) -> bool:
         """Remove a hypothesis from a matrix."""
         matrix = self.get_matrix(matrix_id)
-        if not matrix:
+        if not matrix or not matrix.get_hypothesis(hypothesis_id):
             return False
 
         # Remove hypothesis
@@ -387,7 +391,7 @@ class MatrixManager:
     def remove_evidence(self, matrix_id: str, evidence_id: str) -> bool:
         """Remove evidence from a matrix."""
         matrix = self.get_matrix(matrix_id)
-        if not matrix:
+        if not matrix or not matrix.get_evidence(evidence_id):
             return False
 
         # Remove evidence

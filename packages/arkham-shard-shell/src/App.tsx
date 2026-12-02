@@ -26,7 +26,7 @@
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { ThemeProvider } from './context/ThemeContext';
 import { AuthProvider } from './context/AuthContext';
-import { ShellProvider } from './context/ShellContext';
+import { ShellProvider, useShell } from './context/ShellContext';
 import { ToastProvider } from './context/ToastContext';
 import { ConfirmProvider } from './context/ConfirmContext';
 import { BadgeProvider } from './context/BadgeContext';
@@ -46,7 +46,10 @@ import { SetupPage } from './pages/auth/SetupPage';
  */
 function StartPageRedirect() {
   const startPage = useStartPage();
-  return <Navigate to={startPage} replace />;
+  const { shards, loading, connected } = useShell();
+  if (loading) return null;
+  const allowed = shards.some(shard => startPage.split('/')[1] === shard.name);
+  return <Navigate to={connected && !allowed ? (shards[0]?.navigation?.route || '/templates') : startPage} replace />;
 }
 
 // Page imports

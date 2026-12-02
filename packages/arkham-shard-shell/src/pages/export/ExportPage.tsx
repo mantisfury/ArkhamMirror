@@ -1,3 +1,5 @@
+import { apiDownload } from '../../utils/api';
+import { authenticatedFetch } from '../../utils/api';
 /**
  * ExportPage - Data export management
  *
@@ -121,7 +123,7 @@ export function ExportPage() {
 
   const handleCreateExport = async () => {
     try {
-      const response = await fetch('/api/export/jobs', {
+      const response = await authenticatedFetch('/api/export/jobs', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -159,7 +161,7 @@ export function ExportPage() {
 
     try {
       // Trigger download
-      window.location.href = job.download_url;
+      await apiDownload(job.download_url, job.format.toLowerCase(), `export.${job.format.toLowerCase()}`);
       toast.success('Download started');
 
       // Emit download event (will be tracked by backend)
@@ -170,7 +172,7 @@ export function ExportPage() {
 
   const handleCancelJob = async (jobId: string) => {
     try {
-      const response = await fetch(`/api/export/jobs/${jobId}`, {
+      const response = await authenticatedFetch(`/api/export/jobs/${jobId}`, {
         method: 'DELETE',
       });
 
@@ -411,11 +413,11 @@ export function ExportPage() {
                   />
                   <div>
                     <div className="job-title">
-                      {targets?.find(t => t.target === job.target)?.name || job.target} →{' '}
+                      {targets?.find(t => t.target === job.target)?.name || job.target} â†’{' '}
                       {formats?.find(f => f.format === job.format)?.name || job.format.toUpperCase()}
                     </div>
                     <div className="job-meta">
-                      ID: {job.id.substring(0, 8)} • Created: {new Date(job.created_at).toLocaleString()}
+                      ID: {job.id.substring(0, 8)} â€¢ Created: {new Date(job.created_at).toLocaleString()}
                     </div>
                   </div>
                 </div>

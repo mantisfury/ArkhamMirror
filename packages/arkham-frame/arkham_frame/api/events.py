@@ -2,13 +2,13 @@
 Event API endpoints.
 """
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from typing import Dict, Any, List, Optional
 
-from ..services.events import is_document_event
+from ..auth.dependencies import require_local_installation_owner
 
-router = APIRouter()
+router = APIRouter(dependencies=[Depends(require_local_installation_owner)])
 
 
 class EmitEventRequest(BaseModel):
@@ -50,24 +50,5 @@ async def list_events(
 
 @router.post("/emit")
 async def emit_event(request: EmitEventRequest) -> Dict[str, Any]:
-    """Emit an event."""
-    if is_document_event(request.event_type, request.source):
-        raise HTTPException(status_code=403, detail="Document events can only be published by their shard")
-
-    from ..main import get_frame
-
-    frame = get_frame()
-
-    if not frame.events:
-        raise HTTPException(status_code=503, detail="Event service unavailable")
-
-    await frame.events.emit(
-        event_type=request.event_type,
-        payload=request.payload,
-        source=request.source,
-    )
-
-    return {
-        "status": "emitted",
-        "event_type": request.event_type,
-    }
+    """Internal worker and shard publishers establish their identity in-process."""
+    raise HTTPException(status_code=403, detail="Workflow events can only be published internally")

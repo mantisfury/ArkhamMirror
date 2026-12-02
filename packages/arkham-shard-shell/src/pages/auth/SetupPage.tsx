@@ -11,6 +11,7 @@ import { Icon } from '../../components/common/Icon';
 import './AuthPages.css';
 
 interface SetupData {
+  setup_token: string;
   tenant_name: string;
   tenant_slug: string;
   admin_email: string;
@@ -27,6 +28,7 @@ export function SetupPage() {
   const [setupComplete, setSetupComplete] = useState(false);
 
   const [data, setData] = useState<SetupData>({
+    setup_token: '',
     tenant_name: '',
     tenant_slug: '',
     admin_email: '',
@@ -50,6 +52,10 @@ export function SetupPage() {
   };
 
   const validateStep1 = (): boolean => {
+    if (!data.setup_token.trim()) {
+      setError('Enter the setup token from the installation host.');
+      return false;
+    }
     if (!data.tenant_name.trim()) {
       setError('Organization name is required');
       return false;
@@ -108,6 +114,7 @@ export function SetupPage() {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          setup_token: data.setup_token.trim(),
           tenant_name: data.tenant_name,
           tenant_slug: data.tenant_slug,
           admin_email: data.admin_email,
@@ -222,7 +229,12 @@ export function SetupPage() {
               <Icon name="Building2" size={24} />
               Organization Details
             </h2>
-            <p>Enter the name of your organization or team.</p>
+            <div className="form-group">
+              <label htmlFor="setup_token">Installation setup token</label>
+              <p>On the installation host, run <code>docker compose exec app python -m arkham_frame.auth.bootstrap</code> and enter the token below.</p>
+              <input id="setup_token" type="password" autoComplete="off" required
+                value={data.setup_token} onChange={(e) => updateData('setup_token', e.target.value)} />
+            </div>
 
             <div className="form-group">
               <label htmlFor="tenant_name">Organization Name</label>

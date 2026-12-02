@@ -10,6 +10,8 @@ from pathlib import Path
 from typing import BinaryIO
 
 import aiofiles
+from arkham_frame.file_limits import open_raster, CHUNK_SIZE, SizeLimitExceeded
+from arkham_frame.middleware.tenant import get_current_tenant_id
 
 from .classifiers import FileTypeClassifier, ImageQualityClassifier
 from .models import (
@@ -41,6 +43,7 @@ class IntakeManager:
     """
 
     # Validation defaults
+    MAX_BATCH_FILES = 100
     DEFAULT_MIN_SIZE_BYTES = 100  # Files smaller than this are likely corrupt
     DEFAULT_MAX_SIZE_MB = 100  # 100MB default limit
 
@@ -87,7 +90,7 @@ class IntakeManager:
         self._batches: dict[str, IngestBatch] = {}
 
         # Deduplication: checksum -> job_id (loaded from DB on startup)
-        self._checksums: dict[str, str] = {}
+        self._checksums: dict[tuple[str | None, str], str] = {}
 
     def set_shard(self, shard) -> None:
         """Set the shard reference for database persistence."""
@@ -144,23 +147,34 @@ class IntakeManager:
 
         # Calculate checksum while saving
         checksum = hashlib.sha256()
-        async with aiofiles.open(temp_file, "wb") as f:
-            while chunk := file.read(65536):
-                await f.write(chunk)
-                checksum.update(chunk)
+        size = 0
+        try:
+            async with aiofiles.open(temp_file, "xb") as f:
+                while chunk := file.read(min(CHUNK_SIZE, self.max_file_size - size + 1)):
+                    size += len(chunk)
+                    if size > self.max_file_size:
+                        raise SizeLimitExceeded("File exceeds the configured ingestion limit")
+                    await f.write(chunk)
+                    checksum.update(chunk)
+        except BaseException:
+            temp_file.unlink(missing_ok=True)
+            raise
 
         file_hash = checksum.hexdigest()
+        current_tenant = get_current_tenant_id()
+        owner = str(current_tenant) if current_tenant else None
+        cache_key = (owner, file_hash)
 
         # Deduplication check: if we've seen this file before, return existing job
         if self.enable_deduplication:
             # Check cache first
-            existing_job_id = self._checksums.get(file_hash)
+            existing_job_id = self._checksums.get(cache_key)
 
             # If not in cache, check database
             if not existing_job_id and self._shard:
                 existing_job_id = await self._shard._check_duplicate(file_hash)
                 if existing_job_id:
-                    self._checksums[file_hash] = existing_job_id  # Cache it
+                    self._checksums[cache_key] = existing_job_id  # Cache it
 
             if existing_job_id:
                 existing_job = self._jobs.get(existing_job_id)
@@ -170,7 +184,7 @@ class IntakeManager:
                     if existing_job:
                         self._jobs[existing_job_id] = existing_job  # Cache it
 
-                if existing_job:
+                if existing_job and existing_job.tenant_id == owner:
                     # Clean up temp file and return existing job
                     temp_file.unlink(missing_ok=True)
                     logger.info(
@@ -201,6 +215,7 @@ class IntakeManager:
             id=job_id,
             file_info=file_info,
             priority=priority,
+            tenant_id=owner,
             worker_route=route,
         )
 
@@ -223,7 +238,7 @@ class IntakeManager:
 
         # Track job and checksum for deduplication (cache)
         self._jobs[job_id] = job
-        self._checksums[file_hash] = job_id
+        self._checksums[cache_key] = job_id
 
         # Persist to database
         if self._shard:
@@ -493,7 +508,7 @@ class IntakeManager:
         if ext in (".png", ".jpg", ".jpeg", ".tiff", ".tif", ".bmp", ".webp"):
             try:
                 from PIL import Image
-                with Image.open(path) as img:
+                with open_raster(path) as img:
                     img.verify()  # Verify it's a valid image
             except Exception as e:
                 raise ValidationError(f"Invalid image file: {e}")

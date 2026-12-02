@@ -7,10 +7,13 @@ from datetime import datetime
 from dataclasses import dataclass, field
 import logging
 import fnmatch
+from uuid import UUID
+
+from ..middleware.tenant import get_current_tenant_id
 
 logger = logging.getLogger(__name__)
 
-# Shared history and generic subscribers (such as Provenance) have no tenant ACL.
+# Generic subscribers (such as Provenance) do not enforce document ownership.
 _DOCUMENT_SHARDS = frozenset({"reports", "letters", "templates", "packets"})
 
 
@@ -39,6 +42,7 @@ class Event:
     source: str
     timestamp: datetime = field(default_factory=datetime.utcnow)
     sequence: int = 0
+    tenant_id: Optional[UUID] = None
 
 
 class EventBus:
@@ -89,7 +93,8 @@ class EventBus:
         private = is_document_event(event_type, source)
         if not private:
             self._sequence += 1
-            event = Event(event_type, payload, source, sequence=self._sequence)
+            event = Event(event_type, payload, source, sequence=self._sequence,
+                          tenant_id=get_current_tenant_id())
             self._event_history.insert(0, event)
             if len(self._event_history) > self._max_history:
                 self._event_history = self._event_history[:self._max_history]
@@ -114,6 +119,10 @@ class EventBus:
                     except Exception as e:
                         logger.error(f"Event callback error: {e}")
 
+    def _visible_history(self) -> List[Event]:
+        tenant_id = get_current_tenant_id()
+        return [event for event in self._event_history if event.tenant_id == tenant_id]
+
     def get_events(
         self,
         source: Optional[str] = None,
@@ -122,7 +131,7 @@ class EventBus:
         offset: int = 0,
     ) -> List[Event]:
         """Get recent events with optional filtering."""
-        events = self._event_history
+        events = self._visible_history()
 
         if source:
             events = [e for e in events if e.source == source]
@@ -138,11 +147,11 @@ class EventBus:
 
     def get_event_types(self) -> List[str]:
         """Get list of unique event types in history."""
-        return sorted(set(e.event_type for e in self._event_history))
+        return sorted(set(e.event_type for e in self._visible_history()))
 
     def get_event_sources(self) -> List[str]:
         """Get list of unique event sources in history."""
-        return sorted(set(e.source for e in self._event_history))
+        return sorted(set(e.source for e in self._visible_history()))
 
     def get_event_count(
         self,
@@ -150,7 +159,7 @@ class EventBus:
         event_type: Optional[str] = None,
     ) -> int:
         """Get count of events matching filters."""
-        events = self._event_history
+        events = self._visible_history()
 
         if source:
             events = [e for e in events if e.source == source]
@@ -165,7 +174,9 @@ class EventBus:
 
     def clear_history(self) -> int:
         """Clear event history. Returns count of cleared events."""
-        count = len(self._event_history)
-        self._event_history.clear()
+        tenant_id = get_current_tenant_id()
+        previous_count = len(self._event_history)
+        self._event_history = [event for event in self._event_history if event.tenant_id != tenant_id]
+        count = previous_count - len(self._event_history)
         logger.info(f"Cleared {count} events from history")
         return count

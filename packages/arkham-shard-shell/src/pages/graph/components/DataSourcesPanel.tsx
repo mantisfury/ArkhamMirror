@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../../utils/api';
 /**
  * DataSourcesPanel - Data source selection for graph building
  *
@@ -123,7 +124,7 @@ export function DataSourcesPanel({
     const fetchDocuments = async () => {
       setLoadingDocs(true);
       try {
-        const response = await fetch('/api/documents/items?limit=500');
+        const response = await authenticatedFetch('/api/documents/items?limit=500');
         if (response.ok) {
           const data = await response.json();
           const docs: DocumentInfo[] = (data.documents || data.items || []).map((d: any) => ({
@@ -151,7 +152,7 @@ export function DataSourcesPanel({
       const newStatuses: Record<string, SourceStatus> = {};
 
       try {
-        const response = await fetch('/api/graph/sources/status');
+        const response = await authenticatedFetch('/api/graph/sources/status');
         if (response.ok) {
           const data = await response.json();
           const sources = data.sources || {};

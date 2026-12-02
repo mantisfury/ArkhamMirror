@@ -487,8 +487,8 @@ DEFAULT_SETTINGS: list[Setting] = [
         label="LLM Endpoint",
         description=(
             "OpenAI-compatible API endpoint URL. Leave empty to use environment variable "
-            "(LLM_ENDPOINT or LM_STUDIO_URL). Examples: http://localhost:1234/v1, "
-            "https://openrouter.ai/api/v1, https://api.openai.com/v1"
+            "(LLM_ENDPOINT or LM_STUDIO_URL). Additional providers require the operator "
+            "to set LLM_ENDPOINT and restart the application."
         ),
         order=12,
     ),

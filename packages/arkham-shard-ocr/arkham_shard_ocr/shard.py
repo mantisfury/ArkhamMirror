@@ -3,10 +3,13 @@
 import asyncio
 import hashlib
 import logging
+from importlib.util import find_spec
 import time
 from pathlib import Path
 from arkham_frame.shard_interface import ArkhamShard
+from arkham_frame.file_limits import confined_file, evidence_root
 from .api import router, init_api
+from . import tesseract
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +33,9 @@ class OCRShard(ArkhamShard):
         super().__init__()  # Auto-loads manifest from shard.yaml
         self._frame = None
         self._config = None
-        self._default_engine = "paddle"
+        self._default_engine = "tesseract"
+        self._local_ocr_slots = asyncio.Semaphore(2)
+        self._pdf_render_slots = asyncio.Semaphore(1)
         self._parallel_pages = 4  # Default concurrent page OCR limit
         self._confidence_threshold = 0.8  # Escalate to Qwen below this
         self._enable_escalation = True  # Enable confidence-based escalation
@@ -46,7 +51,7 @@ class OCRShard(ArkhamShard):
         logger.info("Initializing OCR Shard...")
 
         # Get OCR settings from config
-        self._default_engine = self._config.get("ocr_default_engine", "paddle")
+        self._default_engine = self._config.get("ocr_default_engine", "tesseract")
         self._parallel_pages = self._config.get("ocr_parallel_pages", 4)
         self._confidence_threshold = self._config.get("ocr_confidence_threshold", 0.8)
         self._enable_escalation = self._config.get("ocr_enable_escalation", True)
@@ -146,7 +151,11 @@ class OCRShard(ArkhamShard):
         if not self._enable_cache:
             return
 
+        if len(result.get("text", "")) > 64 * 1024 or len(result.get("lines", [])) > 1000:
+            return
         cache_key = f"{checksum}:{engine}"
+        if len(self._cache) >= 64 and cache_key not in self._cache:
+            del self._cache[next(iter(self._cache))]
         self._cache[cache_key] = (time.time(), result)
 
     def get_cache_stats(self) -> dict:
@@ -192,6 +201,14 @@ class OCRShard(ArkhamShard):
 
     # --- Public API ---
 
+    def _select_engine(self, requested):
+        engine = requested or self._default_engine
+        if engine == "paddle" and find_spec("paddleocr") is None:
+            return "tesseract"
+        if engine not in {"tesseract", "paddle", "qwen"}:
+            raise ValueError("Unsupported OCR engine")
+        return engine
+
     async def ocr_page(
         self,
         image_path: str,
@@ -205,7 +222,7 @@ class OCRShard(ArkhamShard):
 
         Args:
             image_path: Path to the image file
-            engine: OCR engine ("paddle" or "qwen"), defaults to config
+            engine: OCR engine ("tesseract", "paddle" or "qwen"), defaults to config
             language: Language code
             allow_escalation: If True, low-confidence Paddle results escalate to Qwen
             use_cache: If True, check/store results in cache
@@ -213,18 +230,26 @@ class OCRShard(ArkhamShard):
         Returns:
             OCR result with text, bounding boxes, and confidence
         """
-        selected_engine = engine or self._default_engine
+        selected_engine = self._select_engine(engine)
         pool = f"gpu-{selected_engine}" if selected_engine == "qwen" else "gpu-paddle"
 
         # Check cache first
         checksum = None
         if use_cache and self._enable_cache and Path(image_path).exists():
-            checksum = self._get_file_checksum(image_path)
+            digest = await asyncio.to_thread(self._get_file_checksum, image_path)
+            checksum = f"{self.get_tenant_id()}:{language}:{digest}"
             cached = self._cache_get(checksum, selected_engine)
             if cached:
                 logger.debug(f"Cache hit for {image_path} (engine={selected_engine})")
-                cached["from_cache"] = True
-                return cached
+                return {**cached, "from_cache": True}
+
+        if selected_engine == "tesseract":
+            async with self._local_ocr_slots:
+                result = await asyncio.to_thread(tesseract.recognize, image_path, language)
+            result.update(from_cache=False, escalated=False)
+            if checksum:
+                self._cache_set(checksum, selected_engine, result)
+            return result
 
         worker_service = self._frame.get_service("workers")
         if not worker_service:
@@ -238,6 +263,8 @@ class OCRShard(ArkhamShard):
                 "job_type": "ocr_page",
             },
         )
+
+        result.setdefault("engine", selected_engine)
 
         # Confidence-based escalation: if Paddle returns low confidence, try Qwen
         if (
@@ -276,6 +303,7 @@ class OCRShard(ArkhamShard):
                     "job_type": "ocr_page",
                 },
             )
+            qwen_result["engine"] = "qwen"
             qwen_result["escalated"] = True
             qwen_result["original_engine"] = "paddle"
             qwen_result["original_confidence"] = original_confidence
@@ -320,7 +348,7 @@ class OCRShard(ArkhamShard):
         Returns:
             OCR results dict
         """
-        selected_engine = engine or self._default_engine
+        selected_engine = self._select_engine(engine)
 
         # Get the document record to find storage_id
         doc = await doc_service.get_document(document_id)
@@ -356,8 +384,7 @@ class OCRShard(ArkhamShard):
             }
 
         # Get full file path
-        base_path = storage_service.get_base_path()
-        file_path = base_path / file_info.path
+        file_path = confined_file(evidence_root(self._frame), file_info.path)
 
         if not file_path.exists():
             return {
@@ -389,7 +416,7 @@ class OCRShard(ArkhamShard):
 
             result = {
                 "document_id": document_id,
-                "engine": selected_engine,
+                "engine": page_result.get("engine", selected_engine),
                 "pages_processed": 1,
                 "total_pages": 1,
                 "total_text": page_result.get("text", ""),
@@ -455,131 +482,49 @@ class OCRShard(ArkhamShard):
         Returns:
             OCR results dict
         """
-        try:
-            from pdf2image import convert_from_path
-        except ImportError:
-            logger.error("pdf2image not installed - cannot OCR PDFs without page images")
-            return {
-                "document_id": document_id,
-                "engine": engine,
-                "pages_processed": 0,
-                "total_text": "",
-                "page_results": [],
-                "status": "failed",
-                "error": "pdf2image not installed. Install with: pip install pdf2image",
-            }
+        import tempfile
+        from pdf2image import convert_from_path, pdfinfo_from_path
 
-        # Get storage service for temp files
-        storage_service = self._frame.get_service("storage")
-        temp_dir = None
-
-        try:
-            # Create temp directory for page images
-            if storage_service:
-                temp_dir = await storage_service.create_temp(prefix="ocr_pdf_")
-                temp_dir = Path(temp_dir).parent / f"ocr_pdf_{document_id}"
-                temp_dir.mkdir(parents=True, exist_ok=True)
-            else:
-                import tempfile
-                temp_dir = Path(tempfile.mkdtemp(prefix="ocr_pdf_"))
-
-            logger.info(f"Converting PDF {pdf_path} to images in {temp_dir}")
-
-            # Convert PDF to images
-            try:
-                images = await asyncio.to_thread(
-                    convert_from_path,
-                    pdf_path,
-                    dpi=200,  # Good balance of quality and speed
-                    fmt="png",
-                )
-            except Exception as e:
-                logger.error(f"Failed to convert PDF to images: {e}")
-                return {
-                    "document_id": document_id,
-                    "engine": engine,
-                    "pages_processed": 0,
-                    "total_text": "",
-                    "page_results": [],
-                    "status": "failed",
-                    "error": f"Failed to convert PDF: {str(e)}",
-                }
-
-            if not images:
-                return {
-                    "document_id": document_id,
-                    "engine": engine,
-                    "pages_processed": 0,
-                    "total_text": "",
-                    "page_results": [],
-                    "status": "completed",
-                }
-
-            # Save images to temp directory and OCR
-            page_results = []
-            semaphore = asyncio.Semaphore(self._parallel_pages)
-
-            async def ocr_page_image(page_num: int, image):
-                async with semaphore:
-                    # Save image to temp file
-                    img_path = temp_dir / f"page_{page_num:04d}.png"
-                    await asyncio.to_thread(image.save, str(img_path), "PNG")
-
+        # Render at most one bounded page at a time. Private paths are generated
+        # by the OS and shared only with the OCR worker handling this request.
+        async with self._pdf_render_slots:
+            deadline = time.monotonic() + 120
+            metadata = await asyncio.to_thread(pdfinfo_from_path, pdf_path, timeout=10)
+            count = int(metadata["Pages"])
+            if not 1 <= count <= 100:
+                raise ValueError("PDF OCR supports 1 to 100 pages per document")
+            pages = []
+            engines = set()
+            with tempfile.TemporaryDirectory(prefix="arkham_ocr_") as temp:
+                for page in range(1, count + 1):
+                    if time.monotonic() >= deadline:
+                        raise ValueError("PDF OCR exceeded the document processing time limit")
+                    files = await asyncio.to_thread(
+                        convert_from_path, pdf_path, first_page=page, last_page=page, dpi=150,
+                        size=2400, fmt="png", output_folder=temp, paths_only=True,
+                        thread_count=1, timeout=20,
+                    )
+                    if len(files) != 1:
+                        raise ValueError("PDF page rendering failed")
+                    image_path = Path(files[0])
                     try:
                         result = await self.ocr_page(
-                            image_path=str(img_path),
-                            engine=engine,
-                            language=language,
-                            use_cache=False,  # Don't cache temp files
+                            str(image_path), engine=engine, language=language, use_cache=False,
                         )
-                        return {
-                            "page": page_num,
-                            "path": str(img_path),
-                            "text": result.get("text", ""),
-                            "boxes": result.get("boxes", []),
-                            "confidence": result.get("confidence"),
-                        }
-                    except Exception as e:
-                        logger.error(f"OCR failed for page {page_num}: {e}")
-                        return {
-                            "page": page_num,
-                            "path": str(img_path),
-                            "error": str(e),
-                        }
-
-            # OCR all pages in parallel
-            tasks = [
-                ocr_page_image(i + 1, img)
-                for i, img in enumerate(images)
-            ]
-            page_results = await asyncio.gather(*tasks)
-
-            # Sort by page number
-            page_results = sorted(page_results, key=lambda p: p["page"])
-
-            # Combine results
-            all_text = [p["text"] for p in page_results if p.get("text")]
-            successful_pages = len([p for p in page_results if "error" not in p])
-
-            return {
-                "document_id": document_id,
-                "engine": engine,
-                "pages_processed": successful_pages,
-                "total_pages": len(images),
-                "total_text": "\n\n".join(all_text),
-                "page_results": page_results,
-                "status": "completed",
-            }
-
-        finally:
-            # Cleanup temp directory
-            if temp_dir and temp_dir.exists():
-                try:
-                    import shutil
-                    await asyncio.to_thread(shutil.rmtree, str(temp_dir))
-                    logger.debug(f"Cleaned up temp directory: {temp_dir}")
-                except Exception as e:
-                    logger.warning(f"Failed to cleanup temp directory {temp_dir}: {e}")
+                    finally:
+                        image_path.unlink(missing_ok=True)
+                    engines.add(result.get("engine", engine))
+                    pages.append({
+                        "page": page, "text": result.get("text", ""),
+                        "boxes": [line["box"] for line in result.get("lines", []) if "box" in line],
+                        "confidence": result.get("confidence"),
+                    })
+        return {
+            "document_id": document_id, "engine": ", ".join(sorted(engines)),
+            "pages_processed": count, "total_pages": count,
+            "total_text": "\n\n".join(p["text"] for p in pages),
+            "page_results": pages, "status": "completed",
+        }
 
     async def ocr_document(
         self,
@@ -612,12 +557,21 @@ class OCRShard(ArkhamShard):
         if not doc_service:
             raise RuntimeError("Documents service not available")
 
+        db = self._frame.get_service("database")
+        if not db or not await db.fetch_one(
+            "SELECT id FROM arkham_frame.documents WHERE id = :id AND tenant_id = :owner",
+            {"id": document_id, "owner": str(self.get_tenant_id())},
+        ):
+            raise FileNotFoundError("Document unavailable")
+
         # Get pages for document (returns Page objects with image_path)
         pages = await doc_service.get_document_pages(document_id)
 
         # Filter to pages that have image paths
         pages_with_images = [p for p in pages if p.image_path]
 
+        if len(pages_with_images) > 100:
+            raise ValueError("Document OCR supports at most 100 pages")
         if not pages_with_images:
             # No page images - fall back to OCR'ing the original file
             logger.info(f"No page images for document {document_id}, falling back to original file OCR")
@@ -630,7 +584,7 @@ class OCRShard(ArkhamShard):
             )
 
         # OCR pages in parallel with concurrency limit
-        selected_engine = engine or self._default_engine
+        selected_engine = self._select_engine(engine)
         semaphore = asyncio.Semaphore(self._parallel_pages)
 
         async def ocr_page_with_limit(index: int, page):
@@ -638,12 +592,13 @@ class OCRShard(ArkhamShard):
             async with semaphore:
                 try:
                     page_result = await self.ocr_page(
-                        image_path=str(page.image_path),
+                        image_path=str(confined_file(evidence_root(self._frame), page.image_path)),
                         engine=selected_engine,
                         language=language,
                     )
                     return {
                         "page": page.page_number,
+                        "engine": page_result.get("engine", selected_engine),
                         "path": str(page.image_path),
                         "text": page_result.get("text", ""),
                         "boxes": page_result.get("boxes", []),
@@ -671,7 +626,7 @@ class OCRShard(ArkhamShard):
 
         result = {
             "document_id": document_id,
-            "engine": selected_engine,
+            "engine": ", ".join(sorted({p["engine"] for p in page_results if "engine" in p})) or selected_engine,
             "pages_processed": len([p for p in page_results if "error" not in p]),
             "total_pages": len(pages_with_images),
             "total_text": "\n\n".join(all_text),

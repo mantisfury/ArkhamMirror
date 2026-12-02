@@ -1,6 +1,7 @@
 """Export ACH matrices to various formats."""
 
-import csv
+from html import escape
+from arkham_frame.spreadsheet import SpreadsheetWriter
 import json
 import logging
 from io import StringIO, BytesIO
@@ -83,7 +84,7 @@ class MatrixExporter:
     def export_csv(matrix: ACHMatrix) -> MatrixExport:
         """Export matrix as CSV."""
         output = StringIO()
-        writer = csv.writer(output)
+        writer = SpreadsheetWriter(output)
         header = ["Evidence"]
         sorted_hypotheses = sorted(matrix.hypotheses, key=lambda x: x.column_index)
         for h in sorted_hypotheses:
@@ -171,7 +172,7 @@ td:first-child { text-align: left; font-weight: 500; }
             lead_hypothesis = matrix.get_hypothesis(lead_score.hypothesis_id)
 
         html = ['<!DOCTYPE html>', '<html>', '<head>', '<meta charset="UTF-8">']
-        html.append(f'<title>ACH Analysis Report: {matrix.title}</title>')
+        html.append(f'<title>ACH Analysis Report: {escape(matrix.title)}</title>')
         html.append('<style>' + MatrixExporter._get_css() + '</style>')
         html.append('</head><body>')
 
@@ -180,15 +181,15 @@ td:first-child { text-align: left; font-weight: 500; }
 
         html.append('<div class="header">')
         html.append('<h1>ACH Analysis Report</h1>')
-        html.append(f'<h2>{matrix.title}</h2>')
+        html.append(f'<h2>{escape(matrix.title)}</h2>')
         html.append('</div>')
 
         focus = matrix.description or "No focus question specified"
-        html.append(f'<div class="focus"><strong>Focus Question:</strong> {focus}</div>')
+        html.append(f'<div class="focus"><strong>Focus Question:</strong> {escape(focus)}</div>')
 
         if lead_hypothesis and lead_score:
             html.append('<div class="summary">')
-            html.append(f'<p>Based on the analysis, <span class="lead-name">{lead_hypothesis.title}</span> ')
+            html.append(f'<p>Based on the analysis, <span class="lead-name">{escape(lead_hypothesis.title)}</span> ')
             html.append(f'is the leading hypothesis with {lead_score.inconsistency_count} inconsistencies ')
             html.append(f'and a normalized score of {lead_score.normalized_score:.1f}.</p>')
             html.append('</div>')
@@ -199,9 +200,9 @@ td:first-child { text-align: left; font-weight: 500; }
         for i, h in enumerate(sorted_hypotheses, 1):
             lead_marker = " (LEAD)" if h.is_lead else ""
             html.append(f'<div class="hypothesis-item">')
-            html.append(f'<h4>H{i}: {h.title}{lead_marker}</h4>')
+            html.append(f'<h4>H{i}: {escape(h.title)}{lead_marker}</h4>')
             if h.description:
-                html.append(f'<p>{h.description}</p>')
+                html.append(f'<p>{escape(h.description)}</p>')
             html.append('</div>')
         html.append('</div>')
 
@@ -210,11 +211,11 @@ td:first-child { text-align: left; font-weight: 500; }
         html.append('<h3>Evidence</h3>')
         for i, ev in enumerate(sorted_evidence, 1):
             html.append(f'<div class="evidence-item">')
-            html.append(f'<h4>E{i}: {ev.description[:100]}{"..." if len(ev.description) > 100 else ""}</h4>')
-            html.append(f'<p>{ev.description}</p>')
+            html.append(f'<h4>E{i}: {escape(ev.description[:100])}{"..." if len(ev.description) > 100 else ""}</h4>')
+            html.append(f'<p>{escape(ev.description)}</p>')
             meta_parts = []
             if ev.source:
-                meta_parts.append(f'Source: {ev.source}')
+                meta_parts.append(f'Source: {escape(ev.source)}')
             meta_parts.append(f'Type: {ev.evidence_type.value}')
             meta_parts.append(f'Credibility: {ev.credibility:.1f}')
             html.append(f'<div class="evidence-meta">{" | ".join(meta_parts)}</div>')
@@ -236,7 +237,7 @@ td:first-child { text-align: left; font-weight: 500; }
         html.append('<table>')
         html.append('<thead><tr><th>Evidence</th>')
         for i, h in enumerate(sorted_hypotheses, 1):
-            html.append(f'<th title="{h.title}">H{i}</th>')
+            html.append(f'<th title="{escape(h.title)}">H{i}</th>')
         html.append('</tr></thead><tbody>')
 
         for i, ev in enumerate(sorted_evidence, 1):
@@ -247,7 +248,7 @@ td:first-child { text-align: left; font-weight: 500; }
                     rv = rating.rating.value
                     disp = MatrixExporter.RATING_DISPLAY.get(rv, rv)
                     css = MatrixExporter.RATING_CSS.get(rv, "n")
-                    html.append(f'<td class="{css}">{disp}</td>')
+                    html.append(f'<td class="{css}">{escape(disp)}</td>')
                 else:
                     html.append('<td class="na">-</td>')
             html.append('</tr>')
@@ -264,7 +265,7 @@ td:first-child { text-align: left; font-weight: 500; }
                 if hyp:
                     lead_style = 'background:#FFFDE7;' if hyp.is_lead else ''
                     html.append(f'<div style="padding:10px 15px;border-left:4px solid #1e3a5f;margin-bottom:8px;background:#f9fafb;{lead_style}">')
-                    html.append(f'<div style="font-weight:600;color:#1e3a5f;margin-bottom:4px;">#{score.rank} — {hyp.title}</div>')
+                    html.append(f'<div style="font-weight:600;color:#1e3a5f;margin-bottom:4px;">#{score.rank} — {escape(hyp.title)}</div>')
                     html.append(f'<div style="font-size:9pt;color:#666;">Inconsistencies: {score.inconsistency_count} | Score: {score.normalized_score:.1f}</div>')
                     html.append('</div>')
             html.append('</div>')
@@ -279,7 +280,7 @@ td:first-child { text-align: left; font-weight: 500; }
         html.append('</div>')
 
         ts = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
-        html.append(f'<div class="footer">Generated: {ts} | ID: {matrix.id} | ACH Analysis - SHATTERED Platform</div>')
+        html.append(f'<div class="footer">Generated: {ts} | ID: {escape(matrix.id)} | ACH Analysis - SHATTERED Platform</div>')
         html.append('</body></html>')
 
         return MatrixExport(matrix=matrix, format="html", content="\n".join(html))
@@ -396,13 +397,13 @@ td:first-child { text-align: left; font-weight: 500; }
 
         # Title
         story.append(Paragraph("ACH Analysis Report", styles['Title_Custom']))
-        story.append(Paragraph(matrix.title, styles['Subtitle']))
+        story.append(Paragraph(escape(matrix.title), styles['Subtitle']))
         story.append(HRFlowable(width="100%", thickness=2, color=colors.HexColor('#1e3a5f')))
         story.append(Spacer(1, 15))
 
         # Focus Question
         focus = matrix.description or "No focus question specified"
-        story.append(Paragraph(f"<b>Focus Question:</b> {focus}", styles['FocusQuestion']))
+        story.append(Paragraph(f"<b>Focus Question:</b> {escape(focus)}", styles['FocusQuestion']))
 
         # Lead Hypothesis Summary
         lead_hypothesis = lead_score = None
@@ -417,7 +418,7 @@ td:first-child { text-align: left; font-weight: 500; }
 
         if lead_hypothesis and lead_score:
             summary_text = (
-                f"Based on the analysis, <b>{lead_hypothesis.title}</b> is the leading hypothesis "
+                f"Based on the analysis, <b>{escape(lead_hypothesis.title)}</b> is the leading hypothesis "
                 f"with {lead_score.inconsistency_count} inconsistencies and a normalized score "
                 f"of {lead_score.normalized_score:.1f}."
             )
@@ -428,19 +429,19 @@ td:first-child { text-align: left; font-weight: 500; }
         story.append(Paragraph("Hypotheses", styles['SectionHeader']))
         for i, h in enumerate(sorted_hypotheses, 1):
             lead_marker = " (LEAD)" if h.is_lead else ""
-            story.append(Paragraph(f"H{i}: {h.title}{lead_marker}", styles['ItemTitle']))
+            story.append(Paragraph(f"H{i}: {escape(h.title)}{lead_marker}", styles['ItemTitle']))
             if h.description:
-                story.append(Paragraph(h.description, styles['ItemBody']))
+                story.append(Paragraph(escape(h.description), styles['ItemBody']))
             story.append(Spacer(1, 5))
 
         # Evidence Section
         story.append(Paragraph("Evidence", styles['SectionHeader']))
         for i, ev in enumerate(sorted_evidence, 1):
             story.append(Paragraph(f"E{i}: Evidence Item", styles['ItemTitle']))
-            story.append(Paragraph(ev.description, styles['ItemBody']))
+            story.append(Paragraph(escape(ev.description), styles['ItemBody']))
             meta_parts = []
             if ev.source:
-                meta_parts.append(f"Source: {ev.source}")
+                meta_parts.append(f"Source: {escape(ev.source)}")
             meta_parts.append(f"Type: {ev.evidence_type.value}")
             meta_parts.append(f"Credibility: {ev.credibility:.1f}")
             story.append(Paragraph(" | ".join(meta_parts), styles['ItemMeta']))
@@ -523,7 +524,7 @@ td:first-child { text-align: left; font-weight: 500; }
                 hyp = matrix.get_hypothesis(score.hypothesis_id)
                 if hyp:
                     # Rank badge and title
-                    rank_text = f"<b>#{score.rank}</b> — {hyp.title}"
+                    rank_text = f"<b>#{score.rank}</b> — {escape(hyp.title)}"
                     story.append(Paragraph(rank_text, styles['ItemTitle']))
 
                     # Score details
@@ -547,7 +548,7 @@ td:first-child { text-align: left; font-weight: 500; }
         story.append(Spacer(1, 20))
         story.append(HRFlowable(width="100%", thickness=0.5, color=colors.HexColor('#cccccc')))
         ts = datetime.utcnow().strftime("%Y-%m-%d %H:%M:%S UTC")
-        footer_text = f"Generated: {ts} | ID: {matrix.id} | ACH Analysis - SHATTERED Platform"
+        footer_text = f"Generated: {ts} | ID: {escape(matrix.id)} | ACH Analysis - SHATTERED Platform"
         story.append(Paragraph(footer_text, styles['Footer']))
 
         # Build PDF

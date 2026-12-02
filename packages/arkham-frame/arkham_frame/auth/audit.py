@@ -330,11 +330,11 @@ async def export_audit_events(
         )
 
     # CSV format
-    import csv
+    from arkham_frame.spreadsheet import SpreadsheetWriter
     import io
 
     output = io.StringIO()
-    writer = csv.writer(output)
+    writer = SpreadsheetWriter(output)
 
     # Header
     writer.writerow([

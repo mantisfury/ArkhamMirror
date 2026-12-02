@@ -27,6 +27,9 @@ jobs:
   build:
     name: Build & Push
     runs-on: ubuntu-latest
+    env:
+      POSTGRES_PASSWORD: release_test_disposable
+      COMPOSE_FILE: docker-compose.yml:.github/tests/compose.local-db.yml
     permissions:
       contents: read
       packages: write
@@ -49,6 +52,14 @@ jobs:
 
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Check the locked frontend dependencies
+        working-directory: packages/arkham-shard-shell
+        run: npm audit --package-lock-only --audit-level=high
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -83,6 +94,7 @@ jobs:
         uses: docker/build-push-action@v5
         with:
           context: .
+          pull: true
           load: true
           tags: |
             shattered:local
@@ -92,18 +104,38 @@ jobs:
           cache-to: type=gha,mode=max
           platforms: linux/amd64
 
+      - name: Build the companion PostgreSQL image
+        uses: docker/build-push-action@v5
+        with:
+          context: ./docker
+          file: ./docker/postgres.Dockerfile
+          pull: true
+          load: true
+          tags: shattered-postgres:local
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=postgres
+          cache-to: type=gha,scope=postgres,mode=max
+          platforms: linux/amd64
+
       - name: Test the release candidate with PostgreSQL
         run: |
           docker compose up -d --no-build --wait --wait-timeout 240
           test "$(docker inspect --format '{{.RestartCount}}' "$(docker compose ps -q postgres)")" = 0
           test "$(docker compose port app 8100)" = "127.0.0.1:8100"
-          test "$(docker compose port postgres 5432)" = "127.0.0.1:5432"
+          docker compose -f docker-compose.yml config --format json |
+            jq -e '(.services.postgres.ports // []) == []'
+          test "$(docker compose exec -T app id -u)" = 10001
           DOMAIN=arkham.invalid ACME_EMAIL=ci@example.org docker compose \
             -f docker-compose.yml -f docker-compose.traefik.yml config --format json |
             jq -e '(.services.app.ports // []) == [] and (.services.postgres.ports // []) == []
               and ([.services.traefik.ports[].target] | sort) == [80, 443]'
-          python3 .github/tests/template_smoke.py
-          docker compose exec -T -e ARKHAM_TEST_DATABASE_URL=postgresql://arkham:arkhampass@postgres:5432/arkhamdb \
+          export ARKHAM_TEST_OWNER_PASSWORD="$(openssl rand -hex 24)"
+          ARKHAM_TEST_SETUP_TOKEN="$(docker compose exec -T app python -m arkham_frame.auth.bootstrap)" \
+            python3 .github/tests/template_smoke.py
+          docker compose exec -T -e ARKHAM_TEST_OWNER_PASSWORD app python - < .github/tests/ocr_smoke.py
+          docker compose exec -T -e ARKHAM_TEST_DATABASE_URL=postgresql://arkham:release_test_disposable@postgres:5432/arkhamdb \
             app python - < .github/tests/document_smoke.py
 
       - uses: actions/setup-python@v5
@@ -112,7 +144,7 @@ jobs:
 
       - name: Test sandbox, organization isolation and shared document workflows
         env:
-          ARKHAM_TEST_DATABASE_URL: postgresql://arkham:arkhampass@127.0.0.1:5432/arkham_release_tests
+          ARKHAM_TEST_DATABASE_URL: postgresql://arkham:release_test_disposable@127.0.0.1:5432/arkham_release_tests
         run: |
           docker compose exec -T postgres createdb -U arkham arkham_release_tests
           python3 -m venv "$RUNNER_TEMP/arkham-tests"
@@ -122,10 +154,52 @@ jobs:
           python -m pytest -q packages/arkham-shard-templates/tests
           python -m pytest -q packages/arkham-frame/tests/test_template_auth.py \
             packages/arkham-frame/tests/test_tenant_isolation.py packages/arkham-frame/tests/test_vector_collection_bootstrap.py
+          export PYTHONPATH="$(printf '%s:' "$PWD"/packages/arkham-*)${PYTHONPATH:-}"
+          python -m pytest -q packages/arkham-frame/tests/test_release_access.py packages/arkham-frame/tests/test_operator_maintenance.py packages/arkham-frame/tests/test_provider_security.py packages/arkham-frame/tests/test_request_limits.py packages/arkham-shard-ach/tests/test_matrix_ownership.py
           python -m pytest -q packages/arkham-frame/tests/test_event_bus.py packages/arkham-frame/tests/test_document_event_privacy.py
           python -m pytest -q packages/arkham-shard-reports/tests
           python -m pytest -q packages/arkham-shard-letters/tests
           python -m pytest -q packages/arkham-shard-packets/tests
+          pip install './packages/arkham-shard-export' './packages/arkham-shard-search' \
+            './packages/arkham-shard-ingest' './packages/arkham-shard-media-forensics'
+          python -m pytest -q --import-mode=importlib \
+            packages/arkham-shard-ingest/tests/test_security_file_limits.py \
+            packages/arkham-shard-export/tests/test_security_spreadsheet_cells.py \
+            packages/arkham-shard-media-forensics/tests/test_security_evidence_paths.py \
+            packages/arkham-shard-search/tests/test_security_query_limits.py \
+            packages/arkham-shard-graph/tests/test_authenticated_sources.py \
+            packages/arkham-shard-export/tests/test_sibling_api.py
+
+      - name: Rehearse upgrade and restore on disposable volumes
+        run: bash .github/tests/upgrade_security.sh shattered:local
+
+      - name: Install Syft
+        id: syft
+        uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610
+        with:
+          syft-version: v1.42.4
+
+      - name: Install Grype
+        id: grype
+        uses: anchore/scan-action/download-grype@e1165082ffb1fe366ebaf02d8526e7c4989ea9d2
+        with:
+          grype-version: v0.111.0
+
+      - name: Audit the tested image
+        env:
+          SYFT: ${{ steps.syft.outputs.cmd }}
+          GRYPE: ${{ steps.grype.outputs.cmd }}
+        run: |
+          sh scripts/audit_image.sh shattered:local "$RUNNER_TEMP/arkham-sbom/app"
+          sh scripts/audit_image.sh shattered-postgres:local "$RUNNER_TEMP/arkham-sbom/postgres"
+
+      - name: Retain the image inventory and advisory report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-image-audit
+          path: ${{ runner.temp }}/arkham-sbom
+          if-no-files-found: ignore
 
       - name: Container logs on failure
         if: failure()
@@ -135,14 +209,18 @@ jobs:
         if: always()
         run: docker compose down -v
 
-      - name: Publish the tested local image
+      - name: Publish the tested application and database images
         id: publish
+        shell: bash
         if: github.event_name != 'pull_request'
         env:
           IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
         run: |
           while IFS= read -r tag; do
             [[ -n "$tag" ]] || continue
+            db_tag="${tag}-postgres"
+            docker tag shattered-postgres:local "$db_tag"
+            docker push "$db_tag"
             docker push "$tag" | tee "$RUNNER_TEMP/arkham-image-push.log"
             digest=$(awk '$2 == "digest:" {print $3}' "$RUNNER_TEMP/arkham-image-push.log")
             [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]

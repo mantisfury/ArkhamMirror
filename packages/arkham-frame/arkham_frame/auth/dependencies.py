@@ -12,10 +12,11 @@ from fastapi_users.authentication import (
     JWTStrategy,
 )
 from fastapi_users.db import SQLAlchemyUserDatabase
-from sqlalchemy import text
+from sqlalchemy import exists, select, text
 from sqlalchemy.ext.asyncio import AsyncSession, create_async_engine, async_sessionmaker
 
-from .models import User, UserRole, Base, Tenant
+from ..database_url import database_url
+from .models import User, UserRole, Base, Tenant, Installation
 from ..middleware.tenant import get_current_tenant_id, set_current_tenant_id
 from .manager import SECRET_KEY, UserManager
 
@@ -23,7 +24,7 @@ from .manager import SECRET_KEY, UserManager
 JWT_LIFETIME = int(os.environ.get("JWT_LIFETIME_SECONDS", "3600"))
 DATABASE_URL = os.environ.get(
     "AUTH_DATABASE_URL",
-    os.environ.get("DATABASE_URL", "postgresql+asyncpg://arkham:arkhampass@localhost/arkhamdb")
+    database_url("postgresql+asyncpg://arkham@localhost/arkhamdb")
 )
 
 # Ensure async driver
@@ -41,6 +42,15 @@ async def create_db_and_tables():
         # Create schema if not exists
         await conn.execute(text("CREATE SCHEMA IF NOT EXISTS arkham_auth"))
         await conn.run_sync(Base.metadata.create_all)
+        # Existing installations retain their owner and never re-enter bootstrap.
+        # An already-shared database cannot be treated as a single tenant later.
+        await conn.execute(text("""
+            INSERT INTO arkham_auth.installation (id, claimed, legacy_tenant_id)
+            SELECT 1, COUNT(*) > 0,
+                   CASE WHEN COUNT(*) = 1 THEN (array_agg(id))[1] END
+              FROM arkham_auth.tenants
+            ON CONFLICT (id) DO NOTHING
+        """))
 
 
 async def get_async_session() -> AsyncGenerator[AsyncSession, None]:
@@ -82,21 +92,59 @@ current_superuser = fastapi_users.current_user(active=True, superuser=True)
 current_optional_user = fastapi_users.current_user(active=True, optional=True)
 
 
+async def check_active_tenant(user: User, session: AsyncSession) -> None:
+    tenant = await session.get(Tenant, user.tenant_id) if user.tenant_id else None
+    if tenant is None or not tenant.is_active or not UserRole.has_permission(user.role, "read"):
+        raise HTTPException(status_code=403, detail="Active tenant access required")
+
+
 async def require_tenant_user(
     user: User = Depends(current_active_user),
     session: AsyncSession = Depends(get_async_session),
 ) -> AsyncGenerator[User, None]:
     """Bind shard queries to the active tenant of the authenticated user."""
-    tenant = await session.get(Tenant, user.tenant_id) if user.tenant_id else None
-    if tenant is None or not tenant.is_active or not UserRole.has_permission(user.role, "read"):
-        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Active tenant access required")
+    await check_active_tenant(user, session)
 
     previous = get_current_tenant_id()
-    set_current_tenant_id(tenant.id)
+    set_current_tenant_id(user.tenant_id)
     try:
         yield user
     finally:
         set_current_tenant_id(previous)
+
+
+async def require_installation_owner(user: User = Depends(require_tenant_user)) -> User:
+    if not user.is_superuser:
+        raise HTTPException(status_code=403, detail="Installation owner required")
+    return user
+
+
+async def can_access_local_workspace(user: User, session: AsyncSession) -> bool:
+    if not user.is_superuser:
+        return False
+    other_organizations = exists().where(Tenant.id != user.tenant_id)
+    eligible = await session.scalar(select(Installation.id).where(
+        Installation.id == 1,
+        Installation.claimed.is_(True),
+        Installation.legacy_tenant_id == user.tenant_id,
+        ~other_organizations,
+    ))
+    return bool(eligible)
+
+
+async def check_single_organization_owner(user: User, session: AsyncSession) -> None:
+    if not user.is_superuser:
+        raise HTTPException(status_code=403, detail="Installation owner required")
+    if not await can_access_local_workspace(user, session):
+        raise HTTPException(status_code=403, detail="This feature requires a single-organization installation")
+
+
+async def require_local_installation_owner(
+    user: User = Depends(require_installation_owner),
+    session: AsyncSession = Depends(get_async_session),
+) -> User:
+    await check_single_organization_owner(user, session)
+    return user
 
 
 def require_role(required_role: str):
@@ -108,10 +156,10 @@ def require_role(required_role: str):
         async def admin_endpoint(user: User = Depends(require_role("admin"))):
             ...
     """
-    async def check_role(user: User = Depends(current_active_user)) -> User:
+    async def check_role(user: User = Depends(require_tenant_user)) -> User:
         hierarchy = UserRole.get_hierarchy()
-        user_level = hierarchy.get(user.role, 0)
-        required_level = hierarchy.get(required_role, 0)
+        user_level = hierarchy.get(user.role, -1)
+        required_level = hierarchy[required_role]
 
         if user_level < required_level:
             raise HTTPException(
@@ -132,7 +180,7 @@ def require_permission(permission: str):
         async def create_doc(user: User = Depends(require_permission("write"))):
             ...
     """
-    async def check_permission(user: User = Depends(current_active_user)) -> User:
+    async def check_permission(user: User = Depends(require_tenant_user)) -> User:
         if not UserRole.has_permission(user.role, permission):
             raise HTTPException(
                 status_code=status.HTTP_403_FORBIDDEN,

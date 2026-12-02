@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * DocumentsPage - Document browser and viewer
  *
@@ -115,7 +116,7 @@ export function DocumentsPage() {
     if (!confirm(`Delete document "${title}"?`)) return;
 
     try {
-      const response = await fetch(`/api/documents/items/${docId}`, {
+      const response = await authenticatedFetch(`/api/documents/items/${docId}`, {
         method: 'DELETE',
       });
 

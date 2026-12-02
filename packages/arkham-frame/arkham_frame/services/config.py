@@ -2,10 +2,13 @@
 ConfigService - Configuration management.
 """
 
+from ..database_url import database_url
+
 import os
 from typing import Any, Optional
 from pathlib import Path
 import yaml
+from arkham_frame.provider_urls import provider_origin
 
 
 def is_running_in_docker() -> bool:
@@ -48,18 +51,17 @@ class ConfigService:
         elif os.environ.get("CONFIG_PATH"):
             self._load_yaml(os.environ["CONFIG_PATH"])
 
+        # Capture the installation's choice before restoring any runtime settings.
+        self.configured_llm_endpoint = self._config.get("llm_endpoint") or ""
+        if not self.configured_llm_endpoint:
+            self._config["llm_endpoint"] = self.get_local_llm_default()
+
     def _load_env(self):
         """Load configuration from environment variables."""
         # PostgreSQL database (includes pgvector for vectors and job queue)
-        self._config["database_url"] = os.environ.get(
-            "DATABASE_URL",
-            "postgresql://arkham:arkhampass@localhost:5432/arkhamdb"
-        )
+        self._config["database_url"] = database_url("postgresql://arkham@localhost:5432/arkhamdb")
         # LLM endpoint (LM Studio, Ollama, OpenAI-compatible)
-        self._config["llm_endpoint"] = os.environ.get(
-            "LLM_ENDPOINT",
-            os.environ.get("LM_STUDIO_URL", "http://localhost:1234/v1")
-        )
+        self._config["llm_endpoint"] = os.environ.get("LLM_ENDPOINT") or os.environ.get("LM_STUDIO_URL", "")
         # VLM endpoint for vision tasks (OCR)
         self._config["vlm_endpoint"] = os.environ.get("VLM_ENDPOINT", "")
         # Embedding model name
@@ -130,6 +132,8 @@ class ConfigService:
 
     def set(self, key: str, value: Any) -> None:
         """Set a config value."""
+        if key == "llm_endpoint":
+            self.validate_llm_endpoint(value)
         parts = key.split(".")
         config = self._config
 
@@ -139,6 +143,14 @@ class ConfigService:
             config = config[part]
 
         config[parts[-1]] = value
+
+    def validate_llm_endpoint(self, endpoint: str) -> None:
+        origin = provider_origin(endpoint)
+        approved = [self.get_local_llm_default(), self.get_local_ollama_default()]
+        if self.configured_llm_endpoint:
+            approved.append(self.configured_llm_endpoint)
+        if not any(origin == provider_origin(candidate) for candidate in approved):
+            raise ValueError("Set LLM_ENDPOINT on the installation to authorize this provider")
 
     def get_local_llm_default(self) -> str:
         """Get the appropriate default LLM endpoint for local providers."""

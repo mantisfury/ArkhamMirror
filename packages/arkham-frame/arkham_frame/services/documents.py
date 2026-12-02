@@ -178,6 +178,8 @@ class DocumentService:
                     )
                 """))
 
+                conn.execute(text(f"ALTER TABLE {self.SCHEMA}.documents ADD COLUMN IF NOT EXISTS tenant_id UUID"))
+
                 # Add chunk_count if missing (migration for existing tables)
                 conn.execute(text(f"""
                     DO $$
@@ -256,6 +258,8 @@ class DocumentService:
         content: bytes,
         project_id: Optional[str] = None,
         metadata: Optional[Dict[str, Any]] = None,
+        *,
+        tenant_id: Optional[uuid.UUID] = None,
     ) -> Document:
         """
         Create a new document.
@@ -272,6 +276,11 @@ class DocumentService:
         if not self.db or not self.db._engine:
             raise DocumentError("Database not available")
 
+        from arkham_frame.middleware.tenant import get_current_tenant_id
+        active_tenant = get_current_tenant_id()
+        owner = tenant_id or active_tenant
+        if not owner or (active_tenant and str(active_tenant) != str(owner)):
+            raise DocumentError("A verified document owner is required")
         doc_id = str(uuid.uuid4())
         now = datetime.utcnow()
 
@@ -296,13 +305,14 @@ class DocumentService:
                 conn.execute(
                     text(f"""
                         INSERT INTO {self.SCHEMA}.documents
-                        (id, filename, storage_id, project_id, status, mime_type, file_size,
+                        (id, tenant_id, filename, storage_id, project_id, status, mime_type, file_size,
                          page_count, created_at, updated_at, metadata)
-                        VALUES (:id, :filename, :storage_id, :project_id, :status, :mime_type,
+                        VALUES (:id, :tenant_id, :filename, :storage_id, :project_id, :status, :mime_type,
                                 :file_size, :page_count, :created_at, :updated_at, :metadata)
                     """),
                     {
                         "id": doc_id,
+                        "tenant_id": str(owner),
                         "filename": filename,
                         "storage_id": storage_id,
                         "project_id": project_id,

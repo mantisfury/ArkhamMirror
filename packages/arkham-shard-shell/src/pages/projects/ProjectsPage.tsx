@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * ProjectsPage - Project workspace management
  *
@@ -86,7 +87,7 @@ export function ProjectsPage() {
 
   // Fetch available embedding models
   useEffect(() => {
-    fetch('/api/projects/embedding-models')
+    authenticatedFetch('/api/projects/embedding-models')
       .then(res => res.json())
       .then(data => setEmbeddingModels(data))
       .catch(err => console.error('Failed to fetch embedding models:', err));
@@ -98,7 +99,7 @@ export function ProjectsPage() {
     embeddingModel?: string
   ) => {
     try {
-      const response = await fetch('/api/projects/', {
+      const response = await authenticatedFetch('/api/projects/', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -126,7 +127,7 @@ export function ProjectsPage() {
 
   const handleUpdateProject = useCallback(async (id: string, name: string, description: string, status: string) => {
     try {
-      const response = await fetch(`/api/projects/${id}`, {
+      const response = await authenticatedFetch(`/api/projects/${id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, description, status }),
@@ -150,7 +151,7 @@ export function ProjectsPage() {
     if (!confirm('Are you sure you want to archive this project?')) return;
 
     try {
-      const response = await fetch(`/api/projects/${id}/archive`, {
+      const response = await authenticatedFetch(`/api/projects/${id}/archive`, {
         method: 'POST',
       });
 
@@ -168,7 +169,7 @@ export function ProjectsPage() {
 
   const handleRestoreProject = useCallback(async (id: string) => {
     try {
-      const response = await fetch(`/api/projects/${id}/restore`, {
+      const response = await authenticatedFetch(`/api/projects/${id}/restore`, {
         method: 'POST',
       });
 
@@ -188,7 +189,7 @@ export function ProjectsPage() {
     if (!confirm('Are you sure you want to delete this project? This action cannot be undone.')) return;
 
     try {
-      const response = await fetch(`/api/projects/${id}`, {
+      const response = await authenticatedFetch(`/api/projects/${id}`, {
         method: 'DELETE',
       });
 
@@ -557,7 +558,7 @@ function ProjectDetailsModal({ project, embeddingModels, onClose, onRefresh }: P
   // Fetch collection stats
   useEffect(() => {
     setLoadingStats(true);
-    fetch(`/api/projects/${project.id}/collections`)
+    authenticatedFetch(`/api/projects/${project.id}/collections`)
       .then(res => res.json())
       .then(data => setCollectionStats(data))
       .catch(err => console.error('Failed to fetch collection stats:', err))
@@ -584,7 +585,7 @@ function ProjectDetailsModal({ project, embeddingModels, onClose, onRefresh }: P
 
     setChanging(true);
     try {
-      const response = await fetch(`/api/projects/${project.id}/embedding-model`, {
+      const response = await authenticatedFetch(`/api/projects/${project.id}/embedding-model`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -608,7 +609,7 @@ function ProjectDetailsModal({ project, embeddingModels, onClose, onRefresh }: P
       onRefresh();
 
       // Refresh stats
-      const statsRes = await fetch(`/api/projects/${project.id}/collections`);
+      const statsRes = await authenticatedFetch(`/api/projects/${project.id}/collections`);
       setCollectionStats(await statsRes.json());
     } catch (err) {
       toast.error(err instanceof Error ? err.message : 'Failed to change model');

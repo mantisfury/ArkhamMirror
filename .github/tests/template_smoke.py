@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import secrets
 from urllib.error import HTTPError
 from urllib.parse import urlencode
@@ -34,9 +35,10 @@ def check_install(port):
     templates = "/templates/"
     sample = {"name": "Release fixture", "content": "Request for {{ recipient }}.", "template_type": "REPORT"}
     call("POST", templates, sample, expected=401)
-    password = secrets.token_urlsafe(24)
+    password = os.environ.get("ARKHAM_TEST_OWNER_PASSWORD") or secrets.token_urlsafe(24)
     admin_email = "release-admin@example.org"
     call("POST", "/auth/setup", {
+        "setup_token": os.environ["ARKHAM_TEST_SETUP_TOKEN"],
         "tenant_name": "Release fixture", "tenant_slug": "release-fixture",
         "admin_email": admin_email, "admin_password": password,
     })

@@ -67,7 +67,7 @@ VALID_STATE_STRATEGIES = ["url", "local", "session", "none"]
 def packages_dir() -> Path:
     """Get the packages directory."""
     # Navigate from tests/ to packages/
-    return Path(__file__).parent.parent.parent.parent
+    return Path(__file__).resolve().parents[2]
 
 
 @pytest.fixture

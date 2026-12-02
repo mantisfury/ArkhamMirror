@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * Graph API - Backend API calls for graph functionality
  */
@@ -48,7 +49,7 @@ export interface ScoreResponse {
  * Fetch composite scores for all entities in a graph.
  */
 export async function fetchScores(config: ScoreConfig): Promise<ScoreResponse> {
-  const response = await fetch('/api/graph/scores', {
+  const response = await authenticatedFetch('/api/graph/scores', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(config),
@@ -70,7 +71,7 @@ export async function fetchScoresSimple(
   centralityType: string = 'pagerank',
   limit: number = 100
 ): Promise<ScoreResponse> {
-  const response = await fetch(
+  const response = await authenticatedFetch(
     `/api/graph/scores/${projectId}?centrality_type=${centralityType}&limit=${limit}`
   );
 

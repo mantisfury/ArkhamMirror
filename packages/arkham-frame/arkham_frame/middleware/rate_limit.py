@@ -5,8 +5,10 @@ Replaces Redis-based slowapi with PostgreSQL rate limiting.
 Uses the arkham_frame.check_rate_limit() function from the migration.
 """
 
-import asyncio
+import time
 import logging
+
+from sqlalchemy import text
 import os
 from datetime import datetime
 from typing import Callable, Optional
@@ -18,70 +20,51 @@ from fastapi.responses import JSONResponse
 logger = logging.getLogger(__name__)
 
 # Rate limit defaults (configurable via environment variables)
-DEFAULT_LIMIT = int(os.environ.get("RATE_LIMIT_DEFAULT", "100"))
-DEFAULT_WINDOW = int(os.environ.get("RATE_LIMIT_WINDOW", "60"))  # seconds
-UPLOAD_LIMIT = int(os.environ.get("RATE_LIMIT_UPLOAD", "20"))
-AUTH_LIMIT = int(os.environ.get("RATE_LIMIT_AUTH", "10"))
+def configured_limit(name: str, default: int) -> int:
+    raw = os.getenv(name, str(default)).removesuffix("/minute")
+    limit = int(raw)
+    if limit <= 0:
+        raise ValueError(f"{name} must be positive")
+    return limit
 
-# Global reference to database pool (set by ArkhamFrame)
-_db_pool = None
 
-
-def set_db_pool(pool) -> None:
-    """Set the database pool for rate limiting."""
-    global _db_pool
-    _db_pool = pool
+DEFAULT_LIMIT = configured_limit("RATE_LIMIT_DEFAULT", 100)
+DEFAULT_WINDOW = configured_limit("RATE_LIMIT_WINDOW", 60)
+UPLOAD_LIMIT = configured_limit("RATE_LIMIT_UPLOAD", 20)
+AUTH_LIMIT = configured_limit("RATE_LIMIT_AUTH", 10)
+_next_cleanup = 0.0
 
 
 def get_rate_limit_key(request: Request) -> str:
-    """
-    Get rate limit key from request.
-
-    Uses X-Forwarded-For header if present (for proxy/load balancer setups),
-    otherwise falls back to direct client IP.
-    """
-    forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
-        # X-Forwarded-For can contain multiple IPs; take the first (client)
-        return forwarded.split(",")[0].strip()
+    # Uvicorn supplies the peer, taking only explicitly trusted proxies into account.
     return request.client.host if request.client else "unknown"
 
 
 async def check_rate_limit(
-    key: str,
-    limit: int = DEFAULT_LIMIT,
-    window_seconds: int = DEFAULT_WINDOW,
+    key: str, limit: int = DEFAULT_LIMIT, window_seconds: int = DEFAULT_WINDOW
 ) -> tuple[bool, int, datetime]:
-    """
-    Check rate limit using PostgreSQL.
+    """Increment and commit one shared PostgreSQL bucket for this installation."""
+    from ..auth.dependencies import async_session_maker
 
-    Args:
-        key: Rate limit key (e.g., IP address, user ID)
-        limit: Maximum requests allowed in window
-        window_seconds: Window size in seconds
-
-    Returns:
-        Tuple of (allowed, current_count, reset_at)
-    """
-    global _db_pool
-
-    if _db_pool is None:
-        # No database, allow request (fail open)
-        logger.warning("Rate limiter: no database pool, allowing request")
-        return True, 0, datetime.utcnow()
-
-    try:
-        async with _db_pool.acquire() as conn:
-            row = await conn.fetchrow("""
-                SELECT * FROM arkham_frame.check_rate_limit($1, $2, $3)
-            """, key, limit, window_seconds)
-
-            return row['allowed'], row['current_count'], row['reset_at']
-
-    except Exception as e:
-        logger.error(f"Rate limit check failed: {e}")
-        # Fail open - allow request if database error
-        return True, 0, datetime.utcnow()
+    global _next_cleanup
+    async with async_session_maker.begin() as session:
+        # Use the existing unique (key, window_start) constraint. floor() avoids
+        # rounding a half second into a different bucket in concurrent clients.
+        row = (await session.execute(text("""
+            INSERT INTO arkham_frame.rate_limits (key, window_start, request_count)
+            VALUES (:key, to_timestamp(floor(extract(epoch from now()) / :window) * :window)
+                    AT TIME ZONE 'UTC', 1)
+            ON CONFLICT (key, window_start) DO UPDATE
+            SET request_count = arkham_frame.rate_limits.request_count + 1
+            RETURNING request_count, window_start + :window * interval '1 second'
+        """), {"key": key, "window": window_seconds})).one()
+        if time.monotonic() >= _next_cleanup:
+            await session.execute(text("""
+                DELETE FROM arkham_frame.rate_limits
+                WHERE window_start < (now() AT TIME ZONE 'UTC') - :retention * interval '1 second'
+            """), {"retention": max(300, 2 * window_seconds)})
+            _next_cleanup = time.monotonic() + 60
+    return row[0] <= limit, row[0], row[1]
 
 
 async def rate_limit_middleware(

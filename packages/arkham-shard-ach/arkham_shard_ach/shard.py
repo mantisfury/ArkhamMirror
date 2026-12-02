@@ -274,11 +274,11 @@ class ACHShard(ArkhamShard):
             # ===========================================
 
             # Matrices table
-            # tenant_id is nullable to allow operation without multi-tenancy
+            # Legacy null owners are quarantined. All new records must have an authenticated owner.
             await self._db.execute("""
                 CREATE TABLE IF NOT EXISTS arkham_ach.matrices (
                     id TEXT PRIMARY KEY,
-                    tenant_id UUID,
+                    tenant_id UUID NOT NULL,
                     title TEXT NOT NULL,
                     description TEXT,
                     question TEXT,
@@ -301,20 +301,6 @@ class ACHShard(ArkhamShard):
                         WHERE table_schema = 'arkham_ach' AND table_name = 'matrices' AND column_name = 'tenant_id'
                     ) THEN
                         ALTER TABLE arkham_ach.matrices ADD COLUMN tenant_id UUID;
-                    END IF;
-                END $$;
-            """)
-
-            # Make tenant_id nullable if it was previously NOT NULL (migration)
-            await self._db.execute("""
-                DO $$
-                BEGIN
-                    IF EXISTS (
-                        SELECT 1 FROM information_schema.columns
-                        WHERE table_schema = 'arkham_ach' AND table_name = 'matrices'
-                          AND column_name = 'tenant_id' AND is_nullable = 'NO'
-                    ) THEN
-                        ALTER TABLE arkham_ach.matrices ALTER COLUMN tenant_id DROP NOT NULL;
                     END IF;
                 END $$;
             """)
@@ -564,23 +550,27 @@ class ACHShard(ArkhamShard):
         if not self._db:
             raise RuntimeError("Database service not available")
 
-        await self._db.execute(
+        affected = await self._db.execute_affected(
             """
             INSERT INTO arkham_ach.premortems
             (id, matrix_id, hypothesis_id, hypothesis_title, scenario_description,
              overall_vulnerability, key_risks, recommendations, model_used,
              created_at, updated_at, created_by)
-            VALUES (:id, :matrix_id, :hypothesis_id, :hypothesis_title, :scenario_description,
+            SELECT :id, :matrix_id, :hypothesis_id, :hypothesis_title, :scenario_description,
                     :overall_vulnerability, :key_risks, :recommendations, :model_used,
-                    :created_at, :updated_at, :created_by)
+                    :created_at, :updated_at, :created_by
+            WHERE EXISTS (SELECT 1 FROM arkham_ach.matrices WHERE id = :matrix_id AND tenant_id = :tenant_id)
+                AND EXISTS (SELECT 1 FROM arkham_ach.hypotheses WHERE id = :hypothesis_id AND matrix_id = :matrix_id)
             ON CONFLICT (id) DO UPDATE SET
                 scenario_description = EXCLUDED.scenario_description,
                 overall_vulnerability = EXCLUDED.overall_vulnerability,
                 key_risks = EXCLUDED.key_risks,
                 recommendations = EXCLUDED.recommendations,
                 updated_at = NOW()
+            WHERE premortems.matrix_id = EXCLUDED.matrix_id
             """,
             {
+                "tenant_id": self.get_tenant_id(),
                 "id": premortem.id,
                 "matrix_id": premortem.matrix_id,
                 "hypothesis_id": premortem.hypothesis_id,
@@ -595,18 +585,23 @@ class ACHShard(ArkhamShard):
                 "created_by": premortem.created_by,
             }
         )
+        if not affected:
+            raise ValueError("Record is unavailable in this matrix")
 
         # Save failure modes
         for fm in premortem.failure_modes:
-            await self._db.execute(
+            if fm.premortem_id != premortem.id:
+                raise ValueError("Child belongs to a different parent")
+            affected = await self._db.execute_affected(
                 """
                 INSERT INTO arkham_ach.failure_modes
                 (id, premortem_id, failure_type, description, likelihood,
                  early_warning_indicator, mitigation_action, converted_to,
                  converted_id, created_at)
-                VALUES (:id, :premortem_id, :failure_type, :description, :likelihood,
+                SELECT :id, :premortem_id, :failure_type, :description, :likelihood,
                         :early_warning_indicator, :mitigation_action, :converted_to,
-                        :converted_id, :created_at)
+                        :converted_id, :created_at
+                WHERE EXISTS (SELECT 1 FROM arkham_ach.premortems WHERE id = :premortem_id AND matrix_id IN (SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id))
                 ON CONFLICT (id) DO UPDATE SET
                     description = EXCLUDED.description,
                     likelihood = EXCLUDED.likelihood,
@@ -614,8 +609,10 @@ class ACHShard(ArkhamShard):
                     mitigation_action = EXCLUDED.mitigation_action,
                     converted_to = EXCLUDED.converted_to,
                     converted_id = EXCLUDED.converted_id
+                WHERE failure_modes.premortem_id = EXCLUDED.premortem_id
                 """,
                 {
+                    "tenant_id": self.get_tenant_id(),
                     "id": fm.id,
                     "premortem_id": fm.premortem_id,
                     "failure_type": fm.failure_type.value,
@@ -628,6 +625,8 @@ class ACHShard(ArkhamShard):
                     "created_at": fm.created_at,
                 }
             )
+            if not affected:
+                raise ValueError("Record is unavailable in this matrix")
 
         return premortem
 
@@ -639,10 +638,10 @@ class ACHShard(ArkhamShard):
         rows = await self._db.fetch_all(
             """
             SELECT * FROM arkham_ach.premortems
-            WHERE matrix_id = :matrix_id
+            WHERE matrix_id = :matrix_id AND matrix_id IN (SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id)
             ORDER BY created_at DESC
             """,
-            {"matrix_id": matrix_id}
+            {"matrix_id": matrix_id, "tenant_id": self.get_tenant_id()}
         )
 
         premortems = []
@@ -697,8 +696,9 @@ class ACHShard(ArkhamShard):
             return None
 
         row = await self._db.fetch_one(
-            "SELECT * FROM arkham_ach.premortems WHERE id = :id",
-            {"id": premortem_id}
+            "SELECT * FROM arkham_ach.premortems WHERE id = :id AND "
+            "matrix_id IN (SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id)",
+            {"tenant_id": self.get_tenant_id(), "id": premortem_id}
         )
 
         if not row:
@@ -751,11 +751,12 @@ class ACHShard(ArkhamShard):
         if not self._db:
             return False
 
-        result = await self._db.execute(
-            "DELETE FROM arkham_ach.premortems WHERE id = :id",
-            {"id": premortem_id}
+        result = affected = await self._db.execute_affected(
+            "DELETE FROM arkham_ach.premortems WHERE id = :id AND "
+            "matrix_id IN (SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id)",
+            {"tenant_id": self.get_tenant_id(), "id": premortem_id}
         )
-        return True
+        return bool(affected)
 
     # --- Scenario Tree Persistence ---
 
@@ -764,21 +765,24 @@ class ACHShard(ArkhamShard):
         if not self._db:
             raise RuntimeError("Database service not available")
 
-        await self._db.execute(
+        affected = await self._db.execute_affected(
             """
             INSERT INTO arkham_ach.scenario_trees
             (id, matrix_id, title, description, situation_summary, root_node_id,
              model_used, created_at, updated_at, created_by)
-            VALUES (:id, :matrix_id, :title, :description, :situation_summary, :root_node_id,
-                    :model_used, :created_at, :updated_at, :created_by)
+            SELECT :id, :matrix_id, :title, :description, :situation_summary, :root_node_id,
+                    :model_used, :created_at, :updated_at, :created_by
+            WHERE EXISTS (SELECT 1 FROM arkham_ach.matrices WHERE id = :matrix_id AND tenant_id = :tenant_id)
             ON CONFLICT (id) DO UPDATE SET
                 title = EXCLUDED.title,
                 description = EXCLUDED.description,
                 situation_summary = EXCLUDED.situation_summary,
                 root_node_id = EXCLUDED.root_node_id,
                 updated_at = NOW()
+            WHERE scenario_trees.matrix_id = EXCLUDED.matrix_id
             """,
             {
+                "tenant_id": self.get_tenant_id(),
                 "id": tree.id,
                 "matrix_id": tree.matrix_id,
                 "title": tree.title,
@@ -791,25 +795,34 @@ class ACHShard(ArkhamShard):
                 "created_by": tree.created_by,
             }
         )
+        if not affected:
+            raise ValueError("Record is unavailable in this matrix")
 
         # Save nodes
         for node in tree.nodes:
+            if node.tree_id != tree.id:
+                raise ValueError("Child belongs to a different parent")
             await self._save_scenario_node(node)
 
         # Save drivers
         for driver in tree.drivers:
-            await self._db.execute(
+            if driver.tree_id != tree.id:
+                raise ValueError("Child belongs to a different parent")
+            affected = await self._db.execute_affected(
                 """
                 INSERT INTO arkham_ach.scenario_drivers
                 (id, tree_id, name, description, current_state, possible_states)
-                VALUES (:id, :tree_id, :name, :description, :current_state, :possible_states)
+                SELECT :id, :tree_id, :name, :description, :current_state, :possible_states
+                WHERE EXISTS (SELECT 1 FROM arkham_ach.scenario_trees WHERE id = :tree_id AND matrix_id IN (SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id))
                 ON CONFLICT (id) DO UPDATE SET
                     name = EXCLUDED.name,
                     description = EXCLUDED.description,
                     current_state = EXCLUDED.current_state,
                     possible_states = EXCLUDED.possible_states
+                WHERE scenario_drivers.tree_id = EXCLUDED.tree_id
                 """,
                 {
+                    "tenant_id": self.get_tenant_id(),
                     "id": driver.id,
                     "tree_id": driver.tree_id,
                     "name": driver.name,
@@ -818,20 +831,23 @@ class ACHShard(ArkhamShard):
                     "possible_states": json.dumps(driver.possible_states),
                 }
             )
+            if not affected:
+                raise ValueError("Record is unavailable in this matrix")
 
         return tree
 
     async def _save_scenario_node(self, node: ScenarioNode) -> None:
         """Save a single scenario node."""
-        await self._db.execute(
+        affected = await self._db.execute_affected(
             """
             INSERT INTO arkham_ach.scenario_nodes
             (id, tree_id, parent_id, title, description, probability, timeframe,
              key_drivers, trigger_conditions, status, converted_hypothesis_id,
              depth, branch_order, notes, created_at, updated_at)
-            VALUES (:id, :tree_id, :parent_id, :title, :description, :probability, :timeframe,
+            SELECT :id, :tree_id, :parent_id, :title, :description, :probability, :timeframe,
                     :key_drivers, :trigger_conditions, :status, :converted_hypothesis_id,
-                    :depth, :branch_order, :notes, :created_at, :updated_at)
+                    :depth, :branch_order, :notes, :created_at, :updated_at
+            WHERE EXISTS (SELECT 1 FROM arkham_ach.scenario_trees WHERE id = :tree_id AND matrix_id IN (SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id))
             ON CONFLICT (id) DO UPDATE SET
                 title = EXCLUDED.title,
                 description = EXCLUDED.description,
@@ -843,8 +859,10 @@ class ACHShard(ArkhamShard):
                 converted_hypothesis_id = EXCLUDED.converted_hypothesis_id,
                 notes = EXCLUDED.notes,
                 updated_at = NOW()
+            WHERE scenario_nodes.tree_id = EXCLUDED.tree_id
             """,
             {
+                "tenant_id": self.get_tenant_id(),
                 "id": node.id,
                 "tree_id": node.tree_id,
                 "parent_id": node.parent_id,
@@ -863,21 +881,28 @@ class ACHShard(ArkhamShard):
                 "updated_at": node.updated_at,
             }
         )
+        if not affected:
+            raise ValueError("Record is unavailable in this matrix")
 
         # Save indicators
         for ind in node.indicators:
-            await self._db.execute(
+            if ind.scenario_id != node.id:
+                raise ValueError("Child belongs to a different parent")
+            affected = await self._db.execute_affected(
                 """
                 INSERT INTO arkham_ach.scenario_indicators
                 (id, scenario_id, description, is_triggered, triggered_at, notes)
-                VALUES (:id, :scenario_id, :description, :is_triggered, :triggered_at, :notes)
+                SELECT :id, :scenario_id, :description, :is_triggered, :triggered_at, :notes
+                WHERE EXISTS (SELECT 1 FROM arkham_ach.scenario_nodes WHERE id = :scenario_id AND tree_id IN (SELECT id FROM arkham_ach.scenario_trees WHERE matrix_id IN (SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id)))
                 ON CONFLICT (id) DO UPDATE SET
                     description = EXCLUDED.description,
                     is_triggered = EXCLUDED.is_triggered,
                     triggered_at = EXCLUDED.triggered_at,
                     notes = EXCLUDED.notes
+                WHERE scenario_indicators.scenario_id = EXCLUDED.scenario_id
                 """,
                 {
+                    "tenant_id": self.get_tenant_id(),
                     "id": ind.id,
                     "scenario_id": ind.scenario_id,
                     "description": ind.description,
@@ -886,6 +911,8 @@ class ACHShard(ArkhamShard):
                     "notes": ind.notes,
                 }
             )
+            if not affected:
+                raise ValueError("Record is unavailable in this matrix")
 
     async def get_scenario_trees(self, matrix_id: str) -> List[ScenarioTree]:
         """Get all scenario trees for a matrix."""
@@ -895,10 +922,10 @@ class ACHShard(ArkhamShard):
         rows = await self._db.fetch_all(
             """
             SELECT * FROM arkham_ach.scenario_trees
-            WHERE matrix_id = :matrix_id
+            WHERE matrix_id = :matrix_id AND matrix_id IN (SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id)
             ORDER BY created_at DESC
             """,
-            {"matrix_id": matrix_id}
+            {"matrix_id": matrix_id, "tenant_id": self.get_tenant_id()}
         )
 
         trees = []
@@ -915,8 +942,9 @@ class ACHShard(ArkhamShard):
             return None
 
         row = await self._db.fetch_one(
-            "SELECT * FROM arkham_ach.scenario_trees WHERE id = :id",
-            {"id": tree_id}
+            "SELECT * FROM arkham_ach.scenario_trees WHERE id = :id AND "
+            "matrix_id IN (SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id)",
+            {"tenant_id": self.get_tenant_id(), "id": tree_id}
         )
 
         if not row:
@@ -1022,11 +1050,12 @@ class ACHShard(ArkhamShard):
         if not self._db:
             return False
 
-        await self._db.execute(
-            "DELETE FROM arkham_ach.scenario_trees WHERE id = :id",
-            {"id": tree_id}
+        affected = await self._db.execute_affected(
+            "DELETE FROM arkham_ach.scenario_trees WHERE id = :id AND "
+            "matrix_id IN (SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id)",
+            {"tenant_id": self.get_tenant_id(), "id": tree_id}
         )
-        return True
+        return bool(affected)
 
     async def update_scenario_node(self, node: ScenarioNode) -> ScenarioNode:
         """Update a single scenario node."""
@@ -1064,10 +1093,10 @@ class ACHShard(ArkhamShard):
             }
 
             # Get tenant_id for multi-tenancy
-            tenant_id = self.get_tenant_id_or_none()
+            tenant_id = self.get_tenant_id()
 
             # Save the matrix record
-            await self._db.execute(
+            affected = await self._db.execute_affected(
                 """
                 INSERT INTO arkham_ach.matrices
                 (id, tenant_id, title, description, project_id, created_at, updated_at,
@@ -1081,10 +1110,11 @@ class ACHShard(ArkhamShard):
                     status = EXCLUDED.status,
                     metadata = EXCLUDED.metadata,
                     updated_at = NOW()
+                WHERE matrices.tenant_id = EXCLUDED.tenant_id
                 """,
                 {
                     "id": matrix.id,
-                    "tenant_id": str(tenant_id) if tenant_id else None,
+                    "tenant_id": tenant_id,
                     "title": matrix.title,
                     "description": matrix.description,
                     "project_id": matrix.project_id,
@@ -1096,113 +1126,21 @@ class ACHShard(ArkhamShard):
                 }
             )
 
-            # Save hypotheses
-            for hyp in matrix.hypotheses:
-                await self._db.execute(
-                    """
-                    INSERT INTO arkham_ach.hypotheses
-                    (id, matrix_id, title, description, column_index, is_lead,
-                     notes, author, created_at, updated_at)
-                    VALUES (:id, :matrix_id, :title, :description, :column_index, :is_lead,
-                            :notes, :author, :created_at, :updated_at)
-                    ON CONFLICT (id) DO UPDATE SET
-                        title = EXCLUDED.title,
-                        description = EXCLUDED.description,
-                        column_index = EXCLUDED.column_index,
-                        is_lead = EXCLUDED.is_lead,
-                        notes = EXCLUDED.notes,
-                        updated_at = NOW()
-                    """,
-                    {
-                        "id": hyp.id,
-                        "matrix_id": hyp.matrix_id,
-                        "title": hyp.title,
-                        "description": hyp.description,
-                        "column_index": hyp.column_index,
-                        "is_lead": hyp.is_lead,
-                        "notes": hyp.notes,
-                        "author": hyp.author,
-                        "created_at": hyp.created_at,
-                        "updated_at": hyp.updated_at,
-                    }
-                )
+            if not affected:
+                raise ValueError("Matrix is unavailable in this organization")
 
-            # Save evidence items
-            for ev in matrix.evidence:
-                await self._db.execute(
-                    """
-                    INSERT INTO arkham_ach.evidence
-                    (id, matrix_id, description, source, evidence_type, credibility,
-                     relevance, row_index, notes, author, document_ids,
-                     source_document_id, source_chunk_id, source_page_number,
-                     source_quote, extraction_method, similarity_score,
-                     created_at, updated_at)
-                    VALUES (:id, :matrix_id, :description, :source, :evidence_type, :credibility,
-                            :relevance, :row_index, :notes, :author, :document_ids,
-                            :source_document_id, :source_chunk_id, :source_page_number,
-                            :source_quote, :extraction_method, :similarity_score,
-                            :created_at, :updated_at)
-                    ON CONFLICT (id) DO UPDATE SET
-                        description = EXCLUDED.description,
-                        source = EXCLUDED.source,
-                        evidence_type = EXCLUDED.evidence_type,
-                        credibility = EXCLUDED.credibility,
-                        relevance = EXCLUDED.relevance,
-                        row_index = EXCLUDED.row_index,
-                        notes = EXCLUDED.notes,
-                        document_ids = EXCLUDED.document_ids,
-                        updated_at = NOW()
-                    """,
-                    {
-                        "id": ev.id,
-                        "matrix_id": ev.matrix_id,
-                        "description": ev.description,
-                        "source": ev.source,
-                        "evidence_type": ev.evidence_type.value,
-                        "credibility": ev.credibility,
-                        "relevance": ev.relevance,
-                        "row_index": ev.row_index,
-                        "notes": ev.notes,
-                        "author": ev.author,
-                        "document_ids": json.dumps(ev.document_ids),
-                        "source_document_id": ev.source_document_id,
-                        "source_chunk_id": ev.source_chunk_id,
-                        "source_page_number": ev.source_page_number,
-                        "source_quote": ev.source_quote,
-                        "extraction_method": ev.extraction_method,
-                        "similarity_score": ev.similarity_score,
-                        "created_at": ev.created_at,
-                        "updated_at": ev.updated_at,
-                    }
-                )
-
-            # Save ratings
+            for hypothesis in matrix.hypotheses:
+                if hypothesis.matrix_id != matrix.id:
+                    raise ValueError("Hypothesis belongs to a different matrix")
+                await self._save_hypothesis(hypothesis)
+            for evidence in matrix.evidence:
+                if evidence.matrix_id != matrix.id:
+                    raise ValueError("Evidence belongs to a different matrix")
+                await self._save_evidence(evidence)
             for rating in matrix.ratings:
-                rating_id = f"{rating.matrix_id}_{rating.hypothesis_id}_{rating.evidence_id}"
-                await self._db.execute(
-                    """
-                    INSERT INTO arkham_ach.ratings
-                    (id, matrix_id, hypothesis_id, evidence_id, rating, notes,
-                     rated_by, created_at, updated_at)
-                    VALUES (:id, :matrix_id, :hypothesis_id, :evidence_id, :rating, :notes,
-                            :rated_by, :created_at, :updated_at)
-                    ON CONFLICT (matrix_id, hypothesis_id, evidence_id) DO UPDATE SET
-                        rating = EXCLUDED.rating,
-                        notes = EXCLUDED.notes,
-                        updated_at = NOW()
-                    """,
-                    {
-                        "id": rating_id,
-                        "matrix_id": rating.matrix_id,
-                        "hypothesis_id": rating.hypothesis_id,
-                        "evidence_id": rating.evidence_id,
-                        "rating": rating.rating.value,
-                        "notes": rating.reasoning,
-                        "rated_by": rating.author,
-                        "created_at": rating.created_at,
-                        "updated_at": rating.updated_at,
-                    }
-                )
+                if rating.matrix_id != matrix.id:
+                    raise ValueError("Rating belongs to a different matrix")
+                await self._save_rating(rating)
 
             logger.debug(f"Saved matrix {matrix.id} to database")
             return matrix
@@ -1227,8 +1165,8 @@ class ACHShard(ArkhamShard):
         try:
             # Load matrix record
             row = await self._db.fetch_one(
-                "SELECT * FROM arkham_ach.matrices WHERE id = :id",
-                {"id": matrix_id}
+                "SELECT * FROM arkham_ach.matrices WHERE id = :id AND tenant_id = :tenant_id",
+                {"id": matrix_id, "tenant_id": self.get_tenant_id()}
             )
 
             if not row:
@@ -1375,10 +1313,8 @@ class ACHShard(ArkhamShard):
             params: Dict[str, Any] = {"limit": limit, "offset": offset}
 
             # Add tenant filtering if tenant context is available
-            tenant_id = self.get_tenant_id_or_none()
-            if tenant_id:
-                query += " AND tenant_id = :tenant_id"
-                params["tenant_id"] = str(tenant_id)
+            query += " AND tenant_id = :tenant_id"
+            params["tenant_id"] = self.get_tenant_id()
 
             if project_id:
                 query += " AND project_id = :project_id"
@@ -1424,82 +1360,22 @@ class ACHShard(ArkhamShard):
             return False
 
         try:
-            await self._db.execute(
-                "DELETE FROM arkham_ach.matrices WHERE id = :id",
-                {"id": matrix_id}
+            affected = await self._db.execute_affected(
+                "DELETE FROM arkham_ach.matrices WHERE id = :id AND tenant_id = :tenant_id",
+                {"id": matrix_id, "tenant_id": self.get_tenant_id()}
             )
             logger.info(f"Deleted matrix {matrix_id} from database")
-            return True
+            return bool(affected)
 
         except Exception as e:
             logger.error(f"Failed to delete matrix {matrix_id}: {e}")
             return False
 
     async def _delete_hypothesis_from_db(self, hypothesis_id: str) -> bool:
-        """
-        Delete a hypothesis from the database.
-
-        Also deletes associated ratings for this hypothesis.
-
-        Args:
-            hypothesis_id: The ID of the hypothesis to delete
-
-        Returns:
-            True if deleted successfully, False otherwise
-        """
-        if not self._db:
-            return False
-
-        try:
-            # Delete ratings for this hypothesis first
-            await self._db.execute(
-                "DELETE FROM arkham_ach.ratings WHERE hypothesis_id = :id",
-                {"id": hypothesis_id}
-            )
-            # Delete the hypothesis
-            await self._db.execute(
-                "DELETE FROM arkham_ach.hypotheses WHERE id = :id",
-                {"id": hypothesis_id}
-            )
-            logger.debug(f"Deleted hypothesis {hypothesis_id} from database")
-            return True
-
-        except Exception as e:
-            logger.error(f"Failed to delete hypothesis {hypothesis_id}: {e}")
-            return False
+        return await self._delete_hypothesis(hypothesis_id)
 
     async def _delete_evidence_from_db(self, evidence_id: str) -> bool:
-        """
-        Delete evidence from the database.
-
-        Also deletes associated ratings for this evidence.
-
-        Args:
-            evidence_id: The ID of the evidence to delete
-
-        Returns:
-            True if deleted successfully, False otherwise
-        """
-        if not self._db:
-            return False
-
-        try:
-            # Delete ratings for this evidence first
-            await self._db.execute(
-                "DELETE FROM arkham_ach.ratings WHERE evidence_id = :id",
-                {"id": evidence_id}
-            )
-            # Delete the evidence
-            await self._db.execute(
-                "DELETE FROM arkham_ach.evidence WHERE id = :id",
-                {"id": evidence_id}
-            )
-            logger.debug(f"Deleted evidence {evidence_id} from database")
-            return True
-
-        except Exception as e:
-            logger.error(f"Failed to delete evidence {evidence_id}: {e}")
-            return False
+        return await self._delete_evidence(evidence_id)
 
     async def _get_matrix_count(self, project_id: Optional[str] = None) -> int:
         """
@@ -1520,10 +1396,8 @@ class ACHShard(ArkhamShard):
             params: Dict[str, Any] = {}
 
             # Add tenant filtering if tenant context is available
-            tenant_id = self.get_tenant_id_or_none()
-            if tenant_id:
-                query += " AND tenant_id = :tenant_id"
-                params["tenant_id"] = str(tenant_id)
+            query += " AND tenant_id = :tenant_id"
+            params["tenant_id"] = self.get_tenant_id()
 
             if project_id:
                 query += " AND project_id = :project_id"
@@ -1547,13 +1421,14 @@ class ACHShard(ArkhamShard):
             return hypothesis
 
         try:
-            await self._db.execute(
+            affected = await self._db.execute_affected(
                 """
                 INSERT INTO arkham_ach.hypotheses
                 (id, matrix_id, title, description, column_index, is_lead, notes, author,
                  created_at, updated_at)
-                VALUES (:id, :matrix_id, :title, :description, :column_index, :is_lead, :notes, :author,
-                        :created_at, :updated_at)
+                SELECT :id, :matrix_id, :title, :description, :column_index, :is_lead, :notes, :author,
+                        :created_at, :updated_at
+                WHERE EXISTS (SELECT 1 FROM arkham_ach.matrices WHERE id = :matrix_id AND tenant_id = :tenant_id)
                 ON CONFLICT (id) DO UPDATE SET
                     title = EXCLUDED.title,
                     description = EXCLUDED.description,
@@ -1562,8 +1437,10 @@ class ACHShard(ArkhamShard):
                     notes = EXCLUDED.notes,
                     author = EXCLUDED.author,
                     updated_at = NOW()
+                WHERE hypotheses.matrix_id = EXCLUDED.matrix_id
                 """,
                 {
+                    "tenant_id": self.get_tenant_id(),
                     "id": hypothesis.id,
                     "matrix_id": hypothesis.matrix_id,
                     "title": hypothesis.title,
@@ -1576,6 +1453,8 @@ class ACHShard(ArkhamShard):
                     "updated_at": hypothesis.updated_at,
                 }
             )
+            if not affected:
+                raise ValueError("Record is unavailable in this matrix")
             logger.debug(f"Saved hypothesis {hypothesis.id} for matrix {hypothesis.matrix_id}")
             return hypothesis
         except Exception as e:
@@ -1591,10 +1470,10 @@ class ACHShard(ArkhamShard):
             rows = await self._db.fetch_all(
                 """
                 SELECT * FROM arkham_ach.hypotheses
-                WHERE matrix_id = :matrix_id
+                WHERE matrix_id = :matrix_id AND matrix_id IN (SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id)
                 ORDER BY column_index
                 """,
-                {"matrix_id": matrix_id}
+                {"matrix_id": matrix_id, "tenant_id": self.get_tenant_id()}
             )
 
             return [
@@ -1624,16 +1503,16 @@ class ACHShard(ArkhamShard):
         try:
             # Delete ratings for this hypothesis first
             await self._db.execute(
-                "DELETE FROM arkham_ach.ratings WHERE hypothesis_id = :id",
-                {"id": hypothesis_id}
+                "DELETE FROM arkham_ach.ratings WHERE hypothesis_id = :id AND matrix_id IN (SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id)",
+                {"tenant_id": self.get_tenant_id(), "id": hypothesis_id}
             )
             # Delete the hypothesis
-            await self._db.execute(
-                "DELETE FROM arkham_ach.hypotheses WHERE id = :id",
-                {"id": hypothesis_id}
+            affected = await self._db.execute_affected(
+                "DELETE FROM arkham_ach.hypotheses WHERE id = :id AND matrix_id IN (SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id)",
+                {"tenant_id": self.get_tenant_id(), "id": hypothesis_id}
             )
             logger.debug(f"Deleted hypothesis {hypothesis_id}")
-            return True
+            return bool(affected)
         except Exception as e:
             logger.error(f"Failed to delete hypothesis {hypothesis_id}: {e}")
             return False
@@ -1649,9 +1528,10 @@ class ACHShard(ArkhamShard):
                     """
                     UPDATE arkham_ach.hypotheses
                     SET column_index = :column_index, updated_at = NOW()
-                    WHERE id = :id
+                    WHERE id = :id AND matrix_id = :matrix_id
+                      AND matrix_id IN (SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id)
                     """,
-                    {"id": h.id, "column_index": h.column_index}
+                    {"tenant_id": self.get_tenant_id(), "matrix_id": matrix_id, "id": h.id, "column_index": h.column_index}
                 )
         except Exception as e:
             logger.error(f"Failed to update hypothesis indexes for matrix {matrix_id}: {e}")
@@ -1663,17 +1543,18 @@ class ACHShard(ArkhamShard):
             return evidence
 
         try:
-            await self._db.execute(
+            affected = await self._db.execute_affected(
                 """
                 INSERT INTO arkham_ach.evidence
                 (id, matrix_id, description, source, evidence_type, credibility, relevance,
                  row_index, notes, author, document_ids, source_document_id, source_chunk_id,
                  source_page_number, source_quote, extraction_method, similarity_score,
                  created_at, updated_at)
-                VALUES (:id, :matrix_id, :description, :source, :evidence_type, :credibility, :relevance,
+                SELECT :id, :matrix_id, :description, :source, :evidence_type, :credibility, :relevance,
                         :row_index, :notes, :author, :document_ids, :source_document_id, :source_chunk_id,
                         :source_page_number, :source_quote, :extraction_method, :similarity_score,
-                        :created_at, :updated_at)
+                        :created_at, :updated_at
+                WHERE EXISTS (SELECT 1 FROM arkham_ach.matrices WHERE id = :matrix_id AND tenant_id = :tenant_id)
                 ON CONFLICT (id) DO UPDATE SET
                     description = EXCLUDED.description,
                     source = EXCLUDED.source,
@@ -1691,8 +1572,10 @@ class ACHShard(ArkhamShard):
                     extraction_method = EXCLUDED.extraction_method,
                     similarity_score = EXCLUDED.similarity_score,
                     updated_at = NOW()
+                WHERE evidence.matrix_id = EXCLUDED.matrix_id
                 """,
                 {
+                    "tenant_id": self.get_tenant_id(),
                     "id": evidence.id,
                     "matrix_id": evidence.matrix_id,
                     "description": evidence.description,
@@ -1714,6 +1597,8 @@ class ACHShard(ArkhamShard):
                     "updated_at": evidence.updated_at,
                 }
             )
+            if not affected:
+                raise ValueError("Record is unavailable in this matrix")
             logger.debug(f"Saved evidence {evidence.id} for matrix {evidence.matrix_id}")
             return evidence
         except Exception as e:
@@ -1729,10 +1614,10 @@ class ACHShard(ArkhamShard):
             rows = await self._db.fetch_all(
                 """
                 SELECT * FROM arkham_ach.evidence
-                WHERE matrix_id = :matrix_id
+                WHERE matrix_id = :matrix_id AND matrix_id IN (SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id)
                 ORDER BY row_index
                 """,
-                {"matrix_id": matrix_id}
+                {"matrix_id": matrix_id, "tenant_id": self.get_tenant_id()}
             )
 
             return [
@@ -1771,16 +1656,16 @@ class ACHShard(ArkhamShard):
         try:
             # Delete ratings for this evidence first
             await self._db.execute(
-                "DELETE FROM arkham_ach.ratings WHERE evidence_id = :id",
-                {"id": evidence_id}
+                "DELETE FROM arkham_ach.ratings WHERE evidence_id = :id AND matrix_id IN (SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id)",
+                {"tenant_id": self.get_tenant_id(), "id": evidence_id}
             )
             # Delete the evidence
-            await self._db.execute(
-                "DELETE FROM arkham_ach.evidence WHERE id = :id",
-                {"id": evidence_id}
+            affected = await self._db.execute_affected(
+                "DELETE FROM arkham_ach.evidence WHERE id = :id AND matrix_id IN (SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id)",
+                {"tenant_id": self.get_tenant_id(), "id": evidence_id}
             )
             logger.debug(f"Deleted evidence {evidence_id}")
-            return True
+            return bool(affected)
         except Exception as e:
             logger.error(f"Failed to delete evidence {evidence_id}: {e}")
             return False
@@ -1796,9 +1681,10 @@ class ACHShard(ArkhamShard):
                     """
                     UPDATE arkham_ach.evidence
                     SET row_index = :row_index, updated_at = NOW()
-                    WHERE id = :id
+                    WHERE id = :id AND matrix_id = :matrix_id
+                      AND matrix_id IN (SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id)
                     """,
-                    {"id": e.id, "row_index": e.row_index}
+                    {"tenant_id": self.get_tenant_id(), "matrix_id": matrix_id, "id": e.id, "row_index": e.row_index}
                 )
         except Exception as e:
             logger.error(f"Failed to update evidence indexes for matrix {matrix_id}: {e}")
@@ -1812,11 +1698,14 @@ class ACHShard(ArkhamShard):
         try:
             rating_id = str(uuid.uuid4())
 
-            await self._db.execute(
+            affected = await self._db.execute_affected(
                 """
                 INSERT INTO arkham_ach.ratings
                 (id, matrix_id, hypothesis_id, evidence_id, rating, notes, rated_by, created_at, updated_at)
-                VALUES (:id, :matrix_id, :hypothesis_id, :evidence_id, :rating, :notes, :rated_by, :created_at, :updated_at)
+                SELECT :id, :matrix_id, :hypothesis_id, :evidence_id, :rating, :notes, :rated_by, :created_at, :updated_at
+                WHERE EXISTS (SELECT 1 FROM arkham_ach.matrices WHERE id = :matrix_id AND tenant_id = :tenant_id)
+                AND EXISTS (SELECT 1 FROM arkham_ach.hypotheses WHERE id = :hypothesis_id AND matrix_id = :matrix_id)
+                AND EXISTS (SELECT 1 FROM arkham_ach.evidence WHERE id = :evidence_id AND matrix_id = :matrix_id)
                 ON CONFLICT (matrix_id, hypothesis_id, evidence_id) DO UPDATE SET
                     rating = EXCLUDED.rating,
                     notes = EXCLUDED.notes,
@@ -1824,6 +1713,7 @@ class ACHShard(ArkhamShard):
                     updated_at = NOW()
                 """,
                 {
+                    "tenant_id": self.get_tenant_id(),
                     "id": rating_id,
                     "matrix_id": rating.matrix_id,
                     "hypothesis_id": rating.hypothesis_id,
@@ -1835,6 +1725,8 @@ class ACHShard(ArkhamShard):
                     "updated_at": rating.updated_at,
                 }
             )
+            if not affected:
+                raise ValueError("Record is unavailable in this matrix")
             logger.debug(f"Saved rating for hypothesis {rating.hypothesis_id}, evidence {rating.evidence_id}")
             return rating
         except Exception as e:
@@ -1854,9 +1746,9 @@ class ACHShard(ArkhamShard):
             rows = await self._db.fetch_all(
                 """
                 SELECT * FROM arkham_ach.ratings
-                WHERE matrix_id = :matrix_id
+                WHERE matrix_id = :matrix_id AND matrix_id IN (SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id)
                 """,
-                {"matrix_id": matrix_id}
+                {"matrix_id": matrix_id, "tenant_id": self.get_tenant_id()}
             )
 
             ratings = []
@@ -1889,15 +1781,15 @@ class ACHShard(ArkhamShard):
             return False
 
         try:
-            await self._db.execute(
+            affected = await self._db.execute_affected(
                 """
                 DELETE FROM arkham_ach.ratings
-                WHERE matrix_id = :matrix_id AND hypothesis_id = :hypothesis_id AND evidence_id = :evidence_id
+                WHERE matrix_id = :matrix_id AND hypothesis_id = :hypothesis_id AND evidence_id = :evidence_id AND matrix_id IN (SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id)
                 """,
-                {"matrix_id": matrix_id, "hypothesis_id": hypothesis_id, "evidence_id": evidence_id}
+                {"tenant_id": self.get_tenant_id(), "matrix_id": matrix_id, "hypothesis_id": hypothesis_id, "evidence_id": evidence_id}
             )
             logger.debug(f"Deleted rating for hypothesis {hypothesis_id}, evidence {evidence_id}")
-            return True
+            return bool(affected)
         except Exception as e:
             logger.error(f"Failed to delete rating: {e}")
             return False
@@ -1908,12 +1800,12 @@ class ACHShard(ArkhamShard):
             return False
 
         try:
-            await self._db.execute(
-                "DELETE FROM arkham_ach.ratings WHERE hypothesis_id = :hypothesis_id",
-                {"hypothesis_id": hypothesis_id}
+            affected = await self._db.execute_affected(
+                "DELETE FROM arkham_ach.ratings WHERE hypothesis_id = :hypothesis_id AND matrix_id IN (SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id)",
+                {"tenant_id": self.get_tenant_id(), "hypothesis_id": hypothesis_id}
             )
             logger.debug(f"Deleted all ratings for hypothesis {hypothesis_id}")
-            return True
+            return bool(affected)
         except Exception as e:
             logger.error(f"Failed to delete ratings for hypothesis {hypothesis_id}: {e}")
             return False
@@ -1924,12 +1816,12 @@ class ACHShard(ArkhamShard):
             return False
 
         try:
-            await self._db.execute(
-                "DELETE FROM arkham_ach.ratings WHERE evidence_id = :evidence_id",
-                {"evidence_id": evidence_id}
+            affected = await self._db.execute_affected(
+                "DELETE FROM arkham_ach.ratings WHERE evidence_id = :evidence_id AND matrix_id IN (SELECT id FROM arkham_ach.matrices WHERE tenant_id = :tenant_id)",
+                {"tenant_id": self.get_tenant_id(), "evidence_id": evidence_id}
             )
             logger.debug(f"Deleted all ratings for evidence {evidence_id}")
-            return True
+            return bool(affected)
         except Exception as e:
             logger.error(f"Failed to delete ratings for evidence {evidence_id}: {e}")
             return False

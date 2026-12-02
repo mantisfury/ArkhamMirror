@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../../utils/api';
 /**
  * CausalGraphView - Visualize and analyze causal graphs
  *
@@ -123,7 +124,7 @@ export function CausalGraphView({
       setLoading(true);
       setError(null);
       try {
-        const response = await fetch(`/api/graph/causal/${projectId}`, {
+        const response = await authenticatedFetch(`/api/graph/causal/${projectId}`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({}),
@@ -220,7 +221,7 @@ export function CausalGraphView({
 
     try {
       // Get confounders
-      const confResponse = await fetch(
+      const confResponse = await authenticatedFetch(
         `/api/graph/causal/${projectId}/confounders?treatment=${selectedTreatment}&outcome=${selectedOutcome}`
       );
       const confResult = await confResponse.json();
@@ -229,7 +230,7 @@ export function CausalGraphView({
       }
 
       // Run intervention
-      const intResponse = await fetch(`/api/graph/causal/${projectId}/intervention`, {
+      const intResponse = await authenticatedFetch(`/api/graph/causal/${projectId}/intervention`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

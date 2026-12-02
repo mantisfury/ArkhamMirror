@@ -1,5 +1,6 @@
 """File type detection and classification."""
 
+from arkham_frame.file_limits import open_raster
 import logging
 from pathlib import Path
 
@@ -159,7 +160,7 @@ class FileTypeClassifier:
         """Add image-specific info (dimensions, DPI)."""
         try:
             from PIL import Image
-            with Image.open(file_info.path) as img:
+            with open_raster(file_info.path) as img:
                 file_info.width, file_info.height = img.size
                 # Try to get DPI from EXIF or image info
                 dpi = img.info.get("dpi")

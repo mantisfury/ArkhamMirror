@@ -1,5 +1,6 @@
 """Run inside the application container of a disposable release-test Compose stack."""
 
+import asyncio
 import json
 import os
 import secrets
@@ -122,11 +123,26 @@ def check_install():
             api("POST", "packets/import", outsider, 400, json={"file_path": str(bundle)})
             imported = api("POST", "packets/import", user, 201, json={"file_path": str(bundle)}).json()
             assert imported["contents_imported"] == 2 and not imported["errors"]
-        for source in ("reports", "letters", "packets", "templates"):
-            events = api("GET", "events/", params={"source": source}).json()["events"]
-            assert not events, source
+        # Global legacy surfaces have no tenant ownership contract, even for an
+        # authorized analyst. Tenant document and packet successes are checked above.
+        for path in ("events/", "dashboard/jobs", "projects/", "ach/matrices"):
+            api("GET", path, status=401)
+            api("GET", path, user, 403)
+            api("GET", path, outsider, 403)
 
-    print("Passed two-organization login, report source isolation, letter export, packet bundles and event privacy.")
+    from arkham_frame.middleware.rate_limit import check_rate_limit
+
+    async def check_shared_counter(key):
+        counts = await asyncio.gather(*(check_rate_limit(key, limit=2, window_seconds=3600) for _ in range(3)))
+        assert sorted((count, accepted) for accepted, count, _ in counts) == [(1, True), (2, True), (3, False)]
+
+    counter_key = "ci-counter:" + str(uuid.uuid4())
+    try:
+        asyncio.run(check_shared_counter(counter_key))
+    finally:
+        with psycopg2.connect(db_url) as db, db.cursor() as cur:
+            cur.execute("DELETE FROM arkham_frame.rate_limits WHERE key = %s", (counter_key,))
+    print("Passed two-organization login, report source isolation, letter export, packet bundles, event privacy and concurrent PostgreSQL rate limiting.")
 
 
 if __name__ == "__main__":

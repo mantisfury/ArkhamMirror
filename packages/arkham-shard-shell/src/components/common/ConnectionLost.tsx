@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * ConnectionLost - Full-page overlay when Frame is unreachable
  */
@@ -18,7 +19,7 @@ export function ConnectionLost({ lastConnectedTime }: ConnectionLostProps) {
     const interval = setInterval(async () => {
       setRetrying(true);
       try {
-        const response = await fetch('/api/health');
+        const response = await authenticatedFetch('/api/health');
         if (response.ok) {
           window.location.reload();
         }

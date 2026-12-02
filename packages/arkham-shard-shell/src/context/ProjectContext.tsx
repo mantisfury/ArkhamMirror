@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../utils/api';
 /**
  * ProjectContext - Active project management
  *
@@ -84,7 +85,7 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
     setSetError(null);
 
     try {
-      const response = await fetch('/api/projects/active', {
+      const response = await authenticatedFetch('/api/projects/active', {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ project_id: projectId }),

@@ -21,7 +21,7 @@ export function OCRPage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const [mode, setMode] = useState<OCRMode>('upload');
-  const [selectedEngine, setSelectedEngine] = useState<OCREngine>('paddle');
+  const [selectedEngine, setSelectedEngine] = useState<OCREngine>('tesseract');
   const [selectedLanguage, setSelectedLanguage] = useState<string>('en');
   const [isProcessing, setIsProcessing] = useState(false);
   const [result, setResult] = useState<OCRResponse | null>(null);
@@ -139,7 +139,8 @@ export function OCRPage() {
 
   const engineAvailable = (engine: OCREngine): boolean => {
     if (!health) return false;
-    if (engine === 'paddle') return health.paddle_available !== false;
+    if (engine === 'tesseract') return health.tesseract_available === true;
+    if (engine === 'paddle') return health.paddle_available === true;
     if (engine === 'qwen') return health.qwen_available === true;
     return false;
   };
@@ -169,16 +170,16 @@ export function OCRPage() {
           </div>
         ) : (
           <div className="engine-grid">
-            {/* PaddleOCR */}
-            <div className={`engine-card ${engineAvailable('paddle') ? 'available' : 'unavailable'}`}>
+            {/* Tesseract */}
+            <div className={`engine-card ${engineAvailable('tesseract') ? 'available' : 'unavailable'}`}>
               <div className="engine-header">
                 <Icon name="Zap" size={20} />
-                <span className="engine-name">PaddleOCR</span>
-                <span className={`status-badge ${engineAvailable('paddle') ? 'healthy' : 'offline'}`}>
-                  {engineAvailable('paddle') ? 'Available' : 'Unavailable'}
+                <span className="engine-name">Tesseract</span>
+                <span className={`status-badge ${engineAvailable('tesseract') ? 'healthy' : 'offline'}`}>
+                  {engineAvailable('tesseract') ? 'Available' : 'Unavailable'}
                 </span>
               </div>
-              <p className="engine-description">{ENGINE_DESCRIPTIONS.paddle}</p>
+              <p className="engine-description">{ENGINE_DESCRIPTIONS.tesseract}</p>
               <div className="engine-specs">
                 <span className="spec-badge speed-fast">
                   <Icon name="Gauge" size={14} />
@@ -254,6 +255,7 @@ export function OCRPage() {
                 onChange={(e) => setSelectedEngine(e.target.value as OCREngine)}
                 disabled={isProcessing}
               >
+                <option value="tesseract" disabled={!engineAvailable('tesseract')}>{ENGINE_LABELS.tesseract}</option>
                 <option value="paddle" disabled={!engineAvailable('paddle')}>
                   {ENGINE_LABELS.paddle} {!engineAvailable('paddle') && '(Unavailable)'}
                 </option>
@@ -391,8 +393,8 @@ export function OCRPage() {
         <div className="info-grid">
           <div className="info-card">
             <Icon name="FileSearch" size={24} />
-            <h3>When to use PaddleOCR</h3>
-            <p>Use for clean, well-formatted documents where speed is important. Ideal for batch processing.</p>
+            <h3>When to use Tesseract</h3>
+            <p>Use for printed text when you want the image to stay on this machine.</p>
           </div>
           <div className="info-card">
             <Icon name="Sparkles" size={24} />

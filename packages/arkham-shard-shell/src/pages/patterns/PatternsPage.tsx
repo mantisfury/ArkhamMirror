@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../utils/api';
 /**
  * PatternsPage - Full Pattern Detection and Analysis UI
  *
@@ -160,7 +161,7 @@ export function PatternsPage() {
       // Fetch document content and open analyze modal
       const fetchDocContent = async () => {
         try {
-          const response = await fetch(`/api/documents/${docId}/content`);
+          const response = await authenticatedFetch(`/api/documents/${docId}/content`);
           if (response.ok) {
             const data = await response.json();
             setAnalyzeText(data.content || '');
@@ -250,7 +251,7 @@ export function PatternsPage() {
       const keywords = formKeywords.split(',').map(k => k.trim()).filter(k => k);
       const regexPatterns = formRegex.split('\n').map(r => r.trim()).filter(r => r);
 
-      const response = await fetch('/api/patterns/', {
+      const response = await authenticatedFetch('/api/patterns/', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -288,7 +289,7 @@ export function PatternsPage() {
       const keywords = formKeywords.split(',').map(k => k.trim()).filter(k => k);
       const regexPatterns = formRegex.split('\n').map(r => r.trim()).filter(r => r);
 
-      const response = await fetch(`/api/patterns/${selectedPattern.id}`, {
+      const response = await authenticatedFetch(`/api/patterns/${selectedPattern.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -321,7 +322,7 @@ export function PatternsPage() {
   // Confirm pattern
   const handleConfirmPattern = async (patternId: string) => {
     try {
-      const response = await fetch(`/api/patterns/${patternId}/confirm`, {
+      const response = await authenticatedFetch(`/api/patterns/${patternId}/confirm`, {
         method: 'POST',
       });
 
@@ -345,7 +346,7 @@ export function PatternsPage() {
   // Dismiss pattern
   const handleDismissPattern = async (patternId: string) => {
     try {
-      const response = await fetch(`/api/patterns/${patternId}/dismiss`, {
+      const response = await authenticatedFetch(`/api/patterns/${patternId}/dismiss`, {
         method: 'POST',
       });
 
@@ -370,7 +371,7 @@ export function PatternsPage() {
     if (!confirm('Are you sure you want to delete this pattern?')) return;
 
     try {
-      const response = await fetch(`/api/patterns/${patternId}`, {
+      const response = await authenticatedFetch(`/api/patterns/${patternId}`, {
         method: 'DELETE',
       });
 
@@ -401,7 +402,7 @@ export function PatternsPage() {
     setAnalysisResult(null);
 
     try {
-      const response = await fetch('/api/patterns/analyze', {
+      const response = await authenticatedFetch('/api/patterns/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({

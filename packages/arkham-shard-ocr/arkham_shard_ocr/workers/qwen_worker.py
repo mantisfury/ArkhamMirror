@@ -22,15 +22,15 @@ from typing import Any, Dict, Optional
 import httpx
 
 from arkham_frame.workers.base import BaseWorker
+from arkham_frame.provider_urls import llm_credential, provider_origin
 
 logger = logging.getLogger(__name__)
 
 
 # Default configuration
-DEFAULT_ENDPOINT = os.environ.get("VLM_ENDPOINT", "http://localhost:1234/v1")
+DEFAULT_ENDPOINT = os.environ.get("VLM_ENDPOINT") or "http://localhost:1234/v1"
 DEFAULT_MODEL = os.environ.get("VLM_MODEL", "qwen2.5-vl-7b-instruct")
 DEFAULT_TIMEOUT = float(os.environ.get("VLM_TIMEOUT", "120"))
-DEFAULT_API_KEY = os.environ.get("VLM_API_KEY") or os.environ.get("LLM_API_KEY")
 
 # System prompt for OCR mode
 OCR_SYSTEM_PROMPT = """You are a robotic OCR engine. Your ONLY job is to transcribe text from the image exactly as it appears.
@@ -63,7 +63,7 @@ class QwenWorker(BaseWorker):
 
     Optional params:
     - prompt: Custom OCR prompt (default: transcribe exactly)
-    - endpoint: VLM API endpoint (default: LM Studio localhost:1234)
+    - endpoint: VLM API endpoint on the operator-configured VLM_ENDPOINT origin
     - model: Model ID to use (default: qwen2.5-vl-7b-instruct)
     - temperature: Sampling temperature (default: 0.1 for OCR)
     - max_tokens: Max response tokens (default: 4096)
@@ -103,9 +103,13 @@ class QwenWorker(BaseWorker):
         """Get or create HTTP client with optional auth."""
         if self._client is None:
             headers = {}
-            if DEFAULT_API_KEY:
-                headers["Authorization"] = f"Bearer {DEFAULT_API_KEY}"
-            self._client = httpx.AsyncClient(timeout=DEFAULT_TIMEOUT, headers=headers)
+            key = os.environ.get("VLM_API_KEY") if os.environ.get("VLM_ENDPOINT") else None
+            if not key:
+                llm_endpoint = os.environ.get("LLM_ENDPOINT") or os.environ.get("LM_STUDIO_URL", "")
+                _, key = llm_credential(DEFAULT_ENDPOINT, llm_endpoint)
+            if key:
+                headers["Authorization"] = f"Bearer {key}"
+            self._client = httpx.AsyncClient(timeout=DEFAULT_TIMEOUT, headers=headers, follow_redirects=False)
         return self._client
 
     async def process_job(self, job_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -121,6 +125,8 @@ class QwenWorker(BaseWorker):
         """
         # Get configuration
         endpoint = payload.get("endpoint", DEFAULT_ENDPOINT)
+        if provider_origin(endpoint) != provider_origin(DEFAULT_ENDPOINT):
+            raise ValueError("Set VLM_ENDPOINT on the installation to authorize this provider")
         model = payload.get("model", DEFAULT_MODEL)
         prompt = payload.get("prompt", DEFAULT_OCR_PROMPT)
         temperature = payload.get("temperature", 0.1)  # Low temp for OCR

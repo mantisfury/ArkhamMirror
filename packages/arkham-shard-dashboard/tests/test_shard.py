@@ -93,7 +93,11 @@ class TestServiceHealth:
         shard.frame.workers.get_queue_stats = AsyncMock(return_value={})
         shard.frame.events = MagicMock()
         shard.frame.config = MagicMock()
-        shard.frame.config.database_url = "postgresql://localhost:5432/arkham"
+        shard.frame.db.is_connected = AsyncMock(return_value=True)
+        shard.frame.db.list_schemas = AsyncMock(return_value=["public"])
+        shard.frame.db.reset_database = AsyncMock(return_value={"success": True})
+        shard.frame.db.vacuum_analyze = AsyncMock(return_value={"success": True})
+        shard.frame.config.database_url = "postgresql://user:example@localhost:5432/arkham?password=sample"
         return shard
 
     @pytest.mark.asyncio
@@ -163,6 +167,7 @@ class TestLLMConfiguration:
         shard.frame.llm.is_available = MagicMock(return_value=True)
         shard.frame.llm.shutdown = AsyncMock()
         shard.frame.llm.initialize = AsyncMock()
+        shard.frame.llm.get_model.return_value = "llama2"
         shard.frame.llm.chat = AsyncMock(return_value="OK")
         return shard
 
@@ -227,7 +232,11 @@ class TestDatabaseControls:
         shard.frame = MagicMock()
         shard.frame.db = MagicMock()
         shard.frame.config = MagicMock()
-        shard.frame.config.database_url = "postgresql://localhost:5432/arkham"
+        shard.frame.db.is_connected = AsyncMock(return_value=True)
+        shard.frame.db.list_schemas = AsyncMock(return_value=["public"])
+        shard.frame.db.reset_database = AsyncMock(return_value={"success": True})
+        shard.frame.db.vacuum_analyze = AsyncMock(return_value={"success": True})
+        shard.frame.config.database_url = "postgresql://user:example@localhost:5432/arkham?password=sample"
         return shard
 
     @pytest.mark.asyncio
@@ -236,7 +245,7 @@ class TestDatabaseControls:
         info = await initialized_shard.get_database_info()
 
         assert info["available"] is True
-        assert "..." in info["url"]  # URL should be truncated
+        assert info["url"] == "localhost:5432/arkham"
 
     @pytest.mark.asyncio
     async def test_get_database_info_no_db(self):
@@ -294,7 +303,7 @@ class TestWorkerControls:
         shard.frame.workers.get_queue_stats = AsyncMock(return_value=[
             {"queue": "embeddings", "pending": 10},
         ])
-        shard.frame.workers.scale = AsyncMock(return_value=True)
+        shard.frame.workers.scale = AsyncMock(return_value={"success": True, "pool": "embeddings", "target_count": 4})
         shard.frame.workers.start_worker = AsyncMock(return_value={"success": True})
         shard.frame.workers.stop_worker = AsyncMock(return_value={"success": True})
         return shard
@@ -332,7 +341,7 @@ class TestWorkerControls:
         result = await initialized_shard.scale_workers(queue="embeddings", count=4)
 
         assert result["success"] is True
-        assert result["queue"] == "embeddings"
+        assert result["pool"] == "embeddings"
         assert result["target_count"] == 4
 
     @pytest.mark.asyncio
