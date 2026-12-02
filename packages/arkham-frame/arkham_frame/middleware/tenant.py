@@ -43,8 +43,9 @@ class TenantContextMiddleware(BaseHTTPMiddleware):
         # request. Each call starts with its own state; the parent resumes with
         # its original tenant on success, error, or cancellation.
         user = getattr(request.state, "user", None)
+        selection = request.headers.get("X-Arkham-Project")
         token = _current_tenant_id.set(getattr(user, "tenant_id", None))
-        project = browser_project.set(request.headers.get("X-Arkham-Project"))
+        project = browser_project.set(selection)
         try:
             return await call_next(request)
         finally:
