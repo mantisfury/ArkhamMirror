@@ -1,7 +1,7 @@
 // Browser checks against the installed shell. Only synthetic files and a local
 // owner account are used. No questions are sent to a language model.
 const assert = require('node:assert/strict');
-const net = require('node:net');
+const dockerProxy = require('./docker_proxy.cjs');
 const { chromium } = require('playwright-core');
 
 async function verify(page, origin) {
@@ -122,6 +122,10 @@ async function verify(page, origin) {
   assert.match((await ocr.json()).text, /marigold/i);
   console.log('The browser found and repaired a legacy scan beyond the first page.');
 
+  // Both tabs use one address. Keep the shipped traffic limits active and
+  // start the search checks in a fresh, minute-aligned PostgreSQL window.
+  await new Promise(resolve => setTimeout(resolve, 62000 - (Date.now() % 60000)));
+
   await select(oldCase);
   await visit('/search', oldCase);
   const chatPicker = page.locator('.rag-chat-project-selector select');
@@ -171,15 +175,7 @@ async function verify(page, origin) {
 
 async function main() {
   // Forward loopback to the disposable app on Docker's internal network.
-  const address = process.argv[2];
-  assert.ok(net.isIPv4(address));
-  const server = net.createServer(client => {
-    const upstream = net.connect(8100, address);
-    client.on('error', () => upstream.destroy());
-    client.on('close', () => upstream.destroy());
-    upstream.on('error', () => client.destroy());
-    client.pipe(upstream).pipe(client);
-  });
+  const server = dockerProxy(process.argv[2]);
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
   try {
     const browser = await chromium.launch({ executablePath: process.env.CHROME_PATH, headless: true });
