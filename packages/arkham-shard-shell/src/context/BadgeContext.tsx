@@ -5,6 +5,7 @@
  */
 
 import { createContext, useContext, ReactNode } from 'react';
+import { useTeam } from '../pages/team/api';
 import { useBadges } from '../hooks/useBadges';
 import type { BadgeInfo, BadgeState } from '../types';
 
@@ -19,7 +20,8 @@ interface BadgeContextValue {
 const BadgeContext = createContext<BadgeContextValue | null>(null);
 
 export function BadgeProvider({ children }: { children: ReactNode }) {
-  const badgeState = useBadges();
+  const { status } = useTeam();
+  const badgeState = useBadges(status.owner && status.eligible);
 
   return (
     <BadgeContext.Provider value={badgeState}>

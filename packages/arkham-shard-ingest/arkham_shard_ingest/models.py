@@ -162,6 +162,7 @@ class IngestJob:
     max_retries: int = 3
     tenant_id: str | None = None
     project_id: str | None = None
+    team_submitter: str | None = None
 
     @property
     def can_retry(self) -> bool:

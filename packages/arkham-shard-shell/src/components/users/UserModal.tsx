@@ -1,3 +1,4 @@
+import { useTeam } from '../../pages/team/api';
 /**
  * UserModal - Create/Edit user modal
  *
@@ -43,6 +44,8 @@ interface UserModalProps {
 
 export function UserModal({ user, onClose, onSave }: UserModalProps) {
   const isEdit = !!user;
+  const { status } = useTeam();
+  const owner = !!user?.is_superuser;
 
   const [email, setEmail] = useState(user?.email || '');
   const [password, setPassword] = useState('');
@@ -83,8 +86,7 @@ export function UserModal({ user, onClose, onSave }: UserModalProps) {
       if (isEdit) {
         await onSave({
           display_name: displayName || undefined,
-          role,
-          is_active: isActive,
+          ...(owner ? {} : { role, is_active: isActive }),
         });
       } else {
         await onSave({
@@ -154,6 +156,8 @@ export function UserModal({ user, onClose, onSave }: UserModalProps) {
               <input
                 id="user-password"
                 type="password"
+                autoComplete="new-password"
+                minLength={12}
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
                 placeholder="Minimum 12 characters"
@@ -185,28 +189,29 @@ export function UserModal({ user, onClose, onSave }: UserModalProps) {
             <label htmlFor="user-role">Role</label>
             <select
               id="user-role"
+              disabled={owner}
               value={role}
-              disabled={user?.is_superuser}
               onChange={(e) => setRole(e.target.value as UserRole)}
             >
-              <option value="admin">Admin - Manage users and shared records</option>
-              <option value="analyst">Analyst - Read and write access</option>
-              <option value="viewer">Viewer - Read-only access</option>
+              <option value="viewer">Viewer</option>
+              <option value="analyst">Analyst</option>
+              <option value="admin">Admin</option>
             </select>
-            <div className="role-descriptions">
-              <div className={`role-desc ${role === 'admin' ? 'active' : ''}`}>
-                <Icon name="Shield" size={14} />
-                <span>Manage organization users and shared records</span>
+            {owner ? <p>Installation owner. The role and active status cannot be changed here.</p>
+              : status.enabled ? <div className="role-descriptions">
+                {role === 'admin' && <p role="alert">Admins have casework access to every active project and can manage assignments. Only the installation owner manages accounts and settings.</p>}
+                {role === 'analyst' && <p>Analysts can work in assigned projects and delegate read access to supervised viewers.</p>}
+                {role === 'viewer' && <p>Viewers can read only the projects delegated by their supervising analyst.</p>}
+                {user && (role !== user.role || (user.is_active && !isActive)) && (
+                  <p role="alert">Saving removes this account’s team assignments, supervision links and dependent delegations. This ends active sign-ins. You must grant access again if needed.</p>
+                )}
               </div>
-              <div className={`role-desc ${role === 'analyst' ? 'active' : ''}`}>
-                <Icon name="FileEdit" size={14} />
-                <span>Read and edit shared records</span>
-              </div>
-              <div className={`role-desc ${role === 'viewer' ? 'active' : ''}`}>
-                <Icon name="Eye" size={14} />
-                <span>Read shared records</span>
-              </div>
-            </div>
+              : <div className="role-descriptions">
+                <p>Shared access covers Templates, Letters, Reports and Packets.</p>
+                {role === 'admin' && <p>Admins can manage organization users and shared records. If you enable project teams, admins gain access to every active project.</p>}
+                {role === 'analyst' && <p>Analysts can read and write shared records.</p>}
+                {role === 'viewer' && <p>Viewers have read-only access to shared records.</p>}
+              </div>}
           </div>
 
           {/* Active Status - only for edit */}
@@ -220,7 +225,7 @@ export function UserModal({ user, onClose, onSave }: UserModalProps) {
                   <input
                     type="checkbox"
                     checked={isActive}
-                    disabled={user?.is_superuser}
+                    disabled={owner}
                     onChange={(e) => setIsActive(e.target.checked)}
                   />
                   <span className="toggle-slider"></span>

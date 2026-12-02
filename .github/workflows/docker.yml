@@ -119,6 +119,9 @@ jobs:
         run: |
           bash .github/tests/upgrade_casework.sh shattered:local shattered-postgres:local
 
+      - name: Exercise project teams in four independent browser sessions
+        run: bash .github/tests/upgrade_casework.sh shattered:local shattered-postgres:local team
+
       - name: Install Syft
         id: syft
         uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610

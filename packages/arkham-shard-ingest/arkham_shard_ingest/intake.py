@@ -274,7 +274,7 @@ class IntakeManager:
 
         # Move to permanent storage
         try:
-            permanent_path = self._get_storage_path(owner, job_id, file_info)
+            permanent_path = self._get_storage_path(owner, job_id, file_info.category, file_info.extension)
             permanent_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(temp_file, permanent_path)
         except BaseException:
@@ -467,14 +467,18 @@ class IntakeManager:
         """Determine initial worker route for file."""
         return self.file_classifier.get_route(file_info)
 
-    def _get_storage_path(self, owner: str, job_id: str, file_info: FileInfo) -> Path:
+    def team_text_path(self, owner: str, job_id: str) -> Path:
+        """Use the same organization layout and an app-selected text extension."""
+        return self._get_storage_path(
+            str(uuid.UUID(owner)), str(uuid.UUID(job_id)), FileCategory.DOCUMENT, ".txt",
+        )
+
+    def _get_storage_path(self, owner: str, job_id: str, category: FileCategory, ext: str) -> Path:
         """Place new copies under the owner. Existing jobs retain their saved paths."""
         date_str = datetime.utcnow().strftime("%Y/%m/%d")
-        category = file_info.category.value
-        ext = file_info.extension
 
         root = self.storage_path.parent.resolve() / self.storage_path.name
-        path = root / owner / date_str / category / f"{job_id}{ext}"
+        path = root / owner / date_str / category.value / f"{job_id}{ext}"
         if path.resolve() != path:
             raise ValidationError("Evidence directory is unavailable")
         return path

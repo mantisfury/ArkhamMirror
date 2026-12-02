@@ -43,7 +43,16 @@ async def create_db_and_tables():
         await conn.execute(text("CREATE SCHEMA IF NOT EXISTS arkham_auth"))
         await conn.run_sync(Base.metadata.create_all)
         await conn.execute(text("ALTER TABLE arkham_auth.users ALTER COLUMN role SET DEFAULT 'viewer'"))
+        await conn.execute(text("""
+            ALTER TABLE arkham_auth.installation
+            ADD COLUMN IF NOT EXISTS team_enabled BOOLEAN NOT NULL DEFAULT FALSE
+        """))
         await install_sessions(conn)
+        # The unpublished team pilot had a narrower trigger. Replace it only
+        # after the shared account/session trigger is in place. Keep grants.
+        await conn.execute(text("""
+            DROP TRIGGER IF EXISTS invalidate_team_sessions ON arkham_auth.users
+        """))
         # Existing installations retain their owner and never re-enter bootstrap.
         # An already-shared database cannot be treated as a single tenant later.
         await conn.execute(text("""

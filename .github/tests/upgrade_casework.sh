@@ -23,6 +23,7 @@ cleanup() {
     stop_worker "$id"
     docker network rm "$net" >/dev/null 2>&1 || true
     docker volume rm "$id-files" >/dev/null 2>&1 || true
+    docker volume rm "$id-restored" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -36,15 +37,15 @@ healthy() {
     return 1
 }
 start_app() {
-    local socket=()
+    local socket=() database=${2:-arkhamdb} files=${3:-$id-files}
     if [[ "$1" == "$candidate" ]]; then
         socket=(-v "$id-socket:/run/arkham-worker:ro")
     fi
     docker run -d "${socket[@]}" --name "$app" --network "$net" --health-interval=2s \
-        -e DATABASE_URL="postgresql://arkham:$db_password@database:5432/arkhamdb" \
+        -e DATABASE_URL="postgresql://arkham:$db_password@database:5432/$database" \
         -e AUTH_SECRET_KEY="$signing_secret" -e ARKHAM_SERVE_SHELL=true \
         -e ARKHAM_OFFLINE_MODE=true -e HF_HUB_OFFLINE=1 \
-        -v "$id-files:/app/data_silo" \
+        -v "$files:/app/data_silo" \
         -v "$PWD/.github/tests/casework_smoke.py:/qa/casework_smoke.py:ro" \
         -v "$PWD/.github/tests/upgrade_casework.py:/qa/upgrade_casework.py:ro" "$1" >/dev/null
     healthy "$app"
@@ -63,12 +64,28 @@ docker run -d --name "$pg" --network "$net" --network-alias database \
 start_worker "$id" "$candidate"
 healthy "$id-worker"
 healthy "$pg"
+if [[ ${3:-} == team ]]; then
+    start_app "$candidate"
+    export ARKHAM_TEST_PASSWORD="$ARKHAM_TEST_OWNER_PASSWORD"
+    ARKHAM_TEST_SETUP_TOKEN=$(docker exec "$app" python -m arkham_frame.auth.bootstrap)
+    export ARKHAM_TEST_SETUP_TOKEN
+    docker exec -i -e ARKHAM_TEST_SETUP_TOKEN -e ARKHAM_TEST_PASSWORD "$app" python - seed < .github/tests/team_smoke.py
+    unset ARKHAM_TEST_SETUP_TOKEN
+    ip=$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$app")
+    node .github/tests/browser/team.cjs "$ip"
+    docker restart "$app" >/dev/null
+    healthy "$app"
+    docker exec -i -e ARKHAM_TEST_PASSWORD "$app" python - verify < .github/tests/team_smoke.py
+    exit 0
+fi
 start_app "$previous"
 ARKHAM_TEST_SETUP_TOKEN=$(docker exec "$app" python -m arkham_frame.auth.bootstrap)
 export ARKHAM_TEST_SETUP_TOKEN
 UPGRADE_STATE=$(phase seed)
 export UPGRADE_STATE
 unset ARKHAM_TEST_SETUP_TOKEN
+export ARKHAM_TEST_PASSWORD="$ARKHAM_TEST_OWNER_PASSWORD"
+docker exec -i -e ARKHAM_TEST_PASSWORD "$app" python - legacy < .github/tests/team_smoke.py
 docker stop "$app" >/dev/null
 docker rm -v "$app" >/dev/null
 
@@ -93,3 +110,23 @@ node .github/tests/browser/upgrade_casework.cjs "$ip"
 docker restart "$app" >/dev/null
 healthy "$app"
 phase restart
+docker exec -i -e ARKHAM_TEST_PASSWORD -e UPGRADE_STATE "$app" python - upgrade < .github/tests/team_smoke.py
+
+# Rehearse restoration of activated team rules from matching snapshots.
+# No earlier installation is modified. Use a fresh database and file volume.
+docker stop "$app" >/dev/null
+docker rm -v "$app" >/dev/null
+docker exec "$pg" createdb -U arkham restored
+docker exec "$pg" pg_dump -U arkham -Fc arkhamdb | \
+    docker exec -i "$pg" pg_restore -U arkham -d restored --exit-on-error
+docker volume create "$id-restored" >/dev/null
+docker run --rm --network none -v "$id-files:/files:ro" --entrypoint tar \
+    "$candidate" -C /files -cf - . | \
+    docker run --rm -i --network none -v "$id-restored:/app/data_silo" \
+        --entrypoint tar "$candidate" -C /app/data_silo -xf -
+signing_secret=$(random_secret)
+start_app "$candidate" restored "$id-restored"
+docker exec -i -e ARKHAM_TEST_PASSWORD -e UPGRADE_STATE "$app" python - restore < .github/tests/team_smoke.py
+docker exec -e PYTHONPATH=/qa -e UPGRADE_STATE "$app" python -c \
+    'import asyncio, json, os, upgrade_casework; asyncio.run(upgrade_casework.verify_originals(json.loads(os.environ["UPGRADE_STATE"])))'
+echo "Both original case files verified after team restore."

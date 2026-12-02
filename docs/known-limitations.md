@@ -6,6 +6,8 @@ Sign in again after upgrading. Existing passwords continue to work. New and chan
 
 ## Existing accounts and case files
 
+The table describes the default with project teams off. The owner of an eligible installation can permanently opt in to [project teams](project-teams.md). That pilot replaces the other accounts' organization-wide features with a limited project workspace and read-only viewers. Review all administrators and back up before enabling.
+
 | Installation or account | Access after upgrading |
 | --- | --- |
 | Installation owner, original single-organization database | All 26 shipped shards, including legacy investigation and installation maintenance. |
@@ -76,7 +78,7 @@ The Poppler builder downloads [pinned upstream test files](https://gitlab.freede
 
 One OpenPGP sample returned an empty signer name with both Debian's standard library and the local build. Debian's package recipe normally ignores upstream test failures. This build requires the other suites to pass. It accepts that one failure only if the same-version Debian library produces the same test results. The check leaves the sample and signature validation unchanged. An empty signer field is inconclusive. Verify signatures independently before relying on them as evidence.
 
-Keep the default offline mode, use trusted OCR models, and back up both the database and the file volume. The separate worker reduces the consequences of parser failures. Imported files can still interrupt processing. These checks cover specific advisories and ordinary workflows. Remote and team use remain unsupported.
+Keep the default offline mode, use trusted OCR models, and back up both the database and the file volume. The separate worker reduces the consequences of parser failures. Imported files can still interrupt processing. These checks cover specific advisories and ordinary workflows. Remote access and shared production hosting remain unsupported. The optional project teams workspace is a local pilot.
 
 ## Prior candidate checks
 

@@ -22,6 +22,7 @@ class Installation(Base):
 
     id = Column(Integer, primary_key=True, autoincrement=False)
     claimed = Column(Boolean, nullable=False)
+    team_enabled = Column(Boolean, nullable=False, server_default="false")
     token_digest = Column(String(64), nullable=True)
     # Intentionally keep the original ID even if the tenant is removed.
     legacy_tenant_id = Column(UUID(as_uuid=True), nullable=True)

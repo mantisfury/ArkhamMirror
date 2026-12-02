@@ -28,6 +28,10 @@ Search excludes vectors that cannot be tied to the current organization's docume
 
 The Dashboard queue remains shared internally. Only the installation owner can view job data and cancel work on a supported single-organization installation. These restrictions do not establish separate queues for team members.
 
+## Optional local project teams
+
+Upgrading does not activate sharing. The [team pilot](project-teams.md) has separate server-side grants for each project. The team suites, `team_smoke.py` and `browser/team.cjs` exercise activation, permitted and refused operations, password changes, idle lock, revocation, restart and backup restoration. The legacy queue and original file tools remain owner-only. No team test certifies access from another computer.
+
 ## Interpreting the results
 
 Package tests live under `packages/*/tests`. The Docker checks live under `.github/tests`. Backend unit tests also exercise decoders directly. Installed workflow checks require the real worker and verify that operations fail when it is missing. GitHub tests an upgrade from 2.2.0 and a separate backup restore using synthetic data. Consult the release check for the specific revision.

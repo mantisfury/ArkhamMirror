@@ -21,6 +21,8 @@ The operator, host, Docker daemon and locally installed software must be trusted
 
 [Known limitations](docs/known-limitations.md) describe the four shared features available to existing accounts and the restrictions on older databases. Selecting a project in the owner workspace changes the view and upload destination. It does not create access controls between projects.
 
+The optional [project teams pilot](docs/project-teams.md) is off by default. Only the installation owner can permanently enable it by confirming the change with their password. On activation, other accounts must sign in again. The server limits them to personal account functions and team casework. Administrators see every active project, analysts need an explicit assignment, and viewers have read-only access to projects delegated by their supervisor. Team access never enables a network listener. Host administrators and people with access to the database, files or backups are outside these account controls.
+
 Each fresh installation should generate unique secrets with `python scripts/configure_local.py`. Do not replace the database password in an existing installation without rotating it in PostgreSQL. Browser sign-ins use signed tokens and a server-side session record. Keep the signing key private. Save work before the 15-minute inactivity lock or the default one-hour expiry. The browser may show a warning before expiry.
 
 Requests share limits by client address. Activity through the relay may count against the same limit. API responses use cache restrictions. Browser responses restrict connections and scripts to the local origin and prevent framing. See the [network guide](docs/local-network.md) for checks on a running installation.

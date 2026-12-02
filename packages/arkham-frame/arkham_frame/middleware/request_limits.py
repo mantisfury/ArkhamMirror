@@ -32,7 +32,7 @@ class RequestLimitsMiddleware:
             return await JSONResponse({"detail": "Request body too large"}, 413)(scope, receive, send)
         if (path, scope["method"]) in {
             ("/api/auth/jwt/login", "POST"), ("/api/auth/setup", "POST"),
-            ("/api/auth/users/me", "PATCH"),  # confirms the current password
+            ("/api/auth/users/me", "PATCH"), ("/api/team/enable", "POST"),
         }:
             bucket, limit = "authentication", AUTH_LIMIT
         elif headers.get("content-type", "").lower().startswith("multipart/"):

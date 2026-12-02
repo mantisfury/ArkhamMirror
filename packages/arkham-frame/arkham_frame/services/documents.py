@@ -770,7 +770,9 @@ class DocumentService:
         params = {"id": doc_id, "owner": str(owner)}
         async with self._index_locks.setdefault(doc_id, asyncio.Lock()):
             row = await self.db.fetch_one(
-                """SELECT metadata->>'ingest_job_id' AS job_id FROM arkham_frame.documents
+                """SELECT metadata->>'ingest_job_id' AS job_id,
+                          metadata->>'team_submitter' AS team_submitter
+                   FROM arkham_frame.documents
                    WHERE id = :id AND tenant_id = :owner""",
                 params,
             )
@@ -795,7 +797,10 @@ class DocumentService:
                 if not parser:
                     message = "Search indexing failed. Enable the Parse shard and retry indexing in Documents."
                     raise DocumentError(message)
-                result = await parser.parse_document(doc_id)
+                if row.get("team_submitter"):
+                    result = await parser.index_local_text(doc_id)
+                else:
+                    result = await parser.parse_document(doc_id)
                 count = result.get("chunks_saved", 0)
                 if count < 1 or count != result.get("total_chunks"):
                     raise DocumentError("Parser did not save all chunks")

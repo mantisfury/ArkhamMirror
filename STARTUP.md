@@ -17,6 +17,8 @@ Open [ArkhamMirror](http://127.0.0.1:8100) on that computer. Enter the one-time 
 
 ## Upgrading existing Docker installations
 
+Upgrading leaves [project teams](docs/project-teams.md) off unless already enabled. Read the access changes and backup requirements before activating that pilot.
+
 Review the access changes before scheduling an upgrade, especially if multiple people use the installation. [Known limitations for existing accounts and case files](docs/known-limitations.md#existing-accounts-and-case-files)
 
 Disable external tunnels, proxies and forwarding before upgrading. Review [local network changes](docs/local-network.md). The launcher expects the standard named volumes and Compose project. If you customized the names or paths, verify them before startup and never start a second copy against the same data.

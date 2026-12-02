@@ -363,7 +363,9 @@ Open [ArkhamMirror](http://127.0.0.1:8100) on that computer. Enter the one-time 
 
 ## Authentication & Security
 
-This revision supports one investigator on one trusted computer. The installation owner has the full workspace in the original single organization. Existing additional accounts retain only their [limited organization features](docs/known-limitations.md#existing-accounts-and-case-files). Project selection in a tab is a view preference. It does not restrict account access.
+The supported default is one investigator on one trusted computer. The installation owner has the full workspace in the original single organization. Existing additional accounts retain only their [limited organization features](docs/known-limitations.md#existing-accounts-and-case-files). Project selection in a tab is a view preference. It does not restrict account access.
+
+An optional [project teams pilot](docs/project-teams.md) adds case assignments for analysts and read-only access for supervised viewers on that same computer. Upgrade leaves it off. Enabling it permanently replaces the limited organization features for other accounts. All administrators gain access to every active project. Review the accounts and test a backup first. Remote and shared production hosting remain unsupported.
 
 After upgrading, sign in again. The app locks after 15 minutes of inactivity and sessions expire after one hour by default. Save edits before leaving the computer. [Security and reporting](SECURITY.md)
 

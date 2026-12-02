@@ -2,7 +2,7 @@ import { useState, type FormEvent } from 'react';
 import { authenticatedFetch } from '../../utils/api';
 import { activeToken, endSession } from '../../utils/session';
 
-export function ChangePassword() {
+export function ChangePassword({ onCancel }: { onCancel?: () => void }) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -55,6 +55,7 @@ export function ChangePassword() {
       </label>
       {error && <p role="alert">{error}</p>}
       <button type="submit" disabled={busy}>Save password and sign out</button>
+      {onCancel && <button type="button" disabled={busy} onClick={onCancel}>Cancel</button>}
     </form>
   );
 }
