@@ -112,6 +112,17 @@ def verify(client, phase):
         assert cur.fetchone() == (None, state["storage_id"])
         cur.execute("SELECT COUNT(*) FROM public.arkham_letters WHERE title=%s", ("Candidate upgrade",))
         assert cur.fetchone() == (0,)
+        # Retained indexes depend on the database's original text ordering.
+        cur.execute("""
+            SELECT datcollversion IS NOT DISTINCT FROM pg_database_collation_actual_version(oid)
+            FROM pg_database WHERE datname = current_database()
+        """)
+        assert cur.fetchone() == (True,), "Database collation changed during upgrade"
+        # PostgreSQL's own PGP support must work without the gpg executable.
+        cur.execute("CREATE EXTENSION IF NOT EXISTS pgcrypto")
+        cur.execute("SELECT pgp_sym_decrypt(pgp_sym_encrypt('fixture', 'test'), 'test')")
+        assert cur.fetchone() == ("fixture",)
+        db.rollback()  # Do not leave a new extension installed by the check.
     created = request(client, "POST", "letters/", 201, json={**LETTER, "title": "Candidate " + phase}).json()
     assert request(client, "GET", "letters/" + created["id"]).json()["title"] == "Candidate " + phase
     asyncio.run(verify_files(state, phase))
