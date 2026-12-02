@@ -1,5 +1,6 @@
 """Embed Shard API endpoints."""
 
+import json
 import logging
 import uuid
 import time
@@ -7,6 +8,9 @@ from typing import Annotated
 
 from fastapi import APIRouter, HTTPException, Query
 from pydantic import BaseModel
+
+from arkham_frame.middleware.tenant import get_current_tenant_id
+from arkham_frame.services.vectors import DOCUMENT_VECTORS_CTE
 
 from .models import (
     EmbedRequest,
@@ -234,9 +238,11 @@ async def embed_document(doc_id: str, request: DocumentEmbedRequestBody | None =
         # Fetch chunks for this document from the database
         chunks = await _db_service.fetch_all(
             """SELECT id, text, chunk_index FROM arkham_frame.chunks
-               WHERE document_id = :doc_id
+               WHERE document_id = :doc_id AND EXISTS (
+                    SELECT FROM arkham_frame.documents WHERE id=:doc_id AND tenant_id=:owner
+               )
                ORDER BY chunk_index""",
-            {"doc_id": doc_id}
+            {"doc_id": doc_id, "owner": get_current_tenant_id()}
         )
 
         if not chunks:
@@ -289,148 +295,69 @@ async def embed_document(doc_id: str, request: DocumentEmbedRequestBody | None =
         )
 
 
+def _index_scope(doc_id=None):
+    if not _db_service or not _frame:
+        raise HTTPException(status_code=503, detail="Embedding service unavailable")
+    tenant = get_current_tenant_id()
+    if not tenant:
+        raise HTTPException(status_code=403, detail="Organization required")
+    where = "tenant_id = :tenant"
+    params = {"tenant": tenant}
+    if doc_id is not None:
+        params["doc"] = doc_id
+        where += " AND id = :doc"
+    elif _frame.active_project_id:
+        params["project"] = _frame.active_project_id
+        where += " AND project_id = :project"
+    return f"""
+        WITH docs AS (SELECT * FROM arkham_frame.documents WHERE {where}),
+        selected AS (
+            SELECT c.id, c.document_id, d.project_id FROM arkham_frame.chunks c
+            JOIN docs d ON d.id=c.document_id
+        ), {DOCUMENT_VECTORS_CTE}
+    """, params
+
+
 @router.get("/document/{doc_id}")
 async def get_document_embeddings(doc_id: str):
-    """
-    Get existing embeddings for a document from the vector store.
-
-    Returns all stored embeddings for the document's chunks.
-    Uses project-scoped collection if active project is set.
-    """
-    if not _vector_store:
-        raise HTTPException(status_code=503, detail="Vector store not initialized")
-
-    try:
-        # Get collection name with project scope
-        collection_name = get_collection_name("documents")
-
-        # Search for embeddings with this doc_id in metadata
-        # This assumes embeddings are stored with doc_id in the payload
-        results = await _vector_store.search(
-            collection_name=collection_name,
-            query_vector=None,  # No query vector, just filter
-            limit=1000,  # Large limit to get all chunks
-            filters={"doc_id": doc_id}
-        )
-
-        return {
-            "doc_id": doc_id,
-            "collection": collection_name,
-            "embeddings": results,
-            "count": len(results),
-        }
-
-    except Exception as e:
-        logger.error(f"Failed to get document embeddings: {e}", exc_info=True)
-        raise HTTPException(
-            status_code=500,
-            detail=f"Failed to get embeddings: {str(e)}"
-        )
+    """Fetch current vector metadata for this document's chunks."""
+    cte, params = _index_scope(doc_id)
+    rows = await _db_service.fetch_all(cte + """
+        SELECT vector_id AS id, collection, payload FROM indexed ORDER BY id
+    """, params)
+    return {
+        "doc_id": doc_id, "collection": rows[0]["collection"] if rows else "arkham_documents",
+        "embeddings": rows, "count": len(rows),
+    }
 
 
 @router.get("/documents/available")
 async def get_documents_for_embedding(
-    limit: int = Query(default=100, le=500),
+    limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
-    only_unembedded: bool = Query(default=False, description="Only show documents without embeddings"),
+    only_unembedded: bool = Query(default=False),
 ):
-    """
-    Get list of documents available for embedding.
-
-    Returns documents with their embedding status (whether they have vectors or not).
-    """
-    if not _frame:
-        raise HTTPException(status_code=503, detail="Frame not initialized")
-
-    if not _frame.documents:
-        raise HTTPException(status_code=503, detail="Document service unavailable")
-
-    try:
-        # Get documents from documents service
-        docs, total = await _frame.documents.list_documents(
-            limit=limit,
-            offset=offset,
-        )
-
-        # Get collection name for embeddings
-        collection_name = get_collection_name("documents")
-
-        # Build a dict of doc_id -> embedding count using SQL
-        embedding_counts = {}
-        chunk_counts = {}
-
-        if _db_service:
-            try:
-                # Get embedding counts per document from pgvector
-                # Embeddings store document_id in the payload JSONB
-                embed_results = await _db_service.fetch_all(
-                    """SELECT payload->>'document_id' as doc_id, COUNT(*) as count
-                       FROM arkham_vectors.embeddings
-                       WHERE collection = :collection
-                         AND payload->>'document_id' IS NOT NULL
-                       GROUP BY payload->>'document_id'""",
-                    {"collection": collection_name}
-                )
-                for row in embed_results:
-                    if row.get("doc_id"):
-                        embedding_counts[row["doc_id"]] = row.get("count", 0)
-            except Exception as e:
-                logger.debug(f"Could not get embedding counts: {e}")
-
-            try:
-                # Get chunk counts per document
-                chunk_results = await _db_service.fetch_all(
-                    """SELECT document_id, COUNT(*) as count
-                       FROM arkham_frame.chunks
-                       GROUP BY document_id"""
-                )
-                for row in chunk_results:
-                    if row.get("document_id"):
-                        chunk_counts[row["document_id"]] = row.get("count", 0)
-            except Exception as e:
-                logger.debug(f"Could not get chunk counts: {e}")
-
-        result_docs = []
-        for doc in docs:
-            doc_dict = doc if isinstance(doc, dict) else doc.__dict__ if hasattr(doc, '__dict__') else {}
-
-            # Try to get the document ID
-            doc_id = doc_dict.get('id') or doc_dict.get('document_id') or (doc.id if hasattr(doc, 'id') else None)
-
-            if not doc_id:
-                continue
-
-            # Look up counts from pre-fetched data
-            embedding_count = embedding_counts.get(doc_id, 0)
-            chunk_count = chunk_counts.get(doc_id, 0)
-
-            # Filter if only_unembedded is requested
-            if only_unembedded and embedding_count > 0:
-                continue
-
-            result_docs.append({
-                "id": doc_id,
-                "title": doc_dict.get('title') or doc_dict.get('original_name') or doc_dict.get('filename') or 'Untitled',
-                "filename": doc_dict.get('filename') or doc_dict.get('original_name'),
-                "mime_type": doc_dict.get('mime_type'),
-                "file_size": doc_dict.get('file_size'),
-                "created_at": str(doc_dict.get('created_at', '')),
-                "status": doc_dict.get('status', 'unknown'),
-                "chunk_count": chunk_count,
-                "embedding_count": embedding_count,
-                "has_embeddings": embedding_count > 0,
-            })
-
-        return {
-            "documents": result_docs,
-            "total": total if not only_unembedded else len(result_docs),
-            "limit": limit,
-            "offset": offset,
-        }
-
-    except Exception as e:
-        logger.error(f"Failed to get documents for embedding: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to get documents: {str(e)}")
+    """Count live chunks before filtering and paging. Include partial indexes."""
+    cte, params = _index_scope()
+    condition = "WHERE chunk_count > embedding_count" if only_unembedded else ""
+    rows = await _db_service.fetch_all(cte + f"""
+        , counts AS (
+            SELECT s.document_id, count(*) AS chunks, count(i.id) AS embedded
+            FROM selected s LEFT JOIN indexed i USING (id) GROUP BY s.document_id
+        ), available AS (
+            SELECT d.id, coalesce(nullif(d.metadata->>'title',''),d.filename) AS title,
+                d.filename, d.mime_type, d.file_size, d.created_at, d.status,
+                coalesce(c.chunks,0) AS chunk_count, coalesce(c.embedded,0) AS embedding_count,
+                coalesce(c.embedded,0)>0 AS has_embeddings
+            FROM docs d LEFT JOIN counts c ON d.id=c.document_id
+        ), hits AS (SELECT * FROM available {condition})
+        SELECT n.total, page.* FROM (SELECT count(*) AS total FROM hits) n
+        LEFT JOIN (SELECT * FROM hits ORDER BY created_at DESC,id LIMIT :lim OFFSET :off)
+            page ON true
+        ORDER BY page.created_at DESC,page.id
+    """, {**params, "lim": limit, "off": offset})
+    docs = [{k: v for k, v in row.items() if k != "total"} for row in rows if row["id"]]
+    return {"documents": docs, "total": rows[0]["total"], "limit": limit, "offset": offset}
 
 
 @router.post("/documents/batch")
@@ -461,9 +388,11 @@ async def embed_documents_batch(request: BatchDocumentEmbedRequestBody):
             # Fetch chunks for this document
             chunks = await _db_service.fetch_all(
                 """SELECT id, text, chunk_index FROM arkham_frame.chunks
-                   WHERE document_id = :doc_id
+                   WHERE document_id = :doc_id AND EXISTS (
+                    SELECT FROM arkham_frame.documents WHERE id=:doc_id AND tenant_id=:owner
+               )
                    ORDER BY chunk_index""",
-                {"doc_id": doc_id}
+                {"doc_id": doc_id, "owner": get_current_tenant_id()}
             )
 
             if not chunks:
@@ -594,14 +523,31 @@ async def find_nearest(request: NearestRequestBody):
         # Get collection name with project scope
         collection_name = get_collection_name(request.collection)
 
-        # Search for nearest neighbors
-        results = await _vector_store.search(
-            collection_name=collection_name,
-            query_vector=query_vector,
-            limit=request.limit,
-            score_threshold=request.min_similarity,
-            filters=request.filters,
-        )
+        if request.collection == "documents":
+            cte, params = _index_scope()
+            params.update(vector=str(query_vector), filters=json.dumps(request.filters or {}),
+                          threshold=request.min_similarity or 0, limit=request.limit)
+            results = await _db_service.fetch_all(cte + """
+                , scored AS (
+                    SELECT vector_id AS id, payload,
+                           1 - (embedding <=> CAST(:vector AS vector)) AS score
+                    FROM indexed
+                    WHERE payload @> CAST(:filters AS jsonb)
+                      AND vector_dims(embedding)=vector_dims(CAST(:vector AS vector))
+                      AND vector_norm(embedding)>0 AND vector_norm(CAST(:vector AS vector))>0
+                )
+                SELECT * FROM scored WHERE score >= :threshold
+                ORDER BY score DESC,id LIMIT :limit
+            """, params)
+        else:
+            tenant = get_current_tenant_id()
+            if tenant is None:
+                raise HTTPException(status_code=403, detail="Organization required")
+            results = await _vector_store.search(
+                collection_name=collection_name, query_vector=query_vector,
+                limit=request.limit, score_threshold=request.min_similarity,
+                filters={**(request.filters or {}), "tenant_id": str(tenant)},
+            )
 
         return NearestResult(
             neighbors=results,
@@ -722,34 +668,15 @@ async def get_cache_stats():
         if _embedding_manager:
             cache_info = _embedding_manager.get_cache_info()
 
-        # Get actual embedding stats from database
-        total_embeddings = 0
-        total_documents = 0
-        total_chunks = 0
-
-        if _db_service:
-            try:
-                # Count total embeddings in vector store
-                embed_count = await _db_service.fetch_one(
-                    "SELECT COUNT(*) as count FROM arkham_vectors.embeddings"
-                )
-                total_embeddings = embed_count.get("count", 0) if embed_count else 0
-
-                # Count unique documents with embeddings
-                doc_count = await _db_service.fetch_one(
-                    """SELECT COUNT(DISTINCT payload->>'document_id') as count
-                       FROM arkham_vectors.embeddings
-                       WHERE payload->>'document_id' IS NOT NULL"""
-                )
-                total_documents = doc_count.get("count", 0) if doc_count else 0
-
-                # Count total chunks in system
-                chunk_count = await _db_service.fetch_one(
-                    "SELECT COUNT(*) as count FROM arkham_frame.chunks"
-                )
-                total_chunks = chunk_count.get("count", 0) if chunk_count else 0
-            except Exception as db_err:
-                logger.debug(f"Could not get embedding counts from DB: {db_err}")
+        cte, params = _index_scope()
+        stats = await _db_service.fetch_one(cte + """
+            SELECT count(*) AS embeddings, count(DISTINCT document_id) AS documents,
+                   (SELECT count(*) FROM selected) AS chunks
+            FROM indexed
+        """, params)
+        total_embeddings = stats["embeddings"]
+        total_documents = stats["documents"]
+        total_chunks = stats["chunks"]
 
         # Calculate coverage rate (embeddings vs chunks)
         coverage_rate = total_embeddings / total_chunks if total_chunks > 0 else 0.0

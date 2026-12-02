@@ -61,8 +61,8 @@ class TestShardInitialization:
     def mock_event_bus(self):
         """Create mock event bus."""
         mock = MagicMock()
-        mock.subscribe = MagicMock()
-        mock.unsubscribe = MagicMock()
+        mock.subscribe = AsyncMock()
+        mock.unsubscribe = AsyncMock()
         return mock
 
     @pytest.mark.asyncio
@@ -136,9 +136,10 @@ class TestShardInitialization:
         shard = ParseShard()
         await shard.initialize(mock_frame)
 
-        assert mock_event_bus.subscribe.call_count == 2
+        assert mock_event_bus.subscribe.await_count == 3
         event_names = [call[0][0] for call in mock_event_bus.subscribe.call_args_list]
         assert "ingest.job.completed" in event_names
+        assert "ocr.document.completed" in event_names
         assert "worker.job.completed" in event_names
 
     @pytest.mark.asyncio
@@ -171,9 +172,9 @@ class TestShardShutdown:
         mock_worker_service = MagicMock()
         mock_worker_service.register_worker = MagicMock()
         mock_worker_service.unregister_worker = MagicMock()
-        mock_event_bus = MagicMock()
-        mock_event_bus.subscribe = MagicMock()
-        mock_event_bus.unsubscribe = MagicMock()
+        mock_event_bus = MagicMock(subscribe=AsyncMock(), unsubscribe=AsyncMock())
+        mock_event_bus.subscribe = AsyncMock()
+        mock_event_bus.unsubscribe = AsyncMock()
 
         mock_frame.get_service.side_effect = lambda name: {
             "workers": mock_worker_service,
@@ -191,7 +192,7 @@ class TestShardShutdown:
     async def test_shutdown_unsubscribes_events(self, mock_frame):
         """Test that shutdown unsubscribes from events."""
         mock_worker_service = MagicMock()
-        mock_event_bus = MagicMock()
+        mock_event_bus = MagicMock(subscribe=AsyncMock(), unsubscribe=AsyncMock())
 
         mock_frame.get_service.side_effect = lambda name: {
             "workers": mock_worker_service,
@@ -203,7 +204,7 @@ class TestShardShutdown:
         await shard.initialize(mock_frame)
         await shard.shutdown()
 
-        assert mock_event_bus.unsubscribe.call_count == 2
+        assert mock_event_bus.unsubscribe.await_count == 3
 
     @pytest.mark.asyncio
     async def test_shutdown_clears_components(self, mock_frame):
@@ -247,85 +248,29 @@ class TestEventHandlers:
         return shard
 
     @pytest.mark.asyncio
-    async def test_on_document_ingested_dispatches_job(self, initialized_shard):
-        """Test that document ingestion triggers parse job."""
-        mock_worker_service = MagicMock()
-        mock_worker_service.enqueue = AsyncMock()
-        initialized_shard._frame.get_service.return_value = mock_worker_service
-
-        event = {
-            "job_id": "ingest-job-123",
-            "result": {
-                "document_id": "doc-456",
-            },
-        }
-
+    @pytest.mark.parametrize("event", [
+        {"payload": {"document_id": "doc-456"}},
+        {"result": {"document_id": "doc-456"}},
+    ])
+    async def test_on_document_ingested(self, initialized_shard, event):
+        initialized_shard.parse_document = AsyncMock()
         await initialized_shard._on_document_ingested(event)
-
-        mock_worker_service.enqueue.assert_called_once()
-        call_args = mock_worker_service.enqueue.call_args
-        assert call_args[1]["pool"] == "cpu-ner"
-        assert call_args[1]["payload"]["document_id"] == "doc-456"
-        assert call_args[1]["payload"]["job_type"] == "parse_document"
+        initialized_shard.parse_document.assert_awaited_once_with("doc-456")
 
     @pytest.mark.asyncio
     async def test_on_document_ingested_no_doc_id(self, initialized_shard):
-        """Test handling ingestion event with no document ID."""
-        mock_worker_service = MagicMock()
-        mock_worker_service.enqueue = AsyncMock()
-        initialized_shard._frame.get_service.return_value = mock_worker_service
-
-        event = {
-            "job_id": "ingest-job-123",
-            "result": {},
-        }
-
-        await initialized_shard._on_document_ingested(event)
-
-        mock_worker_service.enqueue.assert_not_called()
+        initialized_shard.parse_document = AsyncMock()
+        await initialized_shard._on_document_ingested({"result": {}})
+        initialized_shard.parse_document.assert_not_called()
 
     @pytest.mark.asyncio
-    async def test_on_worker_completed_emits_event(self, initialized_shard):
-        """Test that worker completion emits parse.document.completed."""
-        mock_event_bus = MagicMock()
-        mock_event_bus.emit = AsyncMock()
-        initialized_shard._frame.get_service.return_value = mock_event_bus
-
-        event = {
-            "job_type": "parse_document",
-            "result": {
-                "document_id": "doc-123",
-                "total_entities": 10,
-                "total_chunks": 5,
-            },
-        }
-
-        await initialized_shard._on_worker_completed(event)
-
-        mock_event_bus.emit.assert_called_once()
-        call_args = mock_event_bus.emit.call_args
-        assert call_args[0][0] == "parse.document.completed"
-        assert call_args[0][1]["document_id"] == "doc-123"
-        assert call_args[0][1]["entities"] == 10
-        assert call_args[0][1]["chunks"] == 5
-
-    @pytest.mark.asyncio
-    async def test_on_worker_completed_ignores_other_jobs(self, initialized_shard):
-        """Test that non-parse job completions are ignored."""
-        mock_event_bus = MagicMock()
-        mock_event_bus.emit = AsyncMock()
-        initialized_shard._frame.get_service.return_value = mock_event_bus
-
-        event = {
-            "job_type": "other_job",
-            "result": {
-                "document_id": "doc-123",
-            },
-        }
-
-        await initialized_shard._on_worker_completed(event)
-
-        mock_event_bus.emit.assert_not_called()
+    @pytest.mark.parametrize("job_type, calls", [("parse_document", 1), ("other_job", 0)])
+    async def test_worker_completion(self, initialized_shard, job_type, calls):
+        initialized_shard.parse_document = AsyncMock()
+        await initialized_shard._on_worker_completed({
+            "job_type": job_type, "result": {"document_id": "doc-123"},
+        })
+        assert initialized_shard.parse_document.await_count == calls
 
 
 class TestPublicAPI:
@@ -405,13 +350,21 @@ class TestPublicAPI:
     @pytest.mark.asyncio
     async def test_parse_document_with_doc_service(self, initialized_shard):
         """Test parse_document with document service available."""
-        mock_doc_service = MagicMock()
-        initialized_shard._frame.get_service.return_value = mock_doc_service
-
-        result = await initialized_shard.parse_document("doc-123")
-
-        # Currently returns mock result
-        assert "entities" in result
+        from types import SimpleNamespace
+        from uuid import uuid4
+        from arkham_frame.middleware.tenant import get_current_tenant_id
+        previous = get_current_tenant_id()
+        owner = previous or uuid4()
+        db = MagicMock(fetch_one=AsyncMock(return_value={"tenant_id": owner}))
+        docs = MagicMock(get_document_pages=AsyncMock(return_value=[
+            SimpleNamespace(text="John", page_number=2)]))
+        initialized_shard._frame.get_service.side_effect = {
+            "database": db, "documents": docs
+        }.get
+        result = await initialized_shard.parse_document("doc-123", save_chunks=False)
+        assert result["entities"][0]["page_number"] == 2
+        docs.replace_document_chunks.assert_not_called()
+        assert get_current_tenant_id() == previous
 
 
 class TestExtractorIntegration:

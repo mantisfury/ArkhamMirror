@@ -33,6 +33,26 @@ class FilterBuilder:
                 end=datetime.fromisoformat(dr["end"]) if dr.get("end") else None,
             )
 
+        elif data.get("date_from") or data.get("date_to"):
+            # HTML date controls send calendar days. Include the whole end day.
+            start = data.get("date_from")
+            end = data.get("date_to")
+            filters.date_range = DateRangeFilter(
+                start=datetime.fromisoformat(start) if start else None,
+                end=datetime.fromisoformat(end + "T23:59:59.999999") if end else None,
+            )
+
+        for name in ("entity_ids", "entity_types", "project_ids", "file_types", "tags"):
+            values = data.get(name)
+            if values is not None and (not isinstance(values, list) or
+                                       not all(isinstance(value, str) for value in values)):
+                raise ValueError(f"{name} must be a list of strings")
+        filters.entity_types = data.get("entity_types") or []
+        if data.get("project_id"):
+            if not isinstance(data["project_id"], str):
+                raise ValueError("Invalid project")
+            filters.project_ids = [data["project_id"]]
+
         # Entity IDs
         if "entity_ids" in data and data["entity_ids"]:
             filters.entity_ids = data["entity_ids"]
@@ -82,7 +102,7 @@ class FilterBuilder:
 class FilterOptimizer:
     """Optimize filter application for performance."""
 
-    def __init__(self, database_service):
+    def __init__(self, database_service, frame=None):
         """
         Initialize filter optimizer.
 
@@ -90,6 +110,7 @@ class FilterOptimizer:
             database_service: Database service for statistics
         """
         self.db = database_service
+        self.frame = frame
 
     async def get_available_filters(self, query: str | None = None) -> dict[str, Any]:
         """
@@ -102,6 +123,8 @@ class FilterOptimizer:
             Dictionary of available filter values with counts
         """
         from datetime import timedelta
+        from .engines.ranking import document_scope
+        where, params = document_scope(None, self.frame.active_project_id if self.frame else None)
 
         result = {
             "file_types": [],
@@ -120,14 +143,14 @@ class FilterOptimizer:
         try:
             # Get file type aggregations
             file_type_rows = await self.db.fetch_all(
-                """
+                f"""
                 SELECT mime_type as type, COUNT(*) as count
-                FROM arkham_frame.documents
-                WHERE mime_type IS NOT NULL
+                FROM arkham_frame.documents d
+                WHERE {where} AND mime_type IS NOT NULL
                 GROUP BY mime_type
                 ORDER BY count DESC
                 LIMIT 20
-                """
+                """, params
             )
             result["file_types"] = [
                 {"type": row["type"], "count": row["count"]}
@@ -137,14 +160,15 @@ class FilterOptimizer:
             # Get project aggregations
             try:
                 project_rows = await self.db.fetch_all(
-                    """
-                    SELECT p.id, p.name, COUNT(DISTINCT dp.document_id) as count
+                    f"""
+                    SELECT p.id, p.name, COUNT(d.id) as count
                     FROM arkham_frame.projects p
-                    LEFT JOIN arkham_frame.document_projects dp ON p.id = dp.project_id
+                    JOIN arkham_frame.documents d ON d.project_id=p.id AND d.tenant_id=p.tenant_id
+                    WHERE {where}
                     GROUP BY p.id, p.name
                     ORDER BY count DESC
                     LIMIT 20
-                    """
+                    """, params
                 )
                 result["projects"] = [
                     {"id": row["id"], "name": row["name"], "count": row["count"]}
@@ -161,11 +185,11 @@ class FilterOptimizer:
 
             # Last week count
             week_result = await self.db.fetch_one(
-                """
-                SELECT COUNT(*) as count FROM arkham_frame.documents
-                WHERE created_at >= :start_date
+                f"""
+                SELECT COUNT(*) as count FROM arkham_frame.documents d
+                WHERE {where} AND created_at >= :start_date
                 """,
-                {"start_date": week_ago}
+                {**params, "start_date": week_ago}
             )
             result["date_ranges"]["last_week"] = {
                 "start": week_ago.isoformat(),
@@ -175,11 +199,11 @@ class FilterOptimizer:
 
             # Last month count
             month_result = await self.db.fetch_one(
-                """
-                SELECT COUNT(*) as count FROM arkham_frame.documents
-                WHERE created_at >= :start_date
+                f"""
+                SELECT COUNT(*) as count FROM arkham_frame.documents d
+                WHERE {where} AND created_at >= :start_date
                 """,
-                {"start_date": month_ago}
+                {**params, "start_date": month_ago}
             )
             result["date_ranges"]["last_month"] = {
                 "start": month_ago.isoformat(),
@@ -189,11 +213,11 @@ class FilterOptimizer:
 
             # Last year count
             year_result = await self.db.fetch_one(
-                """
-                SELECT COUNT(*) as count FROM arkham_frame.documents
-                WHERE created_at >= :start_date
+                f"""
+                SELECT COUNT(*) as count FROM arkham_frame.documents d
+                WHERE {where} AND created_at >= :start_date
                 """,
-                {"start_date": year_ago}
+                {**params, "start_date": year_ago}
             )
             result["date_ranges"]["last_year"] = {
                 "start": year_ago.isoformat(),
@@ -204,14 +228,16 @@ class FilterOptimizer:
             # Get top entities (most mentioned)
             try:
                 entity_rows = await self.db.fetch_all(
-                    """
+                    f"""
                     SELECT e.id, e.name, e.entity_type, COUNT(DISTINCT em.document_id) as count
                     FROM arkham_entities e
-                    LEFT JOIN arkham_entity_mentions em ON e.id = em.entity_id
+                    JOIN arkham_entity_mentions em ON e.id=em.entity_id AND em.tenant_id=e.tenant_id
+                    JOIN arkham_frame.documents d ON d.id=em.document_id AND d.tenant_id=em.tenant_id
+                    WHERE {where}
                     GROUP BY e.id, e.name, e.entity_type
                     ORDER BY count DESC
                     LIMIT 20
-                    """
+                    """, params
                 )
                 result["entities"] = [
                     {

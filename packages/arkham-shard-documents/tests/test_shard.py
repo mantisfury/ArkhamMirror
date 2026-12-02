@@ -27,8 +27,8 @@ def mock_database():
     """Mock database service."""
     db = AsyncMock()
     db.execute = AsyncMock()
-    db.fetch_one = AsyncMock()
-    db.fetch_all = AsyncMock()
+    db.fetch_one = AsyncMock(return_value=None)
+    db.fetch_all = AsyncMock(return_value=[])
     return db
 
 
@@ -67,7 +67,7 @@ def mock_document_service():
 @pytest.fixture
 def mock_frame(mock_database, mock_events, mock_storage, mock_document_service):
     """Mock ArkhamFrame instance."""
-    frame = Mock()
+    frame = Mock(active_project_id=None)
     frame.get_service = Mock(side_effect=lambda name: {
         "database": mock_database,
         "events": mock_events,
@@ -150,7 +150,7 @@ class TestShardInitialization:
     @pytest.mark.asyncio
     async def test_initialize_without_optional_services(self, shard):
         """Test initialization without optional services."""
-        frame = Mock()
+        frame = Mock(active_project_id=None)
         frame.get_service = Mock(side_effect=lambda name: {
             "database": AsyncMock(),
             "events": AsyncMock(),
@@ -171,7 +171,7 @@ class TestShardInitialization:
     @pytest.mark.asyncio
     async def test_initialize_fails_without_database(self, shard):
         """Test initialization fails without database service."""
-        frame = Mock()
+        frame = Mock(active_project_id=None)
         frame.get_service = Mock(return_value=None)
 
         with pytest.raises(RuntimeError, match="Database service required"):
@@ -187,7 +187,7 @@ class TestShardInitialization:
     @pytest.mark.asyncio
     async def test_initialize_logs_warnings_for_missing_optional(self, shard, caplog):
         """Test initialization logs warnings for missing optional services."""
-        frame = Mock()
+        frame = Mock(active_project_id=None)
         frame.get_service = Mock(side_effect=lambda name: {
             "database": AsyncMock(),
             "events": AsyncMock(),
@@ -476,7 +476,7 @@ class TestErrorHandling:
     @pytest.mark.asyncio
     async def test_initialization_with_invalid_frame(self, shard):
         """Test initialization with invalid frame object."""
-        invalid_frame = Mock()
+        invalid_frame = Mock(active_project_id=None)
         invalid_frame.get_service = Mock(return_value=None)
 
         with pytest.raises(RuntimeError):

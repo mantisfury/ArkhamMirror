@@ -51,6 +51,7 @@ export interface SearchRequest {
 
 // Search response
 export interface SearchResponse {
+  warning?: string | null;
   query: string;
   mode: SearchMode;
   total: number;

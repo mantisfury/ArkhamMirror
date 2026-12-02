@@ -23,6 +23,7 @@ interface Document {
   file_type: string;
   file_size: number;
   status: string;
+  processing_error?: string | null;
   page_count: number;
   chunk_count: number;
   entity_count: number;
@@ -299,6 +300,9 @@ export function DocumentsPage() {
                     </div>
                   </div>
 
+                  {doc.status === 'failed' && doc.processing_error && (
+                    <p role="status" style={{ overflowWrap: 'anywhere' }}>{doc.processing_error}</p>
+                  )}
                   <div className="document-meta">
                     <div className="meta-item">
                       <Icon name="FileType" size={12} />

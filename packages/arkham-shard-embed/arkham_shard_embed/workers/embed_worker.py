@@ -38,7 +38,7 @@ class EmbedWorker(BaseWorker):
 
     # Model configuration - default to smaller model for fast testing
     # Set EMBED_MODEL=BAAI/bge-m3 for production quality (1024 dims, ~2.2GB)
-    DEFAULT_MODEL = "all-MiniLM-L6-v2"  # 384 dims, fast, ~80MB
+    DEFAULT_MODEL = os.getenv("EMBED_MODEL", "all-MiniLM-L6-v2")  # 384 dims, fast, ~80MB
     FALLBACK_MODEL = "paraphrase-MiniLM-L6-v2"  # 384 dims, alternative small model
 
     # Class-level lazy-loaded model
@@ -161,7 +161,7 @@ class EmbedWorker(BaseWorker):
             if not isinstance(text, str):
                 raise ValueError("'text' must be a string")
 
-            doc_id = payload.get("doc_id", "unknown")
+            doc_id = payload.get("doc_id", "")
             chunk_id = payload.get("chunk_id", "unknown")
 
             logger.info(
@@ -216,9 +216,11 @@ class EmbedWorker(BaseWorker):
         Returns:
             List of vector IDs that were stored
         """
-        if not self._db_pool:
-            logger.warning("No database pool - embeddings not stored persistently")
+        if not doc_id:
+            # Ad hoc text embedding (e.g. a query) should not be indexed.
             return []
+        if not self._db_pool:
+            raise RuntimeError("Embedding storage is unavailable")
 
         vector_ids = []
         # Use "arkham_documents" to match VectorService standard collection naming
@@ -226,7 +228,18 @@ class EmbedWorker(BaseWorker):
         collection_name = "arkham_documents"
 
         try:
-            async with self._db_pool.acquire() as conn:
+            async with self._db_pool.acquire() as conn, conn.transaction():
+                document = await conn.fetchrow(
+                    "SELECT tenant_id FROM arkham_frame.documents WHERE id=$1 FOR UPDATE", doc_id
+                )
+                if not document or not document["tenant_id"]:
+                    raise ValueError("Document no longer available")
+                valid = await conn.fetchval("""
+                    SELECT count(*) FROM arkham_frame.chunks
+                    WHERE document_id=$1 AND id=ANY($2::text[])
+                """, doc_id, chunk_ids)
+                if valid != len(chunk_ids) or len(embeddings) != len(chunk_ids):
+                    raise ValueError("Document chunks changed. Queue embedding again.")
                 # Ensure collection exists in collections table
                 exists = await conn.fetchval(
                     "SELECT 1 FROM arkham_vectors.collections WHERE name = $1",
@@ -250,18 +263,19 @@ class EmbedWorker(BaseWorker):
                 # Insert embeddings using batch
                 values = []
                 for i, embedding in enumerate(embeddings):
-                    vector_id = str(uuid_mod.uuid4())
                     chunk_id = chunk_ids[i] if i < len(chunk_ids) else ""
+                    vector_id = str(uuid_mod.uuid5(uuid_mod.NAMESPACE_URL, f"{doc_id}:{chunk_id}")) if chunk_id else str(uuid_mod.uuid4())
 
                     # Store metadata in payload JSONB
                     payload = {
                         "document_id": doc_id,
+                        "tenant_id": str(document["tenant_id"]),
                         "chunk_id": chunk_id,
                         "chunk_index": i,
                         "model": model_name,
                     }
 
-                    # Pass payload as JSON string - asyncpg will handle ::jsonb cast
+                    # BaseWorker registers JSONB encoding on the pool.
                     values.append((vector_id, collection_name, str(embedding), payload))
                     vector_ids.append(vector_id)
 
@@ -289,6 +303,7 @@ class EmbedWorker(BaseWorker):
 
         except Exception as e:
             logger.error(f"Failed to store embeddings: {e}", exc_info=True)
+            raise
 
         return vector_ids
 

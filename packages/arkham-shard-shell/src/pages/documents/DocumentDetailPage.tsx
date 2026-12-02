@@ -502,6 +502,9 @@ export function DocumentDetailPage() {
             <p className="detail-subtitle">
               {document.file_type} &middot; {formatFileSize(document.file_size)} &middot;{' '}
               <span className={`status-text status-${document.status}`}>{document.status}</span>
+              {document.status === 'failed' && document.processing_error && (
+                <span role="status">{document.processing_error}</span>
+              )}
             </p>
           </div>
         </div>

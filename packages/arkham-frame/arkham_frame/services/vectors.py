@@ -19,6 +19,23 @@ from arkham_frame.provider_urls import embedding_credential
 logger = logging.getLogger(__name__)
 
 
+# Callers supply a CTE named selected containing authorized chunks (id,
+# document_id, project_id). Legacy indexes used doc_id and/or the chunk ID
+# itself as the vector ID. Multiple versions of a chunk count as one hit.
+DOCUMENT_VECTORS_CTE = """
+    indexed AS (
+        SELECT DISTINCT ON (c.id) c.id, c.document_id, e.embedding,
+            e.id AS vector_id, e.collection, p AS payload
+        FROM arkham_vectors.embeddings e
+        CROSS JOIN LATERAL (SELECT arkham_vectors.object_payload(e.payload) AS p) meta
+        JOIN selected c ON c.id=coalesce(p->>'chunk_id', e.id)
+                       AND c.document_id=coalesce(p->>'document_id',p->>'doc_id',c.document_id)
+        WHERE e.collection='arkham_documents' OR e.collection='project_' || c.project_id || '_documents'
+        ORDER BY c.id, e.updated_at DESC, e.id
+    )
+"""
+
+
 class DistanceMetric(str, Enum):
     """Vector distance metrics."""
     COSINE = "cosine"
@@ -273,6 +290,23 @@ class VectorService:
 
                 # Register vector type
                 await conn.execute("SELECT '[1,2,3]'::vector")  # Test vector type
+
+                # Read indexes written before the JSONB encoder fix in place.
+                # Legacy metadata can be a serialized object; unrelated strings
+                # cannot be used for document attribution.
+                await conn.execute("""
+                    CREATE OR REPLACE FUNCTION arkham_vectors.object_payload(raw jsonb)
+                    RETURNS jsonb LANGUAGE plpgsql IMMUTABLE AS $$
+                    BEGIN
+                        IF jsonb_typeof(raw) = 'string' THEN
+                            raw := (raw #>> '{}')::jsonb;
+                        END IF;
+                        IF jsonb_typeof(raw) = 'object' THEN RETURN raw; END IF;
+                        RETURN '{}'::jsonb;
+                    EXCEPTION WHEN data_exception THEN
+                        RETURN '{}'::jsonb;
+                    END $$;
+                """)
 
             self._available = True
             logger.info(f"pgvector connected: {database_url.split('@')[-1]}")
@@ -729,13 +763,8 @@ class VectorService:
                 if not exists:
                     raise CollectionNotFoundError(collection)
 
-                # Batch upsert
-                # Note: payload may be dict or already a JSON string - handle both
-                def serialize_payload(payload):
-                    if isinstance(payload, str):
-                        return payload  # Already JSON string
-                    return json.dumps(payload)
-
+                # asyncpg's JSONB codec handles encoding. Passing dumps(payload)
+                # here would persist a JSON string inside the column.
                 await conn.executemany("""
                     INSERT INTO arkham_vectors.embeddings (id, collection, embedding, payload)
                     VALUES ($1, $2, $3::vector, $4::jsonb)
@@ -744,7 +773,7 @@ class VectorService:
                         payload = EXCLUDED.payload,
                         updated_at = CURRENT_TIMESTAMP
                 """, [
-                    (p.id, collection, str(p.vector), serialize_payload(p.payload))
+                    (p.id, collection, str(p.vector), json.loads(p.payload) if isinstance(p.payload, str) else p.payload)
                     for p in points
                 ])
 
@@ -806,8 +835,8 @@ class VectorService:
         try:
             async with self._pool.acquire() as conn:
                 await conn.execute(
-                    "DELETE FROM arkham_vectors.embeddings WHERE collection = $1 AND payload @> $2::jsonb",
-                    collection, json.dumps(filter)
+                    "DELETE FROM arkham_vectors.embeddings WHERE collection = $1 AND arkham_vectors.object_payload(payload) @> $2::jsonb",
+                    collection, filter
                 )
 
             logger.debug(f"Deleted vectors by filter from {collection}")
@@ -830,17 +859,17 @@ class VectorService:
             async with self._pool.acquire() as conn:
                 if with_vector:
                     row = await conn.fetchrow(
-                        "SELECT id, embedding, payload FROM arkham_vectors.embeddings WHERE collection = $1 AND id = $2",
+                        "SELECT id, embedding, arkham_vectors.object_payload(payload) AS payload FROM arkham_vectors.embeddings WHERE collection = $1 AND id = $2",
                         collection, id
                     )
                 else:
                     row = await conn.fetchrow(
-                        "SELECT id, payload FROM arkham_vectors.embeddings WHERE collection = $1 AND id = $2",
+                        "SELECT id, arkham_vectors.object_payload(payload) AS payload FROM arkham_vectors.embeddings WHERE collection = $1 AND id = $2",
                         collection, id
                     )
 
                 if row:
-                    vector = list(row['embedding']) if with_vector and row.get('embedding') else []
+                    vector = json.loads(row['embedding']) if with_vector and row.get('embedding') else []
                     return VectorPoint(
                         id=row['id'],
                         vector=vector,
@@ -907,7 +936,7 @@ class VectorService:
                     score_expr = f"embedding {op} $1::vector"
 
                 # Build select columns
-                select_cols = f"id, payload, {score_expr} AS score"
+                select_cols = f"id, arkham_vectors.object_payload(payload) AS payload, {score_expr} AS score"
                 if with_vectors:
                     select_cols += ", embedding"
 
@@ -922,8 +951,8 @@ class VectorService:
 
                 # Add filter
                 if filter:
-                    sql += f" AND payload @> ${param_idx}::jsonb"
-                    params.append(json.dumps(filter))
+                    sql += f" AND arkham_vectors.object_payload(payload) @> ${param_idx}::jsonb"
+                    params.append(filter)
                     param_idx += 1
 
                 # Add score threshold
@@ -943,7 +972,7 @@ class VectorService:
                         id=r['id'],
                         score=float(r['score']),
                         payload=r['payload'] or {},
-                        vector=list(r['embedding']) if with_vectors and r.get('embedding') else None,
+                        vector=json.loads(r['embedding']) if with_vectors and r.get('embedding') else None,
                     )
                     for r in rows
                 ]
@@ -1145,7 +1174,7 @@ class VectorService:
         try:
             async with self._pool.acquire() as conn:
                 # Build select columns
-                select_cols = "id, payload"
+                select_cols = "id, arkham_vectors.object_payload(payload) AS payload"
                 if with_vectors:
                     select_cols += ", embedding"
 
@@ -1166,8 +1195,8 @@ class VectorService:
 
                 # Add filter
                 if filter:
-                    sql += f" AND payload @> ${param_idx}::jsonb"
-                    params.append(json.dumps(filter))
+                    sql += f" AND arkham_vectors.object_payload(payload) @> ${param_idx}::jsonb"
+                    params.append(filter)
                     param_idx += 1
 
                 # Order and limit (fetch one extra to detect if more exist)
@@ -1184,7 +1213,7 @@ class VectorService:
                 points = [
                     VectorPoint(
                         id=r['id'],
-                        vector=list(r['embedding']) if with_vectors and r.get('embedding') else [],
+                        vector=json.loads(r['embedding']) if with_vectors and r.get('embedding') else [],
                         payload=r['payload'] or {},
                     )
                     for r in rows

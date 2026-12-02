@@ -1,6 +1,9 @@
 """Hybrid search combining semantic and keyword search."""
 
 import logging
+from dataclasses import replace
+
+from .ranking import ranked_page
 from typing import Any
 
 from ..models import SearchQuery, SearchResultItem
@@ -111,8 +114,17 @@ class HybridSearchEngine:
             f"(semantic={semantic_weight}, keyword={keyword_weight}, dims={self.embedding_dimensions})"
         )
 
-        # Fetch more results from each engine to allow for better merging
-        extended_limit = query.limit * 2
+        if self.semantic.db is self.keyword.db:
+            vector = await self.semantic._embed_query(query.query)
+            weighted = replace(query, semantic_weight=semantic_weight, keyword_weight=keyword_weight)
+            return await ranked_page(
+                self.keyword.db, weighted, self.semantic.project_id, keyword=self.keyword, vector=vector,
+                model=self.semantic.encoder_name if vector else None,
+                warning=None if vector else "Showing keyword matches only. The embedding model is unavailable.",
+            )
+
+        # Engines provided independently may use separate stores.
+        extended_limit = (query.offset + query.limit) * 2
         extended_query = SearchQuery(
             query=query.query,
             mode=query.mode,

@@ -6,7 +6,7 @@ from typing import Annotated, Any, TYPE_CHECKING
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 if TYPE_CHECKING:
     from .shard import SearchShard
@@ -63,8 +63,8 @@ class SearchRequest(BaseModel):
     query: str
     mode: str = "hybrid"
     filters: dict | None = None
-    limit: int = 20
-    offset: int = 0
+    limit: int = Field(20, ge=1, le=500)
+    offset: int = Field(0, ge=0)
     sort_by: str = "relevance"
     sort_order: str = "desc"
     semantic_weight: float = 0.7
@@ -81,6 +81,7 @@ class SearchResponse(BaseModel):
     offset: int
     limit: int
     has_more: bool
+    warning: str | None = None
 
 
 class SuggestResponse(BaseModel):
@@ -151,10 +152,7 @@ async def search(request: SearchRequest):
     - semantic: Vector similarity search only
     - keyword: Full-text search only
     """
-    if not _hybrid_engine:
-        raise HTTPException(status_code=503, detail="Search service not initialized")
-
-    start_time = time.time()
+    start_time = time.perf_counter()
 
     # Parse search mode
     try:
@@ -165,8 +163,11 @@ async def search(request: SearchRequest):
     # Parse filters
     filters = None
     if request.filters:
-        filters = FilterBuilder.from_dict(request.filters)
-        is_valid, error = FilterBuilder.validate(filters)
+        try:
+            filters = FilterBuilder.from_dict(request.filters)
+            is_valid, error = FilterBuilder.validate(filters)
+        except (TypeError, ValueError, AttributeError):
+            raise HTTPException(status_code=400, detail="Invalid search filters") from None
         if not is_valid:
             raise HTTPException(status_code=400, detail=error)
 
@@ -191,19 +192,25 @@ async def search(request: SearchRequest):
         keyword_weight=request.keyword_weight,
     )
 
-    # Execute search
+    if mode == SearchMode.REGEX:
+        raise HTTPException(status_code=400, detail="Use the regex endpoint for regular expressions")
+    engine = {
+        SearchMode.SEMANTIC: _semantic_engine,
+        SearchMode.KEYWORD: _keyword_engine,
+        SearchMode.HYBRID: _hybrid_engine or _keyword_engine,
+    }[mode]
+    if engine is None:
+        raise HTTPException(status_code=503, detail="Search service not initialized")
+    warning = None
+    if mode == SearchMode.HYBRID and _hybrid_engine is None:
+        warning = "Showing keyword matches only. Semantic search is unavailable."
     try:
-        if mode == SearchMode.SEMANTIC:
-            results = await _semantic_engine.search(query)
-        elif mode == SearchMode.KEYWORD:
-            results = await _keyword_engine.search(query)
-        else:  # HYBRID
-            results = await _hybrid_engine.search(query)
-    except Exception as e:
-        logger.error(f"Search failed: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Search failed: {str(e)}")
+        results = await engine.search(query)
+    except Exception:
+        logger.exception("Search failed")
+        raise HTTPException(status_code=500, detail="Search failed") from None
 
-    duration_ms = (time.time() - start_time) * 1000
+    duration_ms = (time.perf_counter() - start_time) * 1000
 
     # Emit event
     if _event_bus:
@@ -226,14 +233,8 @@ async def search(request: SearchRequest):
         except Exception as e:
             logger.warning(f"Failed to get facets: {e}")
 
-    # Calculate total: if we got fewer results than limit, we know the total
-    # Otherwise, estimate based on whether there are more results
-    total = len(results)
-    if len(results) == request.limit:
-        # There may be more results - estimate total from facets if available
-        if facets.get("date_ranges", {}).get("last_year", {}).get("count"):
-            total = max(total, facets["date_ranges"]["last_year"]["count"])
-    has_more = len(results) == request.limit
+    total = getattr(results, "total", len(results))
+    has_more = request.offset + len(results) < total
 
     return SearchResponse(
         query=request.query,
@@ -245,6 +246,7 @@ async def search(request: SearchRequest):
         offset=request.offset,
         limit=request.limit,
         has_more=has_more,
+        warning=warning or getattr(results, "warning", None),
     )
 
 
@@ -516,91 +518,35 @@ async def rag_chat(request: Request, body: RAGChatRequest):
 
         # 1. Embed the question and search for relevant chunks
         try:
-            # Build filter for project-scoped search if project_id provided
-            search_filter = None
-            if body.project_id:
-                search_filter = {"project_id": body.project_id}
-
-            search_results = await vectors.search_text(
-                collection="arkham_documents",  # Use correct collection name (embeddings are per-chunk in documents)
-                text=body.question,
-                limit=body.k_chunks,
-                score_threshold=body.similarity_threshold,
-                filter=search_filter,
+            filters = SearchFilters(
+                project_ids=[body.project_id] if body.project_id else [],
+                min_score=body.similarity_threshold,
             )
+            search_results = await shard.semantic_engine.search(
+                SearchQuery(body.question, mode=SearchMode.SEMANTIC, limit=body.k_chunks, filters=filters)
+            )
+            if search_results.warning:
+                if not search_results:
+                    raise ValueError(search_results.warning)
+                note = {"type": "text", "content": search_results.warning + "\n\n"}
+                yield f"data: {json.dumps(note)}\n\n"
         except Exception as e:
             logger.error(f"RAG vector search failed: {e}")
             yield f"data: {json.dumps({'type': 'error', 'error': f'Search failed: {str(e)}'})}\n\n"
             return
 
         # 2. Format context from retrieved chunks
-        # Get db pool for enrichment
-        db_pool = vectors._pool if hasattr(vectors, '_pool') else None
-        db_conn = None
-        if db_pool:
-            try:
-                db_conn = await db_pool.acquire()
-            except Exception as e:
-                logger.debug(f"Could not acquire db connection for RAG enrichment: {e}")
-
         citations = []
         context_parts = ["CONTEXT FROM DOCUMENTS:\n"]
-
-        try:
-            for i, result in enumerate(search_results, 1):
-                # SearchResult has id, score, and payload dict
-                payload = result.payload or {}
-                chunk_id = payload.get('chunk_id') or result.id
-                score = result.score or 0.0
-                doc_id = payload.get('document_id', '') or payload.get('doc_id', '')
-                title = payload.get('document_title', '') or payload.get('title', '')
-                page_num = payload.get('page_number')
-                text = payload.get('text', '') or payload.get('content', '')
-
-                # Enrich from database if we have minimal payload
-                if db_conn and chunk_id and not text:
-                    try:
-                        row = await db_conn.fetchrow(
-                            """SELECT c.id, c.text, c.page_number,
-                                      d.filename, d.mime_type
-                               FROM arkham_frame.chunks c
-                               LEFT JOIN arkham_frame.documents d ON c.document_id = d.id
-                               WHERE c.id = $1""",
-                            chunk_id
-                        )
-                        if row:
-                            text = row.get('text', '')
-                            if not title:
-                                title = row.get('filename', '')
-                            if not page_num:
-                                page_num = row.get('page_number')
-                            if not doc_id:
-                                doc_id = row.get('doc_id', '')
-                    except Exception as e:
-                        logger.debug(f"Could not fetch chunk {chunk_id}: {e}")
-
-                if not title:
-                    title = "Unknown"
-
-                context_parts.append(f"""
-[Chunk {i} - Relevance: {score:.2f}]
-From: {title}{f' (page {page_num})' if page_num else ''}
----
-{text[:1500]}
----
-""")
-                citations.append({
-                    "chunk_id": chunk_id,
-                    "doc_id": doc_id,
-                    "title": title,
-                    "page_number": page_num,
-                    "excerpt": text[:200] + "..." if len(text) > 200 else text,
-                    "score": round(score, 4),
-                })
-        finally:
-            # Release db connection
-            if db_conn and db_pool:
-                await db_pool.release(db_conn)
+        for i, hit in enumerate(search_results, 1):
+            page = f" (page {hit.page_number})" if hit.page_number else ""
+            context_parts.append(
+                f"[Chunk {i} - Relevance: {hit.score:.2f}]\nFrom: {hit.title}{page}\n---\n{hit.excerpt}\n---\n"
+            )
+            citations.append({
+                "chunk_id": hit.chunk_id, "doc_id": hit.doc_id, "title": hit.title,
+                "page_number": hit.page_number, "excerpt": hit.excerpt[:200], "score": round(hit.score, 4),
+            })
 
         # Emit citations
         yield f"data: {json.dumps({'type': 'citations', 'citations': citations, 'chunks_retrieved': len(search_results)})}\n\n"

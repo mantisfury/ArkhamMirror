@@ -1,5 +1,6 @@
 """Embed Shard - Document embeddings and vector operations."""
 
+import asyncio
 import logging
 import os
 
@@ -199,7 +200,7 @@ class EmbedShard(ArkhamShard):
                 elif hasattr(chunk, 'text'):
                     text = chunk.text
                     chunk_id = chunk.id
-                    chunk_index = getattr(chunk, 'index', 0)
+                    chunk_index = chunk.chunk_index
                 elif isinstance(chunk, dict):
                     text = chunk.get('content') or chunk.get('text', '')
                     chunk_id = chunk.get('id', chunk.get('chunk_id', ''))
@@ -223,7 +224,7 @@ class EmbedShard(ArkhamShard):
 
             # Embed all texts in batches
             logger.info(f"Embedding {len(texts)} chunks for document {doc_id}")
-            embeddings = self.embedding_manager.embed_batch(texts, batch_size=32)
+            embeddings = await asyncio.to_thread(self.embedding_manager.embed_batch, texts, batch_size=32)
 
             if len(embeddings) != len(texts):
                 logger.error(f"Embedding count mismatch: {len(embeddings)} vs {len(texts)}")
@@ -237,12 +238,14 @@ class EmbedShard(ArkhamShard):
             vector_ids = []
             chunk_ids = []
             for emb, data in zip(embeddings, chunk_data):
-                vector_id = str(uuid_mod.uuid4())
+                vector_id = str(uuid_mod.uuid5(uuid_mod.NAMESPACE_URL, f"{doc_id}:{data['chunk_id']}"))
                 point = VectorPoint(
                     id=vector_id,
                     vector=emb,
                     payload={
-                        'doc_id': data['doc_id'],
+                        'document_id': doc_id, 'doc_id': doc_id,
+                        'model': self.embedding_manager.get_model_info().name,
+                        'tenant_id': payload.get("tenant_id"),
                         'chunk_id': data['chunk_id'],
                         'chunk_index': data['chunk_index'],
                         'text_length': data['text_length'],
@@ -253,8 +256,9 @@ class EmbedShard(ArkhamShard):
                 if data.get('chunk_id'):
                     chunk_ids.append(data['chunk_id'])
 
-            # Get collection name based on active project
-            collection_name = self.frame.get_collection_name("documents")
+            # Case membership is resolved from the live document at query time.
+            # Switching active cases must not redirect an in-flight indexing job.
+            collection_name = "arkham_documents"
             logger.info(f"Using collection: {collection_name}")
 
             # Ensure collection exists before upserting
@@ -271,6 +275,12 @@ class EmbedShard(ArkhamShard):
                 collection=collection_name,
                 points=points,
             )
+
+            await self.frame.get_service("database").execute("""
+                UPDATE arkham_frame.chunks SET vector_id = refs.vid
+                FROM unnest(CAST(:cids AS text[]),CAST(:vids AS text[])) AS refs(cid,vid)
+                WHERE document_id=:doc AND id=refs.cid
+            """, {"doc": doc_id, "cids": chunk_ids, "vids": vector_ids})
 
             logger.info(f"Stored {len(embeddings)} embeddings for document {doc_id}")
 
@@ -326,7 +336,7 @@ class EmbedShard(ArkhamShard):
             return []
 
         try:
-            return self.embedding_manager.embed_text(text, use_cache=use_cache)
+            return await asyncio.to_thread(self.embedding_manager.embed_text, text, use_cache=use_cache)
         except Exception as e:
             logger.error(f"Text embedding failed: {e}")
             return []

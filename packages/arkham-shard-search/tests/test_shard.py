@@ -44,7 +44,7 @@ class TestShardInitialization:
     @pytest.fixture
     def mock_vectors_service(self):
         """Create mock vectors service."""
-        return MagicMock()
+        return MagicMock(_default_dimension=384)
 
     @pytest.fixture
     def mock_database_service(self):
@@ -55,8 +55,8 @@ class TestShardInitialization:
     def mock_event_bus(self):
         """Create mock event bus."""
         mock = MagicMock()
-        mock.subscribe = MagicMock()
-        mock.unsubscribe = MagicMock()
+        mock.subscribe = AsyncMock()
+        mock.unsubscribe = AsyncMock()
         return mock
 
     @pytest.mark.asyncio
@@ -128,7 +128,7 @@ class TestShardInitialization:
         shard = SearchShard()
         await shard.initialize(mock_frame)
 
-        assert mock_event_bus.subscribe.call_count == 2
+        assert mock_event_bus.subscribe.await_count == 3
         event_names = [call[0][0] for call in mock_event_bus.subscribe.call_args_list]
         assert "documents.indexed" in event_names
         assert "documents.deleted" in event_names
@@ -173,8 +173,8 @@ class TestShardShutdown:
     async def test_shutdown_unsubscribes_events(self, mock_frame):
         """Test that shutdown unsubscribes from events."""
         mock_event_bus = MagicMock()
-        mock_event_bus.subscribe = MagicMock()
-        mock_event_bus.unsubscribe = MagicMock()
+        mock_event_bus.subscribe = AsyncMock()
+        mock_event_bus.unsubscribe = AsyncMock()
 
         mock_frame.get_service.side_effect = lambda name: {
             "events": mock_event_bus,
@@ -184,12 +184,12 @@ class TestShardShutdown:
         await shard.initialize(mock_frame)
         await shard.shutdown()
 
-        assert mock_event_bus.unsubscribe.call_count == 2
+        assert mock_event_bus.unsubscribe.await_count == 3
 
     @pytest.mark.asyncio
     async def test_shutdown_clears_engines(self, mock_frame):
         """Test that shutdown clears all engines."""
-        mock_vectors = MagicMock()
+        mock_vectors = MagicMock(_default_dimension=384)
         mock_db = MagicMock()
 
         mock_frame.get_service.side_effect = lambda name: {

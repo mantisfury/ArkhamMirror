@@ -115,6 +115,30 @@ def client(
     mock_event_bus,
 ):
     """Create test client with mocked dependencies."""
+    from types import SimpleNamespace
+    from uuid import uuid4
+    from arkham_shard_parse.shard import ParseShard
+
+    tenant = uuid4()
+    shard = ParseShard()
+    shard._frame = MagicMock()
+    db = MagicMock()
+    db.fetch_one = AsyncMock(side_effect=lambda query, params:
+        None if params["id"] == "nonexistent" else {"tenant_id": tenant})
+    docs = MagicMock()
+    docs.get_document_pages = AsyncMock(return_value=[
+        SimpleNamespace(page_number=1, text="John Smith met Jane Doe.")])
+    docs.get_document_chunks = AsyncMock(return_value=[])
+    docs.replace_document_chunks = AsyncMock(return_value=["chunk-1"])
+    shard._frame.get_service.side_effect = {
+        "database": db, "documents": docs, "events": mock_event_bus
+    }.get
+    shard._frame.shards = {}
+    shard.ner_extractor = mock_ner_extractor
+    shard.date_extractor = mock_date_extractor
+    shard.relation_extractor = mock_relation_extractor
+    from arkham_shard_parse.chunker import TextChunker
+    shard.chunker = TextChunker()
     init_api(
         ner_extractor=mock_ner_extractor,
         date_extractor=mock_date_extractor,
@@ -125,6 +149,7 @@ def client(
         chunker=mock_chunker,
         worker_service=mock_worker_service,
         event_bus=mock_event_bus,
+        parse_shard=shard,
     )
 
     app = FastAPI()
@@ -269,30 +294,22 @@ class TestParseTextNotInitialized:
 class TestParseDocumentEndpoint:
     """Tests for POST /api/parse/document/{doc_id} endpoint."""
 
-    def test_parse_document_dispatches_job(self, client, mock_worker_service, mock_event_bus):
-        """Test that parsing a document dispatches a worker job."""
+    def test_parse_document_reads_pages(self, client, mock_worker_service):
         response = client.post("/api/parse/document/doc-123")
-
         assert response.status_code == 200
         data = response.json()
         assert data["document_id"] == "doc-123"
-        assert data["status"] == "processing"
-
-        mock_worker_service.enqueue.assert_called_once()
-        call_args = mock_worker_service.enqueue.call_args
-        assert call_args[1]["pool"] == "cpu-ner"
-        assert call_args[1]["payload"]["document_id"] == "doc-123"
-        assert call_args[1]["payload"]["job_type"] == "parse_document"
+        assert data["status"] == "completed"
+        assert data["chunks"][0]["text"] == "John Smith met Jane Doe."
+        mock_worker_service.enqueue.assert_not_called()
 
     def test_parse_document_emits_event(self, client, mock_event_bus):
-        """Test that parsing a document emits an event."""
-        response = client.post("/api/parse/document/doc-456")
-
-        assert response.status_code == 200
-        mock_event_bus.emit.assert_called_once()
-        call_args = mock_event_bus.emit.call_args
-        assert call_args[0][0] == "parse.document.started"
-        assert call_args[0][1]["document_id"] == "doc-456"
+        assert client.post("/api/parse/document/doc-456").status_code == 200
+        event, payload = mock_event_bus.emit.await_args.args
+        assert event == "parse.document.completed"
+        assert payload["document_id"] == "doc-456"
+        assert payload["tenant_id"]
+        assert payload["chunk_ids"] == ["chunk-1"]
 
 
 class TestParseDocumentNotInitialized:
@@ -319,7 +336,7 @@ class TestParseDocumentNotInitialized:
         response = client.post("/api/parse/document/doc-123")
 
         assert response.status_code == 503
-        assert "not available" in response.json()["detail"]
+        assert "not initialized" in response.json()["detail"]
 
 
 class TestGetEntitiesEndpoint:
@@ -339,9 +356,7 @@ class TestGetEntitiesEndpoint:
         """Test getting entities for nonexistent document."""
         response = client.get("/api/parse/entities/nonexistent")
 
-        assert response.status_code == 200
-        data = response.json()
-        assert data["total"] == 0
+        assert response.status_code == 404
 
 
 class TestGetChunksEndpoint:
@@ -361,9 +376,7 @@ class TestGetChunksEndpoint:
         """Test getting chunks for nonexistent document."""
         response = client.get("/api/parse/chunks/nonexistent")
 
-        assert response.status_code == 200
-        data = response.json()
-        assert data["total"] == 0
+        assert response.status_code == 404
 
 
 class TestChunkTextEndpoint:
@@ -554,7 +567,14 @@ class TestLinkEntitiesNotInitialized:
 class TestGetStatsEndpoint:
     """Tests for GET /api/parse/stats endpoint."""
 
-    def test_get_stats(self, client):
+    def test_get_stats(self, client, monkeypatch):
+        from uuid import uuid4
+        from arkham_frame.middleware import tenant
+        from arkham_shard_parse import api
+        monkeypatch.setattr(tenant, "get_current_tenant_id", uuid4)
+        db = api._parse_shard._frame.get_service("database")
+        db.fetch_one = AsyncMock(return_value={"total_chunks": 1, "total_documents_parsed": 1})
+        db.fetch_all = AsyncMock(return_value=[{"entity_type":"PERSON","n":1}])
         """Test getting parse statistics."""
         response = client.get("/api/parse/stats")
 

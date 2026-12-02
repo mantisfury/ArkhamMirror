@@ -48,7 +48,8 @@ class TestDocumentStatus:
 
     def test_enum_count(self):
         """Test that we have exactly 5 status values."""
-        assert len(DocumentStatus) == 5
+        assert len(DocumentStatus) == 6
+        assert DocumentStatus.MERGED.value == "merged"
 
     def test_enum_comparison(self):
         """Test enum comparison."""

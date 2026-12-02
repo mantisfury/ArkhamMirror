@@ -66,6 +66,7 @@ class SearchShard(ArkhamShard):
         if vectors_service:
             self.semantic_engine = SemanticSearchEngine(
                 vectors_service=vectors_service,
+                database_service=database_service,
                 documents_service=documents_service,
                 frame=frame,
             )
@@ -73,6 +74,7 @@ class SearchShard(ArkhamShard):
 
         if database_service:
             self.keyword_engine = KeywordSearchEngine(
+                frame=frame,
                 database_service=database_service,
                 documents_service=documents_service,
             )
@@ -94,11 +96,12 @@ class SearchShard(ArkhamShard):
 
         # Initialize filter optimizer
         if database_service:
-            self.filter_optimizer = FilterOptimizer(database_service)
+            self.filter_optimizer = FilterOptimizer(database_service, frame=frame)
 
         # Initialize regex search engine
         if database_service:
             self.regex_engine = RegexSearchEngine(
+                frame=frame,
                 database_service=database_service,
                 documents_service=documents_service,
             )

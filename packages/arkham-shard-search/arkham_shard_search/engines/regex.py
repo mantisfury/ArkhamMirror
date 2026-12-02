@@ -85,7 +85,7 @@ class RegexSearchEngine:
     This prevents memory blowup on large corpora.
     """
 
-    def __init__(self, database_service, documents_service=None, config=None):
+    def __init__(self, database_service, documents_service=None, config=None, frame=None):
         """
         Initialize regex search engine.
 
@@ -95,6 +95,7 @@ class RegexSearchEngine:
             config: Configuration dict (optional)
         """
         self._db = database_service
+        self._frame = frame
         self._documents_service = documents_service
         self._config = config or {}
         self._max_results = self._config.get("max_results", 1000)
@@ -202,9 +203,10 @@ class RegexSearchEngine:
             return RegexSearchResult(pattern=query.pattern, error="An organization is required")
         params: dict[str, Any] = {"pattern": pg_pattern, "owner": str(owner)}
 
-        if query.project_id:
+        project = query.project_id or (self._frame.active_project_id if self._frame else None)
+        if project:
             count_sql += " AND d.project_id = :project_id"
-            params["project_id"] = query.project_id
+            params["project_id"] = project
 
         if query.document_ids:
             count_sql += " AND d.id = ANY(:document_ids)"
@@ -238,7 +240,7 @@ class RegexSearchEngine:
             WHERE d.tenant_id = :owner AND c.text {regex_op} :pattern
         """
 
-        if query.project_id:
+        if project:
             search_sql += " AND d.project_id = :project_id"
 
         if query.document_ids:

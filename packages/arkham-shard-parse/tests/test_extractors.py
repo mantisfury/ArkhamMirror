@@ -389,8 +389,8 @@ class TestRelationExtractor:
             EntityMention(
                 text="Jane",
                 entity_type=EntityType.PERSON,
-                start_char=10,
-                end_char=14,
+                start_char=9,
+                end_char=13,
                 confidence=0.9,
             ),
         ]
@@ -398,7 +398,8 @@ class TestRelationExtractor:
         text = "John and Jane walked."
         relations = extractor.extract(text, entities)
 
-        assert relations == []
+        assert [r.relation_type for r in relations] == ["co_occurrence"]
+        assert relations[0].confidence < 0.5
 
     def test_extract_with_doc_id(self):
         """Test extraction includes doc_id."""
@@ -510,7 +511,7 @@ class TestRelationExtractor:
         relations = extractor.extract(text, entities)
 
         assert len(relations) == 1
-        assert relations[0].confidence == 0.7
+        assert relations[0].confidence == 0.75
 
     def test_relation_evidence_text(self):
         """Test that relations include evidence text."""

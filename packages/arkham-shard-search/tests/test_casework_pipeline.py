@@ -1,0 +1,218 @@
+"""Stored page, chunk and search integration on an isolated pgvector database."""
+import os
+from pathlib import Path
+from types import SimpleNamespace
+from uuid import uuid4
+
+import psycopg2
+from psycopg2 import sql
+import pytest
+from sqlalchemy.engine import make_url
+
+from arkham_frame.services.vectors import VectorService
+
+
+MIGRATION = (Path(__file__).resolve().parents[3] / "migrations" / "001_consolidation.sql").read_text(encoding="utf-8")
+
+
+@pytest.fixture
+def database(monkeypatch):
+    """Use a new database because the shipped SQL owns fixed schema names."""
+    test_url = os.environ.get("ARKHAM_TEST_DATABASE_URL")
+    if not test_url:
+        pytest.skip("Set ARKHAM_TEST_DATABASE_URL to a pgvector test server with CREATEDB")
+    monkeypatch.delenv("EMBED_MODEL", raising=False)
+    url = make_url(test_url).set(drivername="postgresql")
+    name = "test_arkham_vectors_" + uuid4().hex
+    admin = psycopg2.connect(url.render_as_string(hide_password=False))
+    admin.autocommit = True
+    with admin.cursor() as cursor:
+        cursor.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+    dsn = url.set(database=name).render_as_string(hide_password=False)
+    conn = psycopg2.connect(dsn)
+    conn.autocommit = True
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(MIGRATION)
+            yield dsn, cursor
+    finally:
+        conn.close()
+        with admin.cursor() as cursor:
+            cursor.execute(sql.SQL("DROP DATABASE {}").format(sql.Identifier(name)))
+        admin.close()
+
+
+@pytest.mark.asyncio
+async def test_reparse_case_and_search(database, monkeypatch):
+    """Use fixed vectors to test storage and retrieval independently of model downloads."""
+    from datetime import datetime
+    from unittest.mock import AsyncMock, Mock
+
+    from arkham_frame.middleware.tenant import get_current_tenant_id, set_current_tenant_id
+    from arkham_frame.services.database import DatabaseService
+    from arkham_frame.services.documents import DocumentService
+    from arkham_frame.services.entities import EntityService
+    from arkham_shard_documents.shard import DocumentsShard
+    from arkham_shard_embed import api as embed_api
+    from arkham_shard_embed.shard import EmbedShard
+    from arkham_shard_embed.workers.embed_worker import EmbedWorker
+    from arkham_shard_embed.storage import VectorStore
+    from arkham_shard_parse.shard import ParseShard
+    from arkham_shard_parse.chunker import TextChunker
+    from arkham_shard_parse.models import EntityMention, EntityType
+    from arkham_shard_search.engines import SemanticSearchEngine, KeywordSearchEngine, HybridSearchEngine
+    from arkham_shard_search.models import SearchQuery, SearchFilters, SortBy, SortOrder, DateRangeFilter
+
+    dsn, cursor = database
+    config = SimpleNamespace(database_url=dsn)
+    db = DatabaseService(config)
+    vectors = VectorService(config)
+    before = get_current_tenant_id()
+    owner = uuid4()
+    try:
+        await db.initialize()
+        await vectors.initialize()
+        documents = DocumentService(db=db)
+        entities = EntityService(db=db)
+        await documents.initialize()
+        await entities.initialize()
+        services = {"database": db, "documents": documents, "entities": entities, "vectors": vectors}
+        frame = SimpleNamespace(documents=documents, active_project_id="a", shards={},
+                                get_service=services.get, get_collection_name=lambda _: "arkham_documents")
+        cursor.execute("CREATE TABLE arkham_entity_mentions(document_id text, entity_id text, tenant_id uuid)")
+        for doc, case, tenant in [
+            ("report", "a", owner), ("unindexed", "a", owner),
+            ("other-case", "b", owner), ("other-org", "a", uuid4()),
+        ]:
+            cursor.execute("""
+                INSERT INTO arkham_frame.documents(id, filename, mime_type, tenant_id, project_id, created_at)
+                VALUES (%s,%s,'text/plain',%s,%s,'2020-01-02')
+            """, (doc, doc+'.txt', str(tenant), case))
+            if doc != "report":
+                cursor.execute("""
+                    INSERT INTO arkham_frame.chunks(id,document_id,chunk_index,text)
+                    VALUES (%s,%s,0,'Harbor')
+                """, ('c-'+doc, doc))
+        cursor.execute("INSERT INTO arkham_entity_mentions VALUES ('report','person',%s)", (str(owner),))
+
+        set_current_tenant_id(owner)
+        await documents.set_document_page_text("report", {1: "Ada Harbor.", 2: "Ada Lake."})
+        docs = DocumentsShard()
+        docs._frame, docs._db = frame, db
+        doc = await docs.update_document("report", title="Interview", tags=["review"])
+        assert doc.title == "Interview" and doc.filename == "report.txt" and doc.tags == ["review"]
+        assert await docs.get_document_count(search="Interview") == 1
+        assert await docs.get_document_count() == 2
+        assert await docs.get_document("other-org") is None
+
+        parser = ParseShard()
+        parser._frame = frame
+        parser.chunker = TextChunker()
+        parser.ner_extractor = Mock()
+        parser.ner_extractor.extract.side_effect = lambda *_: [
+            EntityMention("Ada", EntityType.PERSON, 0, 3, 0.95)]
+        parser.date_extractor = Mock(extract=Mock(return_value=[]))
+        parser.relation_extractor = Mock(extract=Mock(return_value=[]))
+
+        embed = EmbedShard()
+        embed.frame = frame
+        emb = [1.0] + [0.0] * 383
+        embed.embedding_manager = Mock(
+            get_model_info=Mock(return_value=SimpleNamespace(name="fixture", dimensions=384)),
+            embed_batch=Mock(side_effect=lambda texts, **_: [emb for _ in texts]),
+            embed_text=Mock(return_value=emb),
+        )
+        frame.shards["embed"] = embed
+        seen = {}
+        async def notify(event, payload, **_):
+            assert get_current_tenant_id() == owner
+            if event.startswith("parse."):
+                assert payload["tenant_id"] == str(owner)
+                seen[event] = payload
+            if event == "parse.document.completed":
+                await embed._on_parse_completed({"payload": payload})
+
+        services["events"] = Mock(emit=AsyncMock(side_effect=notify))
+        set_current_tenant_id(None)
+        original = await parser.parse_document("report")
+        again = await parser.parse_document("report")
+        assert get_current_tenant_id() is None
+        set_current_tenant_id(owner)
+        assert seen["parse.entity.extracted"]["complete"]
+        assert seen["parse.relationships.extracted"]["complete"]
+        assert again["chunk_ids"] == original["chunk_ids"] and len(original["chunk_ids"]) == 2
+        assert again["entity_ids"] == original["entity_ids"] and len(original["entity_ids"]) == 2
+        chunks = await documents.get_document_chunks("report")
+        assert [c.chunk_index for c in chunks] == [0, 1]
+        assert all(c.vector_id for c in chunks)
+        assert (await docs.get_document("report")).chunk_count == 2
+        worker = EmbedWorker(database_url=dsn)
+        worker._db_pool = vectors._pool
+        ids = await worker._store_embeddings([emb], "report", [chunks[0].id], 384, "fixture")
+        assert ids == [chunks[0].vector_id]
+        with pytest.raises(ValueError, match="changed"):
+            await worker._store_embeddings([emb], "report", ["invalid-chunk"], 384, "fixture")
+        cursor.execute("SELECT jsonb_typeof(payload) FROM arkham_vectors.embeddings")
+        assert cursor.fetchall() == [("object",), ("object",)]
+        # Some earlier releases encoded the object inside a JSON string.
+        cursor.execute("UPDATE arkham_vectors.embeddings SET payload=to_jsonb(payload::text)")
+        for key, value in [("_frame", frame), ("_db_service", db),
+                           ("_embedding_manager", embed.embedding_manager), ("_vector_store", VectorStore(vectors))]:
+            monkeypatch.setattr(embed_api, key, value)
+        assert (await embed_api.get_document_embeddings("report"))["count"] == 2
+        assert (await embed_api.get_documents_for_embedding(10, 0, True))["total"] == 1
+        assert (await embed_api.get_cache_stats())["total_chunks"] == 3
+        nearest = await embed_api.find_nearest(embed_api.NearestRequestBody(query=emb))
+        assert nearest.total == 2
+
+        sem = SemanticSearchEngine(vectors, database_service=db, frame=frame)
+        kw = KeywordSearchEngine(db, frame=frame)
+        hybrid = HybridSearchEngine(sem, kw)
+        for mode, total in [(kw, 2), (sem, 2), (hybrid, 3)]:
+            every = await mode.search(SearchQuery("Harbor", limit=10))
+            assert every.total == total
+            pages = [await mode.search(SearchQuery("Harbor", limit=1, offset=i)) for i in range(total+1)]
+            assert pages[-1] == [] and pages[-1].total == total
+            assert [p[0].chunk_id for p in pages[:-1]] == [p.chunk_id for p in every]
+            assert {p.doc_id for p in every} <= {"report", "unindexed"}
+        assert every.warning
+        filters = SearchFilters(tags=["review"], file_types=[".TXT"], project_ids=["a"],
+                                entity_ids=["person"], entity_types=["PERSON"], date_range=DateRangeFilter(
+                                    start=datetime(2019, 1, 1), end=datetime(2021, 1, 1)))
+        hits = await sem.search(SearchQuery("Harbor", filters=filters, sort_by=SortBy.DATE,
+                                            sort_order=SortOrder.ASC))
+        assert {p.page_number for p in hits} == {1, 2}
+        assert all(p.created_at.year == 2020 and p.title == "Interview" for p in hits)
+        assert not hits.warning
+        embed.embedding_manager.get_model_info.return_value.name = "different-model"
+        incompatible = await sem.search(SearchQuery("Harbor", filters=filters))
+        assert incompatible.total == 0 and incompatible.warning
+        embed.embedding_manager.get_model_info.return_value.name = "fixture"
+        assert not await kw.search(SearchQuery("Harbor", filters=SearchFilters(project_ids=["b"])))
+        assert not await sem.search(SearchQuery("Harbor", filters=SearchFilters(tags=["other"])))
+        assert not await sem.find_similar("report")
+        embed.embedding_manager.embed_text.return_value = []
+        fallback = await hybrid.search(SearchQuery("Harbor"))
+        assert fallback.total == 2 and fallback.warning
+        with pytest.raises(FileNotFoundError):
+            await parser.parse_document("other-org")
+
+        await documents.set_document_page_text("report", {1: "Ada Coast."})
+        await parser.parse_document("report")
+        cursor.execute("SELECT 1 FROM arkham_vectors.embeddings WHERE id=%s", (chunks[0].vector_id,))
+        assert cursor.fetchone() is None
+        assert (await kw.search(SearchQuery("Coast")))[0].doc_id == "report"
+
+        store = VectorStore(vectors)
+        name = "test_adapter"
+        assert await store.create_collection(name, 384)
+        assert name in await store.list_collections()
+        point_id = await store.upsert_vector(name, emb, {"tag": "one"})
+        assert (await store.search(name, emb, filters={"tag": "one"}))[0]["id"] == point_id
+        assert await store.delete_by_filter(name, {"tag": "one"})
+        assert not await store.search(name, emb, filters={"tag": "one"})
+        assert await store.delete_collection(name)
+    finally:
+        set_current_tenant_id(before)
+        await vectors.shutdown()
+        await db.shutdown()

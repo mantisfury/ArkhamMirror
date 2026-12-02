@@ -35,6 +35,7 @@ class DocumentMetadata(BaseModel):
     filename: str
     file_type: str
     file_size: int
+    processing_error: Optional[str] = None
     status: str  # uploaded, processing, processed, failed
     page_count: int = 0
     chunk_count: int = 0
@@ -128,6 +129,7 @@ def document_to_response(doc) -> DocumentMetadata:
         file_type=doc.file_type,
         file_size=doc.file_size,
         status=doc.status.value if hasattr(doc.status, 'value') else doc.status,
+        processing_error=doc.processing_error,
         page_count=doc.page_count,
         chunk_count=doc.chunk_count,
         entity_count=doc.entity_count,
@@ -187,7 +189,7 @@ async def list_documents(
         )
 
         # Get total count for pagination
-        total = await shard.get_document_count(status=status)
+        total = await shard.get_document_count(status=status, search=q, file_type=file_type, project_id=project_id)
 
         response = DocumentListResponse(
             items=[document_to_response(doc) for doc in documents],
@@ -199,8 +201,7 @@ async def list_documents(
         return response
     except Exception as e:
         logger.error(f"list_documents failed: {e}", exc_info=True)
-        # Return empty response on error instead of crashing
-        return DocumentListResponse(items=[], total=0, page=page, page_size=page_size)
+        raise
 
 
 @router.get("/items/{document_id}", response_model=DocumentMetadata)
