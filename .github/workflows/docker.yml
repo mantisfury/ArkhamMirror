@@ -29,7 +29,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       POSTGRES_PASSWORD: release_test_disposable
-      COMPOSE_FILE: docker-compose.yml:.github/tests/compose.local-db.yml
+      COMPOSE_FILE: docker-compose.yml:.github/tests/compose.offline.yml
     permissions:
       contents: read
       packages: write
@@ -135,40 +135,23 @@ jobs:
           ARKHAM_TEST_SETUP_TOKEN="$(docker compose exec -T app python -m arkham_frame.auth.bootstrap)" \
             python3 .github/tests/template_smoke.py
           docker compose exec -T -e ARKHAM_TEST_OWNER_PASSWORD app python - < .github/tests/ocr_smoke.py
+          docker compose exec -T -e ARKHAM_TEST_OWNER_PASSWORD app python - create < .github/tests/casework_smoke.py
+          docker compose restart app
+          docker compose up -d --no-build --wait --wait-timeout 240
+          docker compose exec -T -e ARKHAM_TEST_OWNER_PASSWORD app python - restart < .github/tests/casework_smoke.py
           docker compose exec -T -e ARKHAM_TEST_DATABASE_URL=postgresql://arkham:release_test_disposable@postgres:5432/arkhamdb \
             app python - < .github/tests/document_smoke.py
 
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-
-      - name: Test sandbox, organization isolation and shared document workflows
-        env:
-          ARKHAM_TEST_DATABASE_URL: postgresql://arkham:release_test_disposable@127.0.0.1:5432/arkham_release_tests
+      - name: Run all backend suites against the installed release candidate
         run: |
           docker compose exec -T postgres createdb -U arkham arkham_release_tests
-          python3 -m venv "$RUNNER_TEMP/arkham-tests"
-          source "$RUNNER_TEMP/arkham-tests/bin/activate"
-          pip install './packages/arkham-frame[dev]' './packages/arkham-shard-templates[dev]' \
-            './packages/arkham-shard-reports[dev]' './packages/arkham-shard-letters[dev]' './packages/arkham-shard-packets[dev]'
-          python -m pytest -q packages/arkham-shard-templates/tests
-          python -m pytest -q packages/arkham-frame/tests/test_template_auth.py \
-            packages/arkham-frame/tests/test_tenant_isolation.py packages/arkham-frame/tests/test_vector_collection_bootstrap.py
-          export PYTHONPATH="$(printf '%s:' "$PWD"/packages/arkham-*)${PYTHONPATH:-}"
-          python -m pytest -q packages/arkham-frame/tests/test_release_access.py packages/arkham-frame/tests/test_operator_maintenance.py packages/arkham-frame/tests/test_provider_security.py packages/arkham-frame/tests/test_request_limits.py packages/arkham-shard-ach/tests/test_matrix_ownership.py
-          python -m pytest -q packages/arkham-frame/tests/test_event_bus.py packages/arkham-frame/tests/test_document_event_privacy.py
-          python -m pytest -q packages/arkham-shard-reports/tests
-          python -m pytest -q packages/arkham-shard-letters/tests
-          python -m pytest -q packages/arkham-shard-packets/tests
-          pip install './packages/arkham-shard-export' './packages/arkham-shard-search' \
-            './packages/arkham-shard-ingest' './packages/arkham-shard-media-forensics'
-          python -m pytest -q --import-mode=importlib \
-            packages/arkham-shard-ingest/tests/test_security_file_limits.py \
-            packages/arkham-shard-export/tests/test_security_spreadsheet_cells.py \
-            packages/arkham-shard-media-forensics/tests/test_security_evidence_paths.py \
-            packages/arkham-shard-search/tests/test_security_query_limits.py \
-            packages/arkham-shard-graph/tests/test_authenticated_sources.py \
-            packages/arkham-shard-export/tests/test_sibling_api.py
+          docker run --rm --network "container:$(docker compose ps -q app)" \
+            --entrypoint sh -w /review -v "$PWD:/review:ro" \
+            -e ARKHAM_TEST_DATABASE_URL=postgresql://arkham:release_test_disposable@postgres:5432/arkham_release_tests \
+            -e ARKHAM_OFFLINE_MODE=true -e HF_HUB_OFFLINE=1 shattered:local -ec '
+              pip install --target=/tmp/harness pytest==9.2.0 pytest-asyncio==1.5.0
+              PYTHONPATH=/tmp/harness python .github/tests/all_packages.py
+            '
 
       - name: Rehearse upgrade and restore on disposable volumes
         run: bash .github/tests/upgrade_security.sh shattered:local
