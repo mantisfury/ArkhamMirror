@@ -13,7 +13,8 @@ import json
 from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
-from ..middleware.tenant import get_current_tenant_id
+from fastapi import HTTPException
+from ..middleware.tenant import browser_project, get_current_tenant_id
 
 logger = logging.getLogger(__name__)
 
@@ -198,7 +199,19 @@ class ProjectService:
     def active_project_id(self) -> Optional[str]:
         if not self._initialized or get_current_tenant_id() is None:
             return None
+        selection = browser_project.get()
+        if selection == "global":
+            return None
         with self.db._engine.connect() as conn:
+            if selection is not None:
+                valid = conn.execute(text("""
+                    SELECT id FROM arkham_frame.projects
+                    WHERE tenant_id=:tenant AND id=:id
+                      AND coalesce(settings->>'status', 'active') <> 'archived'
+                """), {"tenant": self._tenant(), "id": selection}).scalar_one_or_none()
+                if not valid:
+                    raise HTTPException(409, "Case unavailable. Select a case or Global in this tab.")
+                return valid
             return conn.execute(text("""
                 SELECT id FROM arkham_frame.projects WHERE tenant_id=:tenant AND selected
             """), {"tenant": self._tenant()}).scalar_one_or_none()
@@ -217,6 +230,11 @@ class ProjectService:
                 """), params).first()
                 if not found:
                     return False
+            if browser_project.get() is not None:
+                # Confirm only this request. The shell saves the returned case
+                # in this tab; other tabs and the API default stay unchanged.
+                browser_project.set(project_id or "global")
+                return True
             conn.execute(text("""
                 UPDATE arkham_frame.projects SET selected=false WHERE tenant_id=:tenant AND selected
             """), params)

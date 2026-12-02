@@ -50,7 +50,7 @@ export function ProjectSelector() {
       >
         <Icon name="FolderOpen" size={16} />
         <span className="project-name">
-          {activeProject ? activeProject.name : 'Global'}
+          {error ? 'Choose a case' : activeProject ? activeProject.name : 'Global'}
         </span>
         <Icon name={isOpen ? 'ChevronUp' : 'ChevronDown'} size={14} />
       </button>
@@ -58,7 +58,7 @@ export function ProjectSelector() {
       {isOpen && (
         <div className="project-selector-dropdown">
           <div className="dropdown-header">
-            <span>Shared project for new uploads</span>
+            <span>Case for this tab</span>
           </div>
 
           <div className="dropdown-options">

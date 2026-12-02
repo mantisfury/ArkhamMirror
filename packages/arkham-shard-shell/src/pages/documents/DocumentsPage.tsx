@@ -1,3 +1,4 @@
+import { useProject } from '../../context/ProjectContext';
 import { authenticatedFetch } from '../../utils/api';
 /**
  * DocumentsPage - Document browser and viewer
@@ -76,6 +77,11 @@ function formatDate(dateString: string): string {
 }
 
 export function DocumentsPage() {
+  const { activeProjectId } = useProject();
+  return <ProjectDocuments key={activeProjectId ?? 'global'} />;
+}
+
+function ProjectDocuments() {
   const [searchParams, setSearchParams] = useSearchParams();
   const { toast } = useToast();
   const [selectedDoc, setSelectedDoc] = useState<string | null>(null);

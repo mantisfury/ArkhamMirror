@@ -116,12 +116,19 @@ class IntakeManager:
             logger.warning(f"Path {absolute_path} is not under {self.data_silo_path}")
             return str(absolute_path)
 
+    def upload_destination(self) -> str:
+        """Snapshot this request's validated case, including explicit Global."""
+        if not self._shard or not get_current_tenant_id():
+            return "global"
+        return self._shard._frame.active_project_id or "global"
+
     async def receive_file(
         self,
         file: BinaryIO,
         filename: str,
         priority: JobPriority = JobPriority.USER,
         ocr_mode: str | None = None,
+        *, destination: str | None = None,
     ) -> IngestJob:
         """
         Receive an uploaded file and create an ingest job.
@@ -138,8 +145,8 @@ class IntakeManager:
         """
         current_tenant = get_current_tenant_id()
         owner = str(current_tenant) if current_tenant else None
-        project_id = self._shard._frame.active_project_id if self._shard and owner else None
-        project_id = str(project_id) if project_id else None
+        destination = destination if destination is not None else self.upload_destination()
+        project_id = None if destination == "global" else str(destination)
 
         # Use request-level ocr_mode if provided, otherwise fall back to instance default
         effective_ocr_mode = ocr_mode if ocr_mode else self.ocr_mode
@@ -268,6 +275,7 @@ class IntakeManager:
         files: list[tuple[BinaryIO, str]],
         priority: JobPriority = JobPriority.BATCH,
         ocr_mode: str | None = None,
+        *, destination: str | None = None,
     ) -> IngestBatch:
         """
         Receive multiple files as a batch.
@@ -287,9 +295,12 @@ class IntakeManager:
             total_files=len(files),
         )
 
+        destination = destination if destination is not None else self.upload_destination()
         for file, filename in files:
             try:
-                job = await self.receive_file(file, filename, priority, ocr_mode=ocr_mode)
+                job = await self.receive_file(
+                    file, filename, priority, ocr_mode=ocr_mode, destination=destination,
+                )
                 batch.jobs.append(job)
                 batch.failed += int(job.status in (JobStatus.FAILED, JobStatus.DEAD))
                 batch.completed += int(job.status == JobStatus.COMPLETED)

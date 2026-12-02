@@ -138,6 +138,7 @@ export type OcrMode = 'auto' | 'paddle_only' | 'qwen_only';
 
 export async function uploadFile(
   file: File,
+  destination: string,
   priority: 'user' | 'batch' = 'user',
   ocrMode: OcrMode = 'auto'
 ): Promise<UploadResponse> {
@@ -148,12 +149,14 @@ export async function uploadFile(
 
   return fetchAPI<UploadResponse>('/upload', {
     method: 'POST',
+    headers: { 'X-Arkham-Destination': destination },
     body: formData,
   });
 }
 
 export async function uploadBatch(
   files: File[],
+  destination: string,
   priority: 'user' | 'batch' = 'batch',
   ocrMode: OcrMode = 'auto'
 ): Promise<BatchUploadResponse> {
@@ -164,6 +167,7 @@ export async function uploadBatch(
 
   return fetchAPI<BatchUploadResponse>('/upload/batch', {
     method: 'POST',
+    headers: { 'X-Arkham-Destination': destination },
     body: formData,
   });
 }
@@ -214,11 +218,11 @@ export function useUpload() {
   const [error, setError] = useState<Error | null>(null);
 
   const upload = useCallback(
-    async (file: File, priority: 'user' | 'batch' = 'user', ocrMode: OcrMode = 'auto') => {
+    async (file: File, destination: string, priority: 'user' | 'batch' = 'user', ocrMode: OcrMode = 'auto') => {
       setLoading(true);
       setError(null);
       try {
-        const result = await uploadFile(file, priority, ocrMode);
+        const result = await uploadFile(file, destination, priority, ocrMode);
         return result;
       } catch (err) {
         const error = err instanceof Error ? err : new Error('Upload failed');
@@ -242,11 +246,11 @@ export function useUploadBatch() {
   const [error, setError] = useState<Error | null>(null);
 
   const uploadBatchFiles = useCallback(
-    async (files: File[], priority: 'user' | 'batch' = 'batch', ocrMode: OcrMode = 'auto') => {
+    async (files: File[], destination: string, priority: 'user' | 'batch' = 'batch', ocrMode: OcrMode = 'auto') => {
       setLoading(true);
       setError(null);
       try {
-        const result = await uploadBatch(files, priority, ocrMode);
+        const result = await uploadBatch(files, destination, priority, ocrMode);
         return result;
       } catch (err) {
         const error = err instanceof Error ? err : new Error('Batch upload failed');

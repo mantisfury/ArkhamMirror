@@ -6,10 +6,11 @@ import os
 from pathlib import Path
 from typing import Annotated, Literal
 
-from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
+from fastapi import APIRouter, File, Form, Header, HTTPException, Query, UploadFile
 from pydantic import BaseModel
 
 from arkham_frame.file_limits import SizeLimitExceeded
+from arkham_frame.middleware.tenant import browser_project
 from .intake import IntakeManager, ValidationError
 from .models import JobPriority, JobStatus
 
@@ -161,11 +162,24 @@ class QueueStatsResponse(BaseModel):
 # --- Endpoints ---
 
 
+def _destination(expected: str | None, browser: bool):
+    selection = browser_project.get()
+    if browser or selection is not None:
+        if not expected or expected != selection:
+            raise HTTPException(409, "Confirm the upload destination in this tab and try again.")
+    actual = _intake_manager.upload_destination()
+    if expected is not None and actual != expected:
+        raise HTTPException(409, "Upload destination changed. Confirm the case and try again.")
+    return actual
+
+
 @router.post("/upload", response_model=UploadResponse)
 async def upload_file(
     file: UploadFile = File(...),
     priority: str = Form("user"),
     ocr_mode: str = Form("auto"),
+    destination: Annotated[str | None, Header(alias="X-Arkham-Destination")] = None,
+    fetch_site: Annotated[str | None, Header(alias="Sec-Fetch-Site")] = None,
 ):
     """
     Upload a single file for ingestion.
@@ -194,6 +208,7 @@ async def upload_file(
     try:
         job = await _intake_manager.receive_file(
             file=file.file, filename=file.filename, priority=job_priority, ocr_mode=ocr_mode,
+            destination=_destination(destination, fetch_site is not None),
         )
     except SizeLimitExceeded as exc:
         raise HTTPException(status_code=413, detail=str(exc)) from exc
@@ -241,6 +256,8 @@ async def upload_batch(
     files: list[UploadFile] = File(...),
     priority: str = Form("batch"),
     ocr_mode: str = Form("auto"),
+    destination: Annotated[str | None, Header(alias="X-Arkham-Destination")] = None,
+    fetch_site: Annotated[str | None, Header(alias="Sec-Fetch-Site")] = None,
 ):
     """
     Upload multiple files as a batch.
@@ -274,7 +291,10 @@ async def upload_batch(
     if sum(f.size for f in files) > _intake_manager.max_file_size:
         raise HTTPException(status_code=413, detail="Batch exceeds the configured ingestion limit")
     file_tuples = [(f.file, f.filename) for f in files]
-    batch = await _intake_manager.receive_batch(file_tuples, job_priority, ocr_mode=ocr_mode)
+    batch = await _intake_manager.receive_batch(
+        file_tuples, job_priority, ocr_mode=ocr_mode,
+        destination=_destination(destination, fetch_site is not None),
+    )
 
     # Dispatch all jobs with staggering for large batches
     use_staggering = len(batch.jobs) > BATCH_STAGGER_THRESHOLD
