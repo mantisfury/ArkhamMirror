@@ -186,3 +186,84 @@ async def test_upgrade_keeps_existing_accounts_and_previous_org_boundary(release
             assert await session.scalar(select(User.tenant_id).where(User.email == "existing@example.org")) == original.id
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_project_assignment_survives_restart_and_is_scoped(release_db_url, monkeypatch):
+    from types import SimpleNamespace
+
+    from fastapi import Request
+
+    from arkham_frame.api.projects import router
+    from arkham_frame.frame import ArkhamFrame
+    from arkham_frame.middleware.tenant import set_current_tenant_id
+    from arkham_frame.services.database import DatabaseService
+    from arkham_frame.services.documents import DocumentService, DocumentError
+    from arkham_frame.services.projects import ProjectService
+    from arkham_shard_projects.shard import ProjectsShard
+
+    db = DatabaseService(SimpleNamespace(
+        database_url=release_db_url.set(drivername="postgresql").render_as_string(hide_password=False)
+    ))
+    await db.initialize()
+    previous_tenant = get_current_tenant_id()
+    tenant, owner = uuid.uuid4(), uuid.uuid4()
+    try:
+        set_current_tenant_id(tenant)
+        monkeypatch.setattr("arkham_frame.frame._frame_instance", None)
+        frame = ArkhamFrame()
+        monkeypatch.setattr("arkham_frame.main.get_frame", lambda: frame)
+
+        async def identity(request: Request):
+            request.state.user = SimpleNamespace(id=owner)
+
+        frame.app = FastAPI(dependencies=[Depends(identity)])
+        frame.db = db
+        frame.documents = DocumentService(db)
+        await frame.documents.initialize()
+        frame.projects = ProjectService(db)
+        await frame.projects.initialize()
+        shard = ProjectsShard()
+        await shard.initialize(frame)
+        frame.app.include_router(router, prefix="/api/projects")
+        frame.app.include_router(shard.get_routes())
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=frame.app), base_url="http://test/api/projects/"
+        ) as api:
+            response = await api.post("", json={"name": "Case A", "create_collections": False})
+            assert response.is_success, response.text
+            case = response.json()["id"]
+            assert (await api.put("active", json={"project_id": case})).json()["project_id"] == case
+            restarted = ProjectService(db)
+            await restarted.initialize()
+            assert restarted.active_project_id == case
+
+            doc = await frame.documents.create_document("test.txt", b"sample", project_id=case)
+            assert (await api.get(case + "/stats")).json()["document_count"] == 1
+            assert (await api.get(case + "/documents")).json()[0]["document_id"] == doc.id
+            assert (await api.get("list?search=case")).json()["items"][0]["document_count"] == 1
+            assert (await api.get("options")).json()["total"] == 1
+            assert (await api.get(case + "/members")).json() == []
+            assert (await api.delete(case + "/documents/" + doc.id)).is_success
+            assert (await api.get(case + "/stats")).json()["document_count"] == 0
+            assert (await api.post(case + "/documents", json={"document_id": doc.id})).is_success
+
+            set_current_tenant_id(uuid.uuid4())
+            assert restarted.active_project_id is None
+            assert (await api.get(case)).status_code == 404
+            assert (await api.put("active", json={"project_id": case})).status_code == 404
+            with pytest.raises(DocumentError):
+                await frame.documents.create_document("other.txt", b"sample", project_id=case)
+
+            set_current_tenant_id(tenant)
+            assert (await api.post(case + "/archive")).is_success
+            assert restarted.active_project_id is None
+            assert (await api.get("options")).json()["total"] == 0
+            assert (await api.put("active", json={"project_id": case})).status_code == 404
+            assert (await api.post(case + "/restore")).is_success
+            assert (await api.delete(case)).is_success
+            assert (await frame.documents.get_document(doc.id)).project_id is None
+    finally:
+        set_current_tenant_id(previous_tenant)
+        await db.shutdown()

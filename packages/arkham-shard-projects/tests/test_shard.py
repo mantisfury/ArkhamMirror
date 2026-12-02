@@ -5,6 +5,10 @@ Tests for ProjectsShard with mocked Frame services.
 """
 
 import pytest
+from uuid import uuid4
+
+from arkham_frame.middleware.tenant import set_current_tenant_id
+from arkham_frame.services.projects import Project as FrameProject, ProjectService
 from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock
 
@@ -24,6 +28,7 @@ def mock_db():
     """Create a mock database service."""
     db = AsyncMock()
     db.execute = AsyncMock()
+    db.execute_affected = AsyncMock(return_value=1)
     db.fetch_one = AsyncMock(return_value=None)
     db.fetch_all = AsyncMock(return_value=[])
     return db
@@ -43,10 +48,23 @@ def mock_events():
 def mock_frame(mock_db, mock_events):
     """Create a mock Frame with all services."""
     frame = MagicMock()
+    frame.get_service.return_value = None
+    frame.projects = AsyncMock(spec=ProjectService)
+    frame.projects.list_projects.return_value = ([], 0)
+    frame.projects.delete_project.return_value = True
+    def record(name, description="", settings=None, metadata=None):
+        return FrameProject("proj-1", name, description, datetime.utcnow(), datetime.utcnow(),
+                            settings or {}, metadata or {})
+    frame.projects.create_project.side_effect = record
+    frame.projects.get_project.return_value = record("Test Project")
     frame.database = mock_db
     frame.db = mock_db
     frame.events = mock_events
-    return frame
+    set_current_tenant_id(uuid4())
+    try:
+        yield frame
+    finally:
+        set_current_tenant_id(None)
 
 
 @pytest.fixture
@@ -97,16 +115,13 @@ class TestInitialization:
         assert shard._initialized is True
 
     @pytest.mark.asyncio
-    async def test_schema_creation(self, mock_frame):
-        """Test database schema is created on initialization."""
+    async def test_uses_frame_project_store(self, mock_frame):
+        """No second project registry is created."""
         shard = ProjectsShard()
         await shard.initialize(mock_frame)
 
-        # Verify execute was called for table creation
-        assert mock_frame.database.execute.called
-        calls = [str(call) for call in mock_frame.database.execute.call_args_list]
-        # Check for table creation calls
-        assert any("arkham_projects" in str(call) for call in calls)
+        assert shard._projects is mock_frame.projects
+        mock_frame.database.execute.assert_not_awaited()
 
     @pytest.mark.asyncio
     async def test_shutdown(self, initialized_shard, mock_frame):
@@ -164,19 +179,6 @@ class TestProjectCRUD:
     @pytest.mark.asyncio
     async def test_get_project_found(self, initialized_shard, mock_frame):
         """Test getting an existing project."""
-        mock_frame.database.fetch_one.return_value = {
-            "id": "proj-1",
-            "name": "Test Project",
-            "description": "",
-            "status": "active",
-            "owner_id": "system",
-            "created_at": datetime.utcnow().isoformat(),
-            "updated_at": datetime.utcnow().isoformat(),
-            "settings": "{}",
-            "metadata": "{}",
-            "member_count": 0,
-            "document_count": 0,
-        }
 
         project = await initialized_shard.get_project("proj-1")
         assert project is not None
@@ -186,7 +188,7 @@ class TestProjectCRUD:
     @pytest.mark.asyncio
     async def test_get_project_not_found(self, initialized_shard, mock_frame):
         """Test getting a non-existent project."""
-        mock_frame.database.fetch_one.return_value = None
+        mock_frame.projects.get_project.return_value = None
 
         project = await initialized_shard.get_project("nonexistent")
         assert project is None
@@ -202,19 +204,6 @@ class TestProjectCRUD:
     @pytest.mark.asyncio
     async def test_update_project(self, initialized_shard, mock_frame):
         """Test updating a project."""
-        mock_frame.database.fetch_one.return_value = {
-            "id": "proj-1",
-            "name": "Old Name",
-            "description": "",
-            "status": "active",
-            "owner_id": "system",
-            "created_at": datetime.utcnow().isoformat(),
-            "updated_at": datetime.utcnow().isoformat(),
-            "settings": "{}",
-            "metadata": "{}",
-            "member_count": 0,
-            "document_count": 0,
-        }
 
         project = await initialized_shard.update_project(
             "proj-1",
@@ -330,6 +319,7 @@ class TestStatistics:
     @pytest.mark.asyncio
     async def test_get_statistics(self, initialized_shard):
         """Test getting project statistics."""
+        initialized_shard._db.fetch_one.return_value = {"active": 0, "recent": 0}
         stats = await initialized_shard.get_statistics()
 
         assert stats.total_projects == 0
@@ -337,7 +327,7 @@ class TestStatistics:
     @pytest.mark.asyncio
     async def test_get_count(self, initialized_shard, mock_frame):
         """Test getting project count."""
-        mock_frame.database.fetch_one.return_value = {"count": 42}
+        mock_frame.projects.list_projects.return_value = ([], 42)
 
         count = await initialized_shard.get_count()
         assert count == 42

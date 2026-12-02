@@ -9,6 +9,7 @@ import { authenticatedFetch } from '../../utils/api';
 
 import { useState, useCallback, useEffect } from 'react';
 import { Icon } from '../../components/common/Icon';
+import { useProject } from '../../context/ProjectContext';
 import { useToast } from '../../context/ToastContext';
 import { usePaginatedFetch } from '../../hooks';
 import './ProjectsPage.css';
@@ -75,7 +76,7 @@ export function ProjectsPage() {
   const [embeddingModels, setEmbeddingModels] = useState<EmbeddingModel[]>([]);
 
   // Fetch projects with usePaginatedFetch
-  const { items: projects, total, loading, error, refetch } = usePaginatedFetch<Project>(
+  const { items: projects, total, loading, error, refetch: refetchPage } = usePaginatedFetch<Project>(
     '/api/projects/',
     {
       params: {
@@ -92,6 +93,13 @@ export function ProjectsPage() {
       .then(data => setEmbeddingModels(data))
       .catch(err => console.error('Failed to fetch embedding models:', err));
   }, []);
+
+  const { refreshProjects, refreshActiveProject } = useProject();
+  const refetch = useCallback(() => {
+    refetchPage();
+    refreshProjects();
+    refreshActiveProject();
+  }, [refetchPage, refreshProjects, refreshActiveProject]);
 
   const handleCreateProject = useCallback(async (
     name: string,

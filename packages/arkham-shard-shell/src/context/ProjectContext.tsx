@@ -3,10 +3,12 @@ import { authenticatedFetch } from '../utils/api';
  * ProjectContext - Active project management
  *
  * Tracks the currently active project and provides methods to change it.
- * All embedding and search operations route to the active project's collections.
+ * The current selection is shared by the organization.
  */
 
 import { createContext, useContext, useState, useCallback, ReactNode } from 'react';
+import { useAuth } from './AuthContext';
+import { useShell } from './ShellContext';
 import { useFetch } from '../hooks/useFetch';
 
 export interface Project {
@@ -60,6 +62,14 @@ interface ProjectContextValue {
 const ProjectContext = createContext<ProjectContextValue | null>(null);
 
 export function ProjectProvider({ children }: { children: ReactNode }) {
+  const { user } = useAuth();
+  return <UserProjects key={user?.id ?? 'anonymous'}>{children}</UserProjects>;
+}
+
+function UserProjects({ children }: { children: ReactNode }) {
+  const { isAuthenticated } = useAuth();
+  const { shards } = useShell();
+  const enabled = isAuthenticated && shards.some(s => s.name === 'projects');
   const [settingProject, setSettingProject] = useState(false);
   const [setError, setSetError] = useState<Error | null>(null);
 
@@ -69,7 +79,7 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
     loading: activeLoading,
     error: activeError,
     refetch: refreshActiveProject,
-  } = useFetch<ActiveProjectResponse>('/api/projects/active');
+  } = useFetch<ActiveProjectResponse>(enabled ? '/api/projects/active' : null);
 
   // Fetch all projects for the selector
   const {
@@ -77,7 +87,7 @@ export function ProjectProvider({ children }: { children: ReactNode }) {
     loading: projectsLoading,
     error: projectsError,
     refetch: refreshProjects,
-  } = useFetch<ProjectsListResponse>('/api/projects/?page_size=100');
+  } = useFetch<ProjectsListResponse>(enabled ? '/api/projects/options' : null);
 
   // Set active project
   const setActiveProject = useCallback(async (projectId: string | null): Promise<boolean> => {

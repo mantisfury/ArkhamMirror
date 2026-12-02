@@ -3,9 +3,10 @@ Project API endpoints.
 """
 
 from dataclasses import asdict
-from fastapi import APIRouter, HTTPException, Query
-from pydantic import BaseModel
-from typing import Dict, Any, List, Optional
+from fastapi import APIRouter, HTTPException, Query, Request
+from pydantic import BaseModel, Field
+from typing import Dict, Any, List, Optional, Literal
+from ..services.projects import ProjectExistsError
 
 router = APIRouter()
 
@@ -15,6 +16,8 @@ DEFAULT_EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 
 def _project_to_dict(project) -> Dict[str, Any]:
     """Convert a Project dataclass to a dictionary with all expected fields."""
+    if project is None:
+        raise HTTPException(status_code=404, detail="Project not found")
     result = asdict(project)
     # Convert datetime objects to ISO strings
     if "created_at" in result and result["created_at"]:
@@ -38,7 +41,7 @@ class SetActiveProjectRequest(BaseModel):
 
 class CreateProjectRequest(BaseModel):
     """Request body for creating a project."""
-    name: str
+    name: str = Field(min_length=1, max_length=255)
     description: Optional[str] = None
     embedding_model: Optional[str] = None
     create_collections: bool = True
@@ -46,7 +49,8 @@ class CreateProjectRequest(BaseModel):
 
 class UpdateProjectRequest(BaseModel):
     """Request body for updating a project."""
-    name: Optional[str] = None
+    status: Optional[Literal["active", "archived", "completed", "on_hold"]] = None
+    name: Optional[str] = Field(default=None, min_length=1, max_length=255)
     description: Optional[str] = None
 
 
@@ -56,7 +60,7 @@ async def list_projects(
     page: int = Query(default=1, ge=1),
     page_size: int = Query(default=50, ge=1, le=200),
     # Also accept limit/offset for backwards compatibility
-    limit: Optional[int] = Query(default=None, le=200),
+    limit: Optional[int] = Query(default=None, ge=1, le=200),
     offset: Optional[int] = Query(default=None, ge=0),
     status: Optional[str] = Query(default=None),
     search: Optional[str] = Query(default=None),
@@ -74,6 +78,7 @@ async def list_projects(
     effective_offset = offset if offset is not None else (page - 1) * page_size
 
     projects, total = await frame.projects.list_projects(
+        status=status, search=search,
         limit=effective_limit,
         offset=effective_offset,
     )
@@ -96,97 +101,58 @@ async def list_projects(
 # === Active Project Endpoints (must be before /{project_id} routes) ===
 
 
+@router.get("/options")
+async def project_options():
+    from ..main import get_frame
+    items = await get_frame().projects.selector_options()
+    return {"items": items, "total": len(items)}
+
+
+@router.get("/count")
+async def project_count(status: Optional[str] = None):
+    from ..main import get_frame
+    _, total = await get_frame().projects.list_projects(limit=0, status=status)
+    return {"count": total}
+
+
+@router.get("/health")
+async def project_health():
+    from ..main import get_frame
+    if not get_frame().projects:
+        raise HTTPException(status_code=503, detail="Project service unavailable")
+    return {"status": "healthy", "shard": "projects"}
+
+
 @router.get("/active")
 async def get_active_project() -> Dict[str, Any]:
-    """Get the currently active project."""
     from ..main import get_frame
 
     frame = get_frame()
-
-    if not frame.active_project_id:
-        return {
-            "active": False,
-            "project_id": None,
-            "project": None,
-            "collections": frame.get_project_collections(),
-        }
-
-    # Get project details
-    project = None
-    if frame.projects:
-        try:
-            proj = await frame.projects.get_project(frame.active_project_id)
-            project = _project_to_dict(proj)
-        except Exception:
-            pass
-
+    project = await frame.get_active_project()
     return {
-        "active": True,
-        "project_id": frame.active_project_id,
-        "project": project,
-        "collections": frame.get_project_collections(),
+        "active": project is not None,
+        "project_id": project.id if project else None,
+        "project": _project_to_dict(project) if project else None,
+        "collections": frame.get_project_collections(project.id if project else None),
     }
 
 
 @router.put("/active")
 async def set_active_project(request: SetActiveProjectRequest) -> Dict[str, Any]:
-    """Set the active project for routing operations."""
     from ..main import get_frame
-    from ..services import ProjectNotFoundError
 
     frame = get_frame()
-
-    if request.project_id is None:
-        # Clear active project
-        await frame.set_active_project(None)
-        return {
-            "success": True,
-            "active": False,
-            "project_id": None,
-            "project": None,
-            "collections": frame.get_project_collections(),
-            "message": "Active project cleared - using global collections",
-        }
-
-    # Verify project exists
-    if frame.projects:
-        try:
-            await frame.projects.get_project(request.project_id)
-        except ProjectNotFoundError:
-            raise HTTPException(
-                status_code=404,
-                detail=f"Project {request.project_id} not found"
-            )
-
-    # Set active project
-    success = await frame.set_active_project(request.project_id)
-    if not success:
-        raise HTTPException(
-            status_code=400,
-            detail=f"Failed to set active project {request.project_id}"
-        )
-
-    # Get project details
-    project = None
-    if frame.projects:
-        try:
-            proj = await frame.projects.get_project(request.project_id)
-            project = _project_to_dict(proj)
-        except Exception:
-            pass
-
-    return {
-        "success": True,
-        "active": True,
-        "project_id": request.project_id,
-        "project": project,
-        "collections": frame.get_project_collections(),
-        "message": f"Active project set to {project['name'] if project else request.project_id}",
-    }
+    if not frame.projects:
+        raise HTTPException(status_code=503, detail="Project service unavailable")
+    if not await frame.set_active_project(request.project_id):
+        raise HTTPException(status_code=404, detail="Project unavailable or archived")
+    active = await get_active_project()
+    message = "Active project changed" if active["active"] else "Active project cleared"
+    return {"success": True, "message": message, **active}
 
 
 @router.post("/")
-async def create_project(request: CreateProjectRequest) -> Dict[str, Any]:
+async def create_project(request: CreateProjectRequest, req: Request) -> Dict[str, Any]:
     """Create a new project with optional embedding model and vector collections."""
     from ..main import get_frame
     from ..services import ProjectExistsError
@@ -203,6 +169,7 @@ async def create_project(request: CreateProjectRequest) -> Dict[str, Any]:
 
     # Build settings with embedding config
     settings = {
+        "owner_id": str(req.state.user.id),
         "embedding_model": embedding_model,
         "embedding_dimensions": embedding_dimensions,
     }
@@ -286,6 +253,8 @@ async def get_project(project_id: str) -> Dict[str, Any]:
         if project is None:
             raise HTTPException(status_code=404, detail=f"Project {project_id} not found")
         return _project_to_dict(project)
+    except ProjectExistsError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     except ProjectNotFoundError:
         raise HTTPException(status_code=404, detail=f"Project {project_id} not found")
 
@@ -305,8 +274,11 @@ async def _do_update_project(project_id: str, request: UpdateProjectRequest) -> 
             project_id=project_id,
             name=request.name,
             description=request.description,
+            settings={"status": request.status} if request.status else None,
         )
         return _project_to_dict(project)
+    except ProjectExistsError as error:
+        raise HTTPException(status_code=409, detail=str(error)) from error
     except ProjectNotFoundError:
         raise HTTPException(status_code=404, detail=f"Project {project_id} not found")
 
@@ -334,7 +306,10 @@ async def delete_project(project_id: str) -> Dict[str, str]:
     if not frame.projects:
         raise HTTPException(status_code=503, detail="Project service unavailable")
 
-    # Delete vector collections first
+    if not await frame.projects.delete_project(project_id):
+        raise HTTPException(status_code=404, detail="Project not found")
+
+    # Delete vector collections for the confirmed project only.
     if hasattr(frame, "vectors") and frame.vectors:
         collection_prefix = f"project_{project_id}"
         collection_types = ["documents", "chunks", "entities"]
@@ -346,11 +321,7 @@ async def delete_project(project_id: str) -> Dict[str, str]:
             except Exception:
                 pass  # Collection may not exist
 
-    try:
-        await frame.projects.delete_project(project_id)
-        return {"status": "deleted", "project_id": project_id}
-    except ProjectNotFoundError:
-        raise HTTPException(status_code=404, detail=f"Project {project_id} not found")
+    return {"status": "deleted", "project_id": project_id}
 
 
 @router.post("/{project_id}/archive")
@@ -367,6 +338,8 @@ async def archive_project(project_id: str) -> Dict[str, Any]:
     try:
         # Update project settings with archived status
         project = await frame.projects.get_project(project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found")
         settings = project.settings or {}
         settings['status'] = 'archived'
         await frame.projects.update_project(project_id=project_id, settings=settings)
@@ -390,6 +363,8 @@ async def restore_project(project_id: str) -> Dict[str, Any]:
     try:
         # Update project settings with active status
         project = await frame.projects.get_project(project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found")
         settings = project.settings or {}
         settings['status'] = 'active'
         await frame.projects.update_project(project_id=project_id, settings=settings)
@@ -411,8 +386,7 @@ async def get_project_stats(project_id: str) -> Dict[str, Any]:
         raise HTTPException(status_code=503, detail="Project service unavailable")
 
     try:
-        stats = await frame.projects.get_project_stats(project_id)
-        return stats
+        return asdict(await frame.projects.get_stats(project_id))
     except ProjectNotFoundError:
         raise HTTPException(status_code=404, detail=f"Project {project_id} not found")
 
@@ -430,6 +404,8 @@ async def get_project_embedding_model(project_id: str) -> Dict[str, Any]:
 
     try:
         project = await frame.projects.get_project(project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found")
         settings = project.settings or {}
         model = settings.get("embedding_model", DEFAULT_EMBEDDING_MODEL)
         dimensions = settings.get(
@@ -472,6 +448,8 @@ async def update_project_embedding_model(
 
     try:
         project = await frame.projects.get_project(project_id)
+        if project is None:
+            raise HTTPException(status_code=404, detail="Project not found")
         settings = project.settings or {}
         current_model = settings.get("embedding_model", DEFAULT_EMBEDDING_MODEL)
         current_dims = KNOWN_EMBEDDING_MODELS.get(current_model, {}).get("dimensions", 384)
@@ -535,7 +513,8 @@ async def get_project_collections(project_id: str) -> Dict[str, Any]:
 
     try:
         # Verify project exists
-        await frame.projects.get_project(project_id)
+        if not await frame.projects.get_project(project_id):
+            raise HTTPException(status_code=404, detail="Project not found")
     except ProjectNotFoundError:
         raise HTTPException(status_code=404, detail=f"Project {project_id} not found")
 
