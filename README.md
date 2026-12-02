@@ -359,6 +359,8 @@ docker exec shattered-app python -m arkham_frame.auth.bootstrap
 
 Open [ArkhamMirror](http://127.0.0.1:8100) on that computer. Enter the one-time setup token and choose your owner password. Run `python scripts/local.py status` to check the running configuration. Use `python scripts/local.py stop` to stop without removing data.
 
+To skip the build on Linux x86-64, [install both published Docker images](STARTUP.md#install-the-published-images) with the matching release checkout.
+
 **Already have case files?** Follow the [upgrade and backup instructions](STARTUP.md#upgrading-existing-docker-installations) first. Keep your existing database password, configuration and volumes. [Review template ownership](packages/arkham-shard-templates/README.md#recover-templates-after-upgrading) if saved templates are missing.
 
 ## Authentication & Security

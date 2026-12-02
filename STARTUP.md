@@ -15,6 +15,26 @@ docker exec shattered-app python -m arkham_frame.auth.bootstrap
 
 Open [ArkhamMirror](http://127.0.0.1:8100) on that computer. Enter the one-time setup token and choose your owner password. Run `python scripts/local.py status` to check the running configuration. Use `python scripts/local.py stop` to stop without removing data.
 
+## Install the published images
+
+For Linux x86-64 containers (including Docker Desktop), use the [v2.3.0 release](https://github.com/mantisfury/ArkhamMirror/releases/tag/v2.3.0) and its matching source checkout. Existing users should follow the backup and shutdown steps below first. For a fresh installation, run `python scripts/configure_local.py` first.
+
+Replace the build step with these commands. Stop if either pull fails or if a printed digest differs from the release notes.
+
+```sh
+docker pull ghcr.io/mantisfury/arkhammirror:2.3.0
+docker pull ghcr.io/mantisfury/arkhammirror:2.3.0-postgres
+```
+
+After verifying both images, give them the names that the launcher expects.
+
+```sh
+docker tag ghcr.io/mantisfury/arkhammirror:2.3.0 shattered:local
+docker tag ghcr.io/mantisfury/arkhammirror:2.3.0-postgres shattered-postgres:local
+```
+
+Continue with the remaining startup or upgrade steps only after both tags succeed. The launcher does not pull updates on startup. An older Compose file may lack the separate file worker.
+
 ## Upgrading existing Docker installations
 
 Upgrading leaves [project teams](docs/project-teams.md) off unless already enabled. Read the access changes and backup requirements before activating that pilot.
@@ -26,7 +46,7 @@ Disable external tunnels, proxies and forwarding before upgrading. Review [local
 Preserve the original Compose project and its database and document volumes. Save a copy of your .env. A populated database needs its original PostgreSQL password. If an old installation relied on the documented default, set its actual current password in .env before starting this version. The configuration generator is for fresh installations only. Changing the environment variable alone does not rotate a password in an existing database.
 
 1. Before replacing the running release, stop the app's writes, take a PostgreSQL logical backup and a backup of the complete document volume, and verify you can read both. Keep the previous image reference so both volumes can be restored together if required.
-2. Keep the database and uploads in place. Build the updated application and companion PostgreSQL 15 images with `python scripts/local.py build`. The companion keeps the existing PGDATA layout and pgvector extension. The app now runs as UID/GID 10001. For an older root-owned named volume, perform this one-time ownership migration while the app is stopped. A working 2.2.0 volume already owned by UID/GID 10001 can skip this step. For custom bind mounts, adjust only the intended directory on the host.
+2. Keep the database and uploads in place. Use the [published pair](#install-the-published-images) or build the updated application and companion PostgreSQL 15 images with `python scripts/local.py build`. The companion keeps the existing PGDATA layout and pgvector extension. The app now runs as UID/GID 10001. For an older root-owned named volume, perform this one-time ownership migration while the app is stopped. A working 2.2.0 volume already owned by UID/GID 10001 can skip this step. For custom bind mounts, adjust only the intended directory on the host.
 
    ```sh
    docker run --rm --network none --user 0 -v shattered_datasilo:/app/data_silo --entrypoint sh shattered:local -c 'find /app/data_silo -xdev -exec chown -h 10001:10001 {} +'

@@ -35,14 +35,6 @@ Report loss of case data, unauthorized reads or changes, unintended external com
 
 ## Reporting Vulnerabilities
 
-Please report security concerns privately.
+Use [Report a vulnerability](https://github.com/mantisfury/ArkhamMirror/security/advisories/new) to contact the maintainer privately on GitHub. Do not open a public issue. Include the release tag or commit, installation method, affected feature, potential impact and steps to reproduce with synthetic data. Remove passwords, tokens and case records.
 
-1. **Do not** open a public GitHub issue
-2. Email security concerns to the maintainer
-3. Include the following details.
-   - Description of the vulnerability
-   - Steps to reproduce
-   - Potential impact
-   - Suggested fix (if any)
-
-We aim to respond within 48 hours and provide a fix within 7 days for critical issues.
+We aim to acknowledge reports within 48 hours and address critical issues within 7 days. Timing depends on the scope of the fix and testing. We will coordinate disclosure and credit with the reporter.
