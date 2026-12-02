@@ -35,13 +35,17 @@ Review the access changes before scheduling an upgrade, especially if multiple p
 Preserve the original Compose project and its database and document volumes. Save a copy of your .env. A populated database needs its original PostgreSQL password. If an old installation relied on the documented default, set its actual current password in .env before starting this version. The configuration generator is for fresh installations only. Changing the environment variable alone does not rotate a password in an existing database.
 
 1. Before replacing the running release, stop the app's writes, take a PostgreSQL logical backup and a backup of the complete document volume, and verify you can read both. Keep the previous image reference so both volumes can be restored together if required.
-2. Keep the database and uploads in place. Build the updated application and companion PostgreSQL 15 images with `docker compose build --pull`. The companion keeps the existing PGDATA layout and pgvector extension. The app now runs as UID/GID 10001. On the official named volume, perform this one-time data ownership migration while the app is stopped. For custom bind mounts, adjust only the intended directory on the host.
+2. Keep the database and uploads in place. Build the updated application and companion PostgreSQL 15 images with `docker compose build --pull`. The companion keeps the existing PGDATA layout and pgvector extension. The app now runs as UID/GID 10001. For an older root-owned named volume, perform this one-time ownership migration while the app is stopped. A working 2.2.0 volume already owned by UID/GID 10001 can skip this step. For custom bind mounts, adjust only the intended directory on the host.
 
    ```sh
    docker compose run --rm --no-deps --user 0 --entrypoint sh app -c 'find /app/data_silo -xdev -exec chown -h 10001:10001 {} +'
    ```
 
 3. Run `docker compose up -d --wait` and log in with the existing account. Existing installations do not need a setup token. Check an existing case and create a small export before resuming casework. The [ownership recovery script](scripts/recover_document_owner.sql) covers letters, reports, packets, and their supported companion records. Historical canonical uploads whose organization cannot be established remain hidden, with the database row and file preserved. After inspecting the backup and establishing ownership, the operator can re-import those files under the intended account. Re-import creates new document IDs.
+
+4. If old projects are missing, [verify ownership and recover one project at a time](docs/document-security-upgrade.md#projects-created-before-organization-ownership-was-recorded). The standard Docker installation includes the required PostgreSQL tools. Check the document list after recovery. Uploads made on older versions can still be unassigned.
+
+5. Inspect older scanned PDFs, including documents marked processed. Some earlier jobs finished without recording any pages. Select **Global** in the header, open **OCR → Existing Document**, and search by filename or title. Select a scan, choose **Tesseract** and click **Run OCR**. Check the recovered text against the original and search for a known phrase. Upgrading alone does not reprocess scans.
 4. Keep the default loopback binding. Multi-organization databases retain the authenticated account and isolated Templates, Letters, Reports, and Packets operations. Other casework and installation-wide functions are restricted. The Docker host and anyone with access to its volumes remain trusted.
 
 ---

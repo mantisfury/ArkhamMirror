@@ -6,6 +6,7 @@
 
 import { useState, useRef, useEffect } from 'react';
 import { Icon } from '../../components/common/Icon';
+import { useProject } from '../../context/ProjectContext';
 import { useToast } from '../../context/ToastContext';
 import { useFetch } from '../../hooks/useFetch';
 import { ocrUpload, ocrDocument, getDocumentsForOCR, type DocumentInfo } from './api';
@@ -17,6 +18,11 @@ import './OCRPage.css';
 type OCRMode = 'upload' | 'document';
 
 export function OCRPage() {
+  const { activeProjectId } = useProject();
+  return <DocumentOCRPage key={activeProjectId ?? 'global'} />;
+}
+
+function DocumentOCRPage() {
   const { toast } = useToast();
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -32,16 +38,39 @@ export function OCRPage() {
   const [selectedDocId, setSelectedDocId] = useState<string>('');
   const [loadingDocs, setLoadingDocs] = useState(false);
 
-  // Load documents when switching to document mode
+  const [query, setQuery] = useState('');
+  const [page, setPage] = useState(1);
+  const [pages, setPages] = useState(1);
+  const [loadError, setLoadError] = useState('');
+
   useEffect(() => {
-    if (mode === 'document' && documents.length === 0) {
-      setLoadingDocs(true);
-      getDocumentsForOCR()
-        .then(setDocuments)
-        .catch((err) => toast.error(`Failed to load documents: ${err.message}`))
-        .finally(() => setLoadingDocs(false));
-    }
-  }, [mode]);
+    if (mode !== 'document') return;
+    const controller = new AbortController();
+    const { signal } = controller;
+    setSelectedDocId('');
+    setDocuments([]);
+    setLoadingDocs(true);
+    setLoadError('');
+    const timer = setTimeout(async () => {
+      try {
+        const result = await getDocumentsForOCR(page, query, signal);
+        if (signal.aborted) return;
+        setPages(result.pages);
+        if (page > result.pages) setPage(result.pages);
+        else setDocuments(result.items);
+      } catch (error) {
+        if (!signal.aborted) {
+          setLoadError(error instanceof Error ? error.message : 'Could not load documents');
+        }
+      } finally {
+        if (!signal.aborted) setLoadingDocs(false);
+      }
+    }, 250);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [mode, page, query]);
 
   // Fetch OCR health status
   const { data: health, loading: healthLoading } = useFetch<OCRHealthResponse>('/api/ocr/health');
@@ -323,14 +352,24 @@ export function OCRPage() {
           {mode === 'document' && (
             <>
               <div className="document-selector">
-                <label htmlFor="document-select">Select Document:</label>
+                <label htmlFor="document-search">Find an image or PDF by filename or title</label>
+                <input
+                  id="document-search"
+                  type="search"
+                  value={query}
+                  onChange={(e) => { setQuery(e.target.value); setPage(1); }}
+                  disabled={isProcessing}
+                />
+                <label htmlFor="document-select">Select document</label>
                 {loadingDocs ? (
                   <div className="loading-inline">
                     <Icon name="Loader2" size={16} className="spinning" />
                     Loading documents...
                   </div>
+                ) : loadError ? (
+                  <p role="alert">{loadError}</p>
                 ) : documents.length === 0 ? (
-                  <p className="no-documents">No OCR-able documents found. Upload images or PDFs first.</p>
+                  <p className="no-documents">No matching images or PDFs. Try Global to include other projects.</p>
                 ) : (
                   <select
                     id="document-select"
@@ -346,12 +385,21 @@ export function OCRPage() {
                     ))}
                   </select>
                 )}
+                {pages > 1 && !loadError && (
+                  <div className="document-pages">
+                    <button type="button" disabled={page === 1 || loadingDocs || isProcessing}
+                      onClick={() => setPage(page - 1)}>Previous page</button>
+                    <span aria-live="polite">Page {page} of {pages}</span>
+                    <button type="button" disabled={page === pages || loadingDocs || isProcessing}
+                      onClick={() => setPage(page + 1)}>Next page</button>
+                  </div>
+                )}
               </div>
 
               <button
                 className="upload-button"
                 onClick={handleDocumentOCR}
-                disabled={isProcessing || !selectedDocId || !engineAvailable(selectedEngine)}
+                disabled={isProcessing || loadingDocs || !selectedDocId || !engineAvailable(selectedEngine)}
               >
                 {isProcessing ? (
                   <>

@@ -270,6 +270,13 @@ section h2 {
   color: var(--text-secondary);
 }
 
+.document-pages {
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+}
+
+.document-selector input,
 .document-selector select {
   width: 100%;
   max-width: 500px;
@@ -282,6 +289,11 @@ section h2 {
   cursor: pointer;
 }
 
+.document-selector input {
+  cursor: text;
+}
+
+.document-selector input:focus,
 .document-selector select:focus {
   outline: none;
   border-color: var(--primary-color);

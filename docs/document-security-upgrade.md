@@ -59,23 +59,52 @@ Legacy records in separate `public.arkham_projects` and related shard tables,
 if present, remain untouched. Those tables are no longer the source for the
 Projects page.
 
-Back up the database and stop the application and workers. With an operator
-account connected to that database, identify any unassigned Frame projects.
+Back up the database, document files and configuration. Start the upgraded
+app once so it can add the ownership column, then stop the app and any
+separate workers. Keep PostgreSQL running.
 
-```sql
-SELECT id, name FROM arkham_frame.projects WHERE tenant_id IS NULL;
-SELECT id, name FROM arkham_auth.tenants WHERE is_active;
+### Default Docker installation
+
+Run these commands from the same repository directory and Compose project
+you normally use to start the app. They work in PowerShell and POSIX shells.
+If your configuration overrides `POSTGRES_USER` or `POSTGRES_DB`, replace
+`arkham` and `arkhamdb` with your configured names. PostgreSQL can remain
+private to the Compose network.
+
+```sh
+docker compose stop app
+docker compose exec postgres psql -U arkham -d arkhamdb -c "SELECT id, name FROM arkham_frame.projects WHERE tenant_id IS NULL"
+docker compose exec postgres psql -U arkham -d arkhamdb -c "SELECT id, name FROM arkham_auth.tenants WHERE is_active"
 ```
 
 Independently verify the organization for each project and its associated
 casework, including documents and vector collections. If ownership is unclear,
-leave the records unassigned. To recover one reviewed Frame project, run
-this command from the repository root with the database connection parameters
-you normally use for psql.
+leave the records unassigned. Copy the reviewed script and replace
+`PROJECT_ID` and `TENANT_UUID` with the verified IDs for one project.
+
+```sh
+docker compose cp scripts/recover_project_owner.sql postgres:/tmp/recover_project_owner.sql
+docker compose exec postgres psql -U arkham -d arkhamdb -v record_id=PROJECT_ID -v tenant_id=TENANT_UUID -f /tmp/recover_project_owner.sql
+```
+
+Check for `COMMIT` before proceeding. On error, review the message and leave
+unverified records alone. Restart the app when you finish.
+
+```sh
+docker compose start app
+```
+
+### Source installation with psql
+
+Inspect the same two queries using an operator account connected to the
+installation database. After the same ownership review, run the recovery
+script using your usual database connection parameters.
 
 ```sh
 psql -v record_id=PROJECT_ID -v tenant_id=TENANT_UUID -f scripts/recover_project_owner.sql
 ```
+
+### What recovery changes
 
 This operation assigns one Frame project. It refuses an existing assignment,
 an inactive or missing organization, a conflicting project name, or linked

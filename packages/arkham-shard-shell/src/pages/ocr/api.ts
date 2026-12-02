@@ -110,28 +110,21 @@ export async function ocrUpload(
 // Document Operations
 // ============================================
 
-export async function getDocumentsForOCR(): Promise<DocumentInfo[]> {
-  // Fetch documents that can be OCR'd (images, scanned PDFs)
-  const response = await authenticatedFetch('/api/documents/items?limit=100');
-
+export async function getDocumentsForOCR(page: number, query: string, signal: AbortSignal) {
+  const params = new URLSearchParams({ page: String(page), page_size: '20', ocr_only: 'true', q: query.trim() });
+  const response = await authenticatedFetch(`/api/documents/items?${params}`, { signal });
   if (!response.ok) {
-    throw new Error(`Failed to fetch documents: ${response.statusText}`);
+    throw new Error(`Failed to fetch documents (HTTP ${response.status})`);
   }
 
-  const data = await response.json();
-  // Filter to image-based documents (by file_type or mime pattern)
-  const ocrableTypes = ['image', 'pdf', 'image/png', 'image/jpeg', 'image/jpg', 'image/webp', 'application/pdf'];
-
-  return (data.items || [])
-    .filter((doc: any) => {
-      const fileType = (doc.file_type || '').toLowerCase();
-      return ocrableTypes.some(t => fileType.includes(t)) || fileType.startsWith('image/');
-    })
-    .map((doc: any) => ({
-      id: doc.id,
-      name: doc.title || doc.filename || 'Untitled',
-      file_type: doc.file_type,
-      page_count: doc.page_count || 1,
-      created_at: doc.created_at,
-    }));
+  type Row = Omit<DocumentInfo, 'name'> & { filename: string; title?: string };
+  const data: { items: Row[]; page_size: number; total: number } = await response.json();
+  return {
+    pages: Math.max(1, Math.ceil(data.total / data.page_size)),
+    items: data.items.map(doc => ({
+      ...doc,
+      name: doc.title && doc.title !== doc.filename ? `${doc.filename} (${doc.title})` : doc.filename,
+      file_type: doc.file_type || doc.filename.split('.').pop() || 'unknown type',
+    })),
+  };
 }

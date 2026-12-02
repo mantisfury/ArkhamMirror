@@ -459,7 +459,7 @@ class DocumentsShard(ArkhamShard):
             return "processed"
         return status
 
-    def _scope(self, search=None, status=None, file_type=None, project_id=None):
+    def _scope(self, search=None, status=None, file_type=None, project_id=None, ocr_only=False):
         params = {"tenant": self.get_tenant_id_or_none()}
         where = " WHERE tenant_id = :tenant"
         if search:
@@ -472,6 +472,13 @@ class DocumentsShard(ArkhamShard):
         elif status:
             where += " AND status = :status"
             params["status"] = status
+        if ocr_only:
+            # Match the OCR reader even when a legacy MIME type is missing.
+            # Filter before pagination and use the same predicate for totals.
+            where += """ AND (
+                lower(mime_type) = 'application/pdf' OR mime_type ILIKE 'image/%'
+                OR filename ~* '[.](pdf|png|jpe?g|webp|bmp|tiff?)$'
+            )"""
         if file_type:
             where += " AND (mime_type ILIKE :mime OR filename ILIKE :extension)"
             params.update(mime=f"%{file_type}%", extension=f"%.{file_type}")
@@ -491,6 +498,7 @@ class DocumentsShard(ArkhamShard):
         offset: int = 0,
         sort: str = "created_at",
         order: str = "desc",
+        ocr_only: bool = False,
     ) -> List[DocumentRecord]:
         """
         List documents with optional filtering.
@@ -511,7 +519,7 @@ class DocumentsShard(ArkhamShard):
         if not self._db:
             raise RuntimeError("Shard not initialized")
 
-        where, params = self._scope(search, status, file_type, project_id)
+        where, params = self._scope(search, status, file_type, project_id, ocr_only)
         query = "SELECT * FROM arkham_frame.documents" + where
         if sort == "title":
             sort = "coalesce(metadata->>'title',filename)"
@@ -718,11 +726,11 @@ class DocumentsShard(ArkhamShard):
             "total_chunks": 0,
         }
 
-    async def get_document_count(self, status=None, *, search=None, file_type=None, project_id=None) -> int:
+    async def get_document_count(self, status=None, *, search=None, file_type=None, project_id=None, ocr_only=False) -> int:
         """Count the same filtered records returned by list_documents."""
         if not self._db:
             raise RuntimeError("Shard not initialized")
-        where, params = self._scope(search, status, file_type, project_id)
+        where, params = self._scope(search, status, file_type, project_id, ocr_only)
         row = await self._db.fetch_one(
             "SELECT count(*) AS count FROM arkham_frame.documents" + where, params
         )

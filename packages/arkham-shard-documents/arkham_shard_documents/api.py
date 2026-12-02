@@ -165,6 +165,7 @@ async def list_documents(
     q: Optional[str] = Query(None, description="Search query"),
     status: Optional[str] = Query(None, description="Filter by status"),
     file_type: Optional[str] = Query(None, description="Filter by file type"),
+    ocr_only: bool = Query(False, description="Only images and PDFs for document OCR"),
     project_id: Optional[str] = Query(None, description="Filter by project"),
 ):
     """
@@ -181,6 +182,7 @@ async def list_documents(
             search=q,
             status=status,
             file_type=file_type,
+            ocr_only=ocr_only,
             project_id=project_id,
             limit=page_size,
             offset=offset,
@@ -189,7 +191,9 @@ async def list_documents(
         )
 
         # Get total count for pagination
-        total = await shard.get_document_count(status=status, search=q, file_type=file_type, project_id=project_id)
+        total = await shard.get_document_count(
+            status=status, search=q, file_type=file_type, project_id=project_id, ocr_only=ocr_only
+        )
 
         response = DocumentListResponse(
             items=[document_to_response(doc) for doc in documents],
