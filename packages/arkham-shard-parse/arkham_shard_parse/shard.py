@@ -242,6 +242,21 @@ class ParseShard(ArkhamShard):
             raise FileNotFoundError("Document unavailable")
         return UUID(str(row["tenant_id"]))
 
+    async def index_local_text(self, document_id: str) -> dict:
+        """Index team uploads without models, optional extractors or downstream events."""
+        owner = await self.document_owner(document_id)
+        if owner != get_current_tenant_id():
+            raise FileNotFoundError("Document unavailable")
+        documents = self._frame.get_service("documents")
+        chunks = []
+        chunker = TextChunker(chunk_size=2048, overlap=80, method="fixed")
+        for page in await documents.get_document_pages(document_id):
+            for chunk in chunker.chunk_text(page.text or "", document_id, page.page_number):
+                chunk.chunk_index = len(chunks)
+                chunks.append(chunk)
+        count, _ = await self._save_chunks(document_id, chunks, documents, notify=False)
+        return {"chunks_saved": count, "total_chunks": len(chunks)}
+
     async def parse_document(self, document_id: str, save_chunks: bool = True) -> dict:
         """Parse in the document's organization, including work dispatched after a request ends."""
         if not self._frame.get_service("documents"):
@@ -426,7 +441,7 @@ class ParseShard(ArkhamShard):
             "processing_time_ms": processing_time,
         }
 
-    async def _save_chunks(self, document_id: str, chunks: list, doc_service) -> tuple[int, list[str]]:
+    async def _save_chunks(self, document_id: str, chunks: list, doc_service, *, notify=True) -> tuple[int, list[str]]:
         """
         Save chunks to the database.
 
@@ -452,7 +467,7 @@ class ParseShard(ArkhamShard):
             chunk.id = saved_id
 
         # Emit chunk creation events for provenance tracking
-        if chunk_ids:
+        if chunk_ids and notify:
             event_bus = self._frame.get_service("events")
             if event_bus:
                 # Emit batch event with all chunk IDs

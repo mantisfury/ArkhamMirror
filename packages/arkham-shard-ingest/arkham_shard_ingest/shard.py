@@ -261,7 +261,7 @@ class IngestShard(ArkhamShard):
         result["document_id"] = document_id
         await self.intake_manager.update_job_status(job.id, JobStatus.COMPLETED, result=result)
         event_bus = self._frame.get_service("events")
-        if event_bus:
+        if event_bus and not job.team_submitter:
             await event_bus.emit(
                 "ingest.job.completed",
                 {"job_id": job.id, "filename": job.file_info.original_name, "result": result, "index_handled": True},
@@ -335,6 +335,11 @@ class IngestShard(ArkhamShard):
                     metadata[key] = value
             logger.info(f"Including extracted metadata for job {job.id}: {list(document_metadata.keys())}")
 
+        if job.team_submitter:
+            if not job.project_id or result.get("file_type") != "txt":
+                raise ValueError("Team intake requires local text and a project")
+            metadata["team_submitter"] = job.team_submitter
+
         # Resume registration on retry or recovery after an interrupted write.
         previous = await self._db.fetch_one(
             "SELECT id FROM arkham_frame.documents "
@@ -343,6 +348,11 @@ class IngestShard(ArkhamShard):
         ) if self._db else None
         if previous:
             doc = await doc_service.get_document(previous["id"])
+            if job.team_submitter and (
+                doc.project_id != job.project_id
+                or doc.metadata.get("team_submitter") != job.team_submitter
+            ):
+                raise ValueError("Team document is no longer in this project")
         else:
             doc = await doc_service.create_document(
                 filename=job.file_info.original_name,
@@ -392,7 +402,7 @@ class IngestShard(ArkhamShard):
 
         # Emit document created event for provenance tracking
         event_bus = self._frame.get_service("events")
-        if event_bus:
+        if event_bus and not job.team_submitter:
             await event_bus.emit(
                 "documents.document.created",
                 {
@@ -485,7 +495,7 @@ class IngestShard(ArkhamShard):
             await self.intake_manager.update_job_status(job_id, status=JobStatus.DEAD)
 
             event_bus = self._frame.get_service("events")
-            if event_bus:
+            if event_bus and not job.team_submitter:
                 await event_bus.emit(
                     "ingest.job.failed",
                     {
@@ -1172,6 +1182,7 @@ class IngestShard(ArkhamShard):
             tenant_id=str(row["tenant_id"]) if row.get("tenant_id") else None,
             project_id=row.get("project_id"),
             file_info=file_info,
+            team_submitter=_parse_json_field(row.get("metadata"), {}).get("team_submitter"),
             priority=priority,
             status=status,
             worker_route=_parse_json_field(row.get("worker_route"), []),
