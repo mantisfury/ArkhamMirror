@@ -16,6 +16,7 @@ import {
   type DocumentChunk,
   type DocumentEntity,
 } from './api';
+import { RetryIndexButton } from './RetryIndexButton';
 import './DocumentDetailPage.css';
 
 type ViewerTab = 'content' | 'chunks' | 'entities' | 'metadata';
@@ -69,7 +70,7 @@ export function DocumentDetailPage() {
   const documentId = id || '';
 
   // Fetch document metadata
-  const { data: document, loading: loadingDoc, error: docError } = useDocument(documentId);
+  const { data: document, loading: loadingDoc, error: docError, refetch: refetchDoc } = useDocument(documentId);
 
   // Fetch content for current page
   const {
@@ -502,10 +503,16 @@ export function DocumentDetailPage() {
             <p className="detail-subtitle">
               {document.file_type} &middot; {formatFileSize(document.file_size)} &middot;{' '}
               <span className={`status-text status-${document.status}`}>{document.status}</span>
-              {document.status === 'failed' && document.processing_error && (
+              {document.processing_error && (
                 <span role="status">{document.processing_error}</span>
               )}
             </p>
+            <RetryIndexButton doc={document} onRefresh={() => {
+              refetchDoc();
+              refetchContent();
+              refetchChunks();
+              refetchEntities();
+            }} />
           </div>
         </div>
       </header>

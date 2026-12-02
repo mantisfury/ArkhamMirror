@@ -4,9 +4,9 @@ import asyncio
 import logging
 import os
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, File, Form, HTTPException, Query, UploadFile
 from pydantic import BaseModel
 
 from arkham_frame.file_limits import SizeLimitExceeded
@@ -381,13 +381,50 @@ async def ingest_from_path(request: IngestPathRequest):
     )
 
 
+async def _owned_job(job_id: str):
+    """Allow retries after restart, with the same ownership check for cached jobs."""
+    shard = _intake_manager._shard
+    job = _intake_manager.get_job(job_id)
+    if shard:
+        owner = str(shard.get_tenant_id())
+        if not job:
+            job = await shard._load_job(job_id)
+        if not job or str(job.tenant_id) != owner:
+            return None
+        _intake_manager._jobs[job.id] = job
+    return job
+
+
+@router.get("/jobs")
+async def list_jobs(
+    status: Literal["all", "pending", "processing", "completed", "failed"] = "all",
+    limit: int = Query(50, ge=1, le=500),
+):
+    """Show recent intake jobs, including persistent failures after a restart."""
+    shard = _intake_manager._shard if _intake_manager else None
+    if not shard or not shard._db:
+        raise HTTPException(status_code=503, detail="Ingest database unavailable")
+    rows = await shard._db.fetch_all(
+        """SELECT id AS job_id, filename, status, file_category AS category,
+                  priority, worker_route AS route, created_at, error_message AS error
+           FROM arkham_ingest.jobs
+           WHERE tenant_id=:owner AND
+               (:status='all' OR status=:status
+                OR (:status='pending' AND status='queued')
+                OR (:status='failed' AND status='dead'))
+           ORDER BY created_at DESC, id LIMIT :limit""",
+        {"status": status, "owner": str(shard.get_tenant_id()), "limit": limit},
+    )
+    return {"count": len(rows), "jobs": rows}
+
+
 @router.get("/job/{job_id}", response_model=JobStatusResponse)
 async def get_job_status(job_id: str):
     """Get status of a specific job."""
     if not _intake_manager:
         raise HTTPException(status_code=503, detail="Ingest service not initialized")
 
-    job = _intake_manager.get_job(job_id)
+    job = await _owned_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
 
@@ -462,12 +499,24 @@ async def retry_job(job_id: str):
     if not _intake_manager or not _job_dispatcher:
         raise HTTPException(status_code=503, detail="Ingest service not initialized")
 
-    job = _intake_manager.get_job(job_id)
+    job = await _owned_job(job_id)
     if not job:
         raise HTTPException(status_code=404, detail=f"Job not found: {job_id}")
 
     if job.status not in (JobStatus.FAILED, JobStatus.DEAD):
         raise HTTPException(status_code=400, detail=f"Job is not in failed state: {job.status.value}")
+
+    if (job.result or {}).get("retry_index"):
+        from arkham_frame.services.documents import DocumentError, DocumentNotFoundError
+
+        frame = _intake_manager._shard._frame
+        try:
+            await frame.get_service("documents").index_document(frame, job.result["document_id"])
+        except DocumentNotFoundError as exc:
+            raise HTTPException(status_code=404, detail="The document is no longer available") from exc
+        except DocumentError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        return {"status": "completed", "job_id": job_id}
 
     success = await _job_dispatcher.retry(job)
     if not success:
@@ -482,17 +531,23 @@ async def get_queue_stats():
     if not _intake_manager:
         raise HTTPException(status_code=503, detail="Ingest service not initialized")
 
-    jobs = list(_intake_manager._jobs.values())
-
+    shard = _intake_manager._shard
+    if shard and shard._db:
+        rows = await shard._db.fetch_all(
+            """SELECT priority, status, count(*) AS n FROM arkham_ingest.jobs
+               WHERE tenant_id=:owner GROUP BY status, priority""",
+            {"owner": str(shard.get_tenant_id())},
+        )
+    else:
+        rows = [
+            {"status": job.status.value, "priority": job.priority.name.lower(), "n": 1}
+            for job in _intake_manager._jobs.values()
+        ]
     by_status = {}
     by_priority = {"user": 0, "batch": 0, "reprocess": 0}
-
-    for job in jobs:
-        status = job.status.value
-        by_status[status] = by_status.get(status, 0) + 1
-
-        priority_name = job.priority.name.lower()
-        by_priority[priority_name] = by_priority.get(priority_name, 0) + 1
+    for row in rows:
+        by_status[row["status"]] = by_status.get(row["status"], 0) + row["n"]
+        by_priority[row["priority"]] = by_priority.get(row["priority"], 0) + row["n"]
 
     return QueueStatsResponse(
         pending=by_status.get("pending", 0) + by_status.get("queued", 0),

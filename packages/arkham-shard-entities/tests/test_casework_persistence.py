@@ -228,3 +228,125 @@ async def test_contradiction_persistence_and_ownership(case_database):
     finally:
         set_current_tenant_id(original)
         await db.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_index_failure_recovery_and_ocr_retry(case_database, tmp_path, monkeypatch):
+    from io import BytesIO
+    from unittest.mock import AsyncMock, Mock
+
+    from fastapi import HTTPException
+
+    from arkham_frame.services.documents import DocumentService, DocumentNotFoundError
+    from arkham_shard_ingest import IngestShard, api as ingest_api
+    from arkham_shard_ingest.intake import IntakeManager, JobDispatcher
+    from arkham_shard_ingest.models import JobStatus
+    from arkham_shard_ocr import OCRShard
+    from arkham_shard_parse import ParseShard
+    from arkham_shard_parse.chunker import TextChunker
+
+    db = case_database
+    await db.initialize()
+    original = get_current_tenant_id()
+    owner = uuid4()
+    try:
+        set_current_tenant_id(owner)
+        storage = Mock(store=AsyncMock(return_value="original-file"))
+        documents = DocumentService(db=db, storage=storage)
+        await documents.initialize()
+        ingest = IngestShard()
+        ingest._db = db
+        services = {"documents": documents, "database": db}
+        frame = SimpleNamespace(get_service=services.get, shards={"ingest": ingest}, active_project_id=None)
+        ingest._frame = frame
+        await ingest._create_schema()
+        intake = IntakeManager(tmp_path, shard=ingest)
+        ingest.intake_manager = intake
+        ingest.job_dispatcher = JobDispatcher(None, intake)
+        monkeypatch.setattr(ingest_api, "_intake_manager", intake)
+        monkeypatch.setattr(ingest_api, "_job_dispatcher", ingest.job_dispatcher)
+        source = b"Reading room records are available. " * 4
+        job = await intake.receive_file(BytesIO(source), "room.txt")
+        await ingest._on_job_completed({"job_id": job.id, "result": {"text": source.decode()}})
+        assert job.status == JobStatus.FAILED and "Parse" in job.error
+        doc_id = job.result["document_id"]
+
+        async def state():
+            return await db.fetch_one(
+                "SELECT status, error, chunk_count FROM arkham_frame.documents WHERE id = :id",
+                {"id": doc_id},
+            )
+
+        assert (await state())["status"] == "failed"
+        assert (await ingest_api.list_jobs("failed", 10))["jobs"][0]["job_id"] == job.id
+        intake._jobs.clear()
+        intake._checksums.clear()
+        duplicate = await intake.receive_file(BytesIO(source), "room.txt")
+        assert duplicate.id == job.id and duplicate.status == JobStatus.FAILED
+        assert not await ingest.job_dispatcher.dispatch(duplicate)
+
+        parser = ParseShard()
+        parser._frame = frame
+        frame.shards["parse"] = parser
+        parser.ner_extractor = Mock(extract=Mock(return_value=[]))
+        parser.date_extractor = Mock(extract=Mock(return_value=[]))
+        parser.relation_extractor = Mock(extract=Mock(return_value=[]))
+        parser.chunker = TextChunker(method="sentence")
+        # A parser that reports success without writing chunks is not sufficient.
+        with monkeypatch.context() as patch:
+            patch.setattr(parser, "parse_document", AsyncMock(
+                return_value={"total_chunks": 1, "chunks_saved": 1},
+            ))
+            with pytest.raises(HTTPException) as exc:
+                await ingest_api.retry_job(job.id)
+            assert exc.value.status_code == 409
+            assert (await state())["status"] == "failed"
+        intake._jobs.clear()
+        assert (await ingest_api.retry_job(job.id))["status"] == "completed"
+        assert (await state()) == {"status": "processed", "error": None, "chunk_count": 1}
+
+        # A failed index write after successful manual OCR must surface on both
+        # the document and the intake queue. Never replace the original file.
+        ocr = OCRShard()
+        ocr._frame = frame
+        with monkeypatch.context() as patch:
+            patch.setattr(documents, "replace_document_chunks", AsyncMock(side_effect=RuntimeError))
+            outcome = await ocr._save_document_ocr(documents, None, {
+                "document_id": doc_id, "status": "completed",
+                "page_results": [{"page": 1, "text": "Corrected text."}],
+            })
+        assert outcome["status"] == "failed" and "indexing" in outcome["error"]
+        assert (await state())["status"] == "failed"
+        assert (await ingest._load_job(job.id)).status == JobStatus.FAILED
+
+        set_current_tenant_id(uuid4())
+        with pytest.raises(DocumentNotFoundError):
+            await documents.index_document(frame, doc_id)
+        with pytest.raises(HTTPException) as exc:
+            await ingest_api.retry_job(job.id)
+        assert exc.value.status_code == 404
+        set_current_tenant_id(owner)
+
+        # Optional metadata can fail independently of a usable keyword index.
+        parser.ner_extractor.extract.side_effect = RuntimeError
+        assert await documents.index_document(frame, doc_id) == 1
+        assert (await state())["status"] == "processed"
+        assert "incomplete" in (await state())["error"]
+        assert (await ingest._load_job(job.id)).error is None
+        parser.ner_extractor.extract.side_effect = None
+        assert await documents.index_document(frame, doc_id) == 1
+        assert (await state())["error"] is None
+        chunks = await documents.get_document_chunks(doc_id)
+        assert [c.text for c in chunks] == ["Corrected text."]
+        assert await db.fetch_one("SELECT COUNT(*) AS n FROM arkham_frame.documents") == {"n": 1}
+        # A previously "completed" job from an old installation may lack an
+        # actual index. Uploading it again must neither hide that nor duplicate it.
+        await db.execute("DELETE FROM arkham_frame.chunks WHERE document_id=:id", {"id": doc_id})
+        stale = await intake.receive_file(BytesIO(source), "room.txt")
+        assert stale.id == job.id and stale.status == JobStatus.FAILED
+        assert (await ingest_api.retry_job(job.id))["status"] == "completed"
+        storage.store.assert_awaited_once()
+        assert job.file_info.path.read_bytes() == source
+    finally:
+        set_current_tenant_id(original)
+        await db.shutdown()

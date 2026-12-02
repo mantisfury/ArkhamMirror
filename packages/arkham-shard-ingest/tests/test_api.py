@@ -127,6 +127,7 @@ def mock_intake_manager():
     manager.get_batch = MagicMock(return_value=None)
     manager.get_pending_jobs = MagicMock(return_value=[])
     manager._jobs = {}
+    manager._shard = None
     return manager
 
 

@@ -647,9 +647,16 @@ class OCRShard(ArkhamShard):
             result.update(status="failed", error="No readable text on page(s) " + ", ".join(unreadable))
             return result
 
-        await documents.set_document_page_text(
-            result["document_id"], {p["page"]: p["text"] for p in pages}
-        )
+        from arkham_frame.services.documents import DocumentIndexError
+
+        try:
+            await documents.index_document(
+                self._frame, result["document_id"], {p["page"]: p["text"] for p in pages}
+            )
+        except DocumentIndexError as exc:
+            result.update(status="failed", error=str(exc))
+            return result
+        result["index_handled"] = True
         if events:
             await events.emit("ocr.document.completed", result, source="ocr-shard")
 

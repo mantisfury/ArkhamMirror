@@ -12,6 +12,7 @@ import { AIAnalystButton } from '../../components/AIAnalyst';
 import { useToast } from '../../context/ToastContext';
 import { useFetch } from '../../hooks/useFetch';
 import { usePaginatedFetch } from '../../hooks';
+import { RetryIndexButton } from './RetryIndexButton';
 import { DocumentViewer } from './DocumentViewer';
 import './DocumentsPage.css';
 
@@ -105,7 +106,7 @@ export function DocumentsPage() {
   );
 
   // Fetch stats
-  const { data: stats } = useFetch<DocumentStats>('/api/documents/stats');
+  const { data: stats, refetch: refetchStats } = useFetch<DocumentStats>('/api/documents/stats');
 
   // Handle document selection
   const handleSelectDocument = useCallback((docId: string) => {
@@ -300,9 +301,13 @@ export function DocumentsPage() {
                     </div>
                   </div>
 
-                  {doc.status === 'failed' && doc.processing_error && (
+                  {doc.processing_error && (
                     <p role="status" style={{ overflowWrap: 'anywhere' }}>{doc.processing_error}</p>
                   )}
+                  <RetryIndexButton doc={doc} onRefresh={() => {
+                    refetch();
+                    refetchStats();
+                  }} />
                   <div className="document-meta">
                     <div className="meta-item">
                       <Icon name="FileType" size={12} />
@@ -392,6 +397,7 @@ export function DocumentsPage() {
       {selectedDoc && (
         <div className="documents-viewer-panel">
           <DocumentViewer
+            key={documents.find(d => d.id === selectedDoc)?.updated_at || selectedDoc}
             documentId={selectedDoc}
             onClose={() => setSelectedDoc(null)}
           />

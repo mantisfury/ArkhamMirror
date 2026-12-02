@@ -8,7 +8,9 @@ from typing import Optional, List, Dict, Any, Tuple
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
+import asyncio
 import logging
+from weakref import WeakValueDictionary
 import uuid
 
 logger = logging.getLogger(__name__)
@@ -24,6 +26,14 @@ class DocumentNotFoundError(Exception):
 class DocumentError(Exception):
     """General document operation error."""
     pass
+
+
+class DocumentIndexError(DocumentError):
+    """Saved text needs another indexing attempt. The original is unchanged."""
+
+    def __init__(self, document_id: str, message: str):
+        super().__init__(message)
+        self.document_id = document_id
 
 
 class DocumentStatus(str, Enum):
@@ -134,6 +144,7 @@ class DocumentService:
         self.storage = storage
         self.config = config
         self._initialized = False
+        self._index_locks = WeakValueDictionary()
 
     async def initialize(self) -> None:
         """Initialize document service and create tables."""
@@ -711,8 +722,84 @@ class DocumentService:
                     page_count = (SELECT count(*) FROM {self.SCHEMA}.pages WHERE document_id = :id)
                 WHERE id = :id
             """), {"id": doc_id, "status": (
-                "processed" if all(value.strip() for value in pages.values()) else "failed"
+                "processing" if all(value.strip() for value in pages.values()) else "failed"
             )})
+
+    async def index_document(self, frame, doc_id: str, pages: Dict[int, str] | None = None) -> int:
+        """Save and index extracted pages, or retry indexing saved text in place.
+
+        Required work cannot rely on best-effort event listeners. Confirm stored
+        chunks before marking success. Serialize OCR, intake and manual retries.
+        """
+        from arkham_frame.middleware.tenant import get_current_tenant_id
+        from sqlalchemy import text
+
+        owner = get_current_tenant_id()
+        if owner is None or not self.db:
+            raise DocumentError("An organization and database are required")
+        params = {"id": doc_id, "owner": str(owner)}
+        async with self._index_locks.setdefault(doc_id, asyncio.Lock()):
+            row = await self.db.fetch_one(
+                """SELECT metadata->>'ingest_job_id' AS job_id FROM arkham_frame.documents
+                   WHERE id = :id AND tenant_id = :owner""",
+                params,
+            )
+            if not row:
+                raise DocumentNotFoundError(doc_id)
+            if pages is not None:
+                await self.set_document_page_text(doc_id, pages)
+            else:
+                saved = await self.get_document_pages(doc_id)
+                if not saved or any(not (p.text or "").strip() for p in saved):
+                    raise DocumentError("Readable text is missing. Review the original and retry OCR or intake.")
+
+            await self.db.execute(
+                """UPDATE arkham_frame.documents SET status='processing', error=NULL, updated_at=now()
+                   WHERE id=:id AND tenant_id=:owner""",
+                params,
+            )
+            message = "Search indexing failed. Retry indexing in Documents using the saved text."
+            ingest = frame.shards.get("ingest")
+            try:
+                parser = frame.shards.get("parse")
+                if not parser:
+                    message = "Search indexing failed. Enable the Parse shard and retry indexing in Documents."
+                    raise DocumentError(message)
+                result = await parser.parse_document(doc_id)
+                count = result.get("chunks_saved", 0)
+                if count < 1 or count != result.get("total_chunks"):
+                    raise DocumentError("Parser did not save all chunks")
+
+                with self.db._engine.begin() as conn:
+                    complete = conn.execute(text("""
+                        UPDATE arkham_frame.documents d
+                        SET status='processed', error=:warning, updated_at=now(), processed_at=now()
+                        WHERE d.id=:id AND d.tenant_id=:owner AND d.chunk_count=:count
+                          AND :count = (SELECT count(*) FROM arkham_frame.chunks WHERE document_id=d.id)
+                          AND NOT EXISTS (
+                              SELECT 1 FROM arkham_frame.pages p WHERE p.document_id=d.id
+                              AND NOT EXISTS (
+                                  SELECT 1 FROM arkham_frame.chunks c
+                                  WHERE c.document_id=d.id AND c.page_number=p.page_number
+                              )
+                          )
+                    """), {**params, "count": count, "warning": result.get("metadata_warning")})
+                    if complete.rowcount != 1:
+                        raise DocumentError("Stored index is incomplete")
+            except Exception as exc:
+                logger.exception("Failed to index document %s", doc_id)
+                await self.db.execute(
+                    """UPDATE arkham_frame.documents SET status='failed', error=:error, updated_at=now()
+                       WHERE id=:id AND tenant_id=:owner""",
+                    {**params, "error": message},
+                )
+                if ingest and row["job_id"]:
+                    await ingest.record_index_result(row["job_id"], doc_id, message)
+                raise DocumentIndexError(doc_id, message) from exc
+
+            if ingest and row["job_id"]:
+                await ingest.record_index_result(row["job_id"], doc_id)
+            return count
 
     async def add_page(
         self,

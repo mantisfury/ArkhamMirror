@@ -9,6 +9,7 @@ from uuid import UUID
 
 from arkham_frame.middleware.tenant import get_current_tenant_id, set_current_tenant_id
 
+from arkham_frame.services.documents import DocumentIndexError
 from arkham_frame.shard_interface import ArkhamShard
 
 from .api import init_api, router
@@ -233,7 +234,7 @@ class IngestShard(ArkhamShard):
             set_current_tenant_id(previous)
 
     async def _handle_completed_job(self, job: IngestJob, payload: dict) -> None:
-        if job.status == JobStatus.COMPLETED:
+        if job.status in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.DEAD):
             return
         # PostgreSQL notifications can omit results larger than 8 KiB.
         try:
@@ -242,23 +243,47 @@ class IngestShard(ArkhamShard):
                 raise ValueError((result or {}).get("error") or "The worker produced no result")
             if await self.job_dispatcher.advance(job, result):
                 return
+            await self.intake_manager.update_job_status(job.id, JobStatus.PROCESSING)
             document_id = await self._register_document(job, result)
             if not document_id:
                 raise ValueError("The document could not be saved")
+        except DocumentIndexError as exc:
+            await self.intake_manager.update_job_status(
+                job.id, JobStatus.FAILED, error=str(exc),
+                result={"document_id": exc.document_id, "retry_index": True},
+            )
+            return
         except Exception as exc:
             logger.exception("Ingest failed for job %s", job.id)
             await self.intake_manager.update_job_status(job.id, JobStatus.FAILED, error=str(exc))
             return
 
         result["document_id"] = document_id
+        await self.intake_manager.update_job_status(job.id, JobStatus.COMPLETED, result=result)
         event_bus = self._frame.get_service("events")
         if event_bus:
             await event_bus.emit(
                 "ingest.job.completed",
-                {"job_id": job.id, "filename": job.file_info.original_name, "result": result},
+                {"job_id": job.id, "filename": job.file_info.original_name, "result": result, "index_handled": True},
                 source="ingest-shard",
             )
-        await self.intake_manager.update_job_status(job.id, JobStatus.COMPLETED, result=result)
+
+    async def record_index_result(self, job_id: str, document_id: str, error: str | None = None):
+        """Synchronize a finished intake job when its saved document is reindexed."""
+        job = self.intake_manager.get_job(job_id) or await self._load_job(job_id)
+        if not job or str(job.tenant_id) != str(self.get_tenant_id()):
+            return
+        if job.status not in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.DEAD):
+            return  # Intake owns its own initial completion.
+        if job.status == JobStatus.COMPLETED and not error:
+            return
+        if (job.result or {}).get("document_id", document_id) != document_id:
+            return
+        self.intake_manager._jobs[job.id] = job
+        await self.intake_manager.update_job_status(
+            job.id, JobStatus.FAILED if error else JobStatus.COMPLETED,
+            error=error, result={**(job.result or {}), "document_id": document_id, "retry_index": bool(error)},
+        )
 
     async def _register_document(self, job, result: dict) -> str | None:
         """
@@ -339,14 +364,18 @@ class IngestShard(ArkhamShard):
                 result["text"] = recognized["total_text"]
                 result["engine"] = recognized["engine"]
             result.pop("page_texts", None)
-            if any(page.strip() for page in pages):
-                await doc_service.set_document_page_text(doc.id, dict(enumerate(pages, 1)))
             if job.file_info.category in (FileCategory.IMAGE, FileCategory.DOCUMENT):
                 empty = [str(i) for i, page in enumerate(pages, 1) if not page.strip()]
                 if empty:
+                    if any(page.strip() for page in pages):
+                        await doc_service.set_document_page_text(doc.id, dict(enumerate(pages, 1)))
                     raise ValueError("Review original. No readable text on page(s) " + ", ".join(empty))
+            if any(page.strip() for page in pages):
+                await doc_service.index_document(self._frame, doc.id, dict(enumerate(pages, 1)))
             else:
                 await doc_service.update_document(doc.id, status="processed")
+        except DocumentIndexError:
+            raise  # The indexer recorded the failure and retained the extracted pages.
         except Exception as exc:
             if self._db:
                 await self._db.execute(
@@ -639,6 +668,7 @@ class IngestShard(ArkhamShard):
         )
 
         await self._db.execute("ALTER TABLE arkham_ingest.jobs ADD COLUMN IF NOT EXISTS project_id TEXT")
+        await self._db.execute("ALTER TABLE arkham_ingest.jobs ADD COLUMN IF NOT EXISTS priority TEXT DEFAULT 'user'")
         logger.info("arkham_ingest schema created successfully")
 
     async def _save_job(self, job: IngestJob) -> None:
@@ -670,12 +700,12 @@ class IngestShard(ArkhamShard):
                 id, filename, original_path, status, file_category, mime_type,
                 file_size, checksum, quality_score, worker_route, current_worker,
                 batch_id, retry_count, max_retries, error_message, result,
-                created_at, started_at, completed_at, tenant_id, project_id
+                created_at, started_at, completed_at, tenant_id, project_id, priority
             ) VALUES (
                 :id, :filename, :original_path, :status, :file_category, :mime_type,
                 :file_size, :checksum, :quality_score, :worker_route, :current_worker,
                 :batch_id, :retry_count, :max_retries, :error_message, :result,
-                :created_at, :started_at, :completed_at, :tenant_id, :project_id
+                :created_at, :started_at, :completed_at, :tenant_id, :project_id, :priority
             )
             ON CONFLICT (id) DO UPDATE SET
                 status = EXCLUDED.status,
@@ -699,6 +729,7 @@ class IngestShard(ArkhamShard):
                 "worker_route": json.dumps(job.worker_route),
                 "current_worker": job.current_worker,
                 "project_id": job.project_id,
+                "priority": job.priority.name.lower(),
                 "batch_id": None,
                 "retry_count": job.retry_count,
                 "max_retries": job.max_retries,
@@ -1020,7 +1051,7 @@ class IngestShard(ArkhamShard):
             """SELECT id FROM arkham_ingest.jobs
                WHERE tenant_id = :owner AND checksum = :checksum
                  AND project_id IS NOT DISTINCT FROM :project
-                 AND status NOT IN ('failed','dead')
+                 AND (status NOT IN ('failed','dead') OR result->>'retry_index' = 'true')
                ORDER BY created_at DESC LIMIT 1""",
             {"owner": str(owner), "checksum": checksum, "project": project_id},
         )
@@ -1030,13 +1061,32 @@ class IngestShard(ArkhamShard):
         """A moved or deleted document must not prevent a new upload."""
         if not self._db:
             return False
-        return bool(await self._db.fetch_one(
-            """SELECT id FROM arkham_frame.documents
-               WHERE tenant_id = :owner AND metadata->>'ingest_job_id' = :job
-                 AND project_id IS NOT DISTINCT FROM :project
-                 AND status <> 'failed' LIMIT 1""",
-            {"job": job_id, "owner": str(self.get_tenant_id()), "project": project_id},
-        ))
+        params = {"job": job_id, "owner": str(self.get_tenant_id()), "project": project_id}
+        row = await self._db.fetch_one(
+            """SELECT d.id, d.status, d.error,
+                      EXISTS (SELECT 1 FROM arkham_frame.pages p WHERE p.document_id = d.id)
+                      AND NOT EXISTS (SELECT 1 FROM arkham_frame.chunks c WHERE c.document_id = d.id)
+                       AS missing_index
+               FROM arkham_frame.documents d
+               WHERE d.tenant_id = :owner AND d.metadata->>'ingest_job_id' = :job
+                 AND d.project_id IS NOT DISTINCT FROM :project LIMIT 1""",
+            params,
+        )
+        if not row:
+            return False
+        job = self.intake_manager.get_job(job_id)
+        if job and job.status == JobStatus.COMPLETED:
+            if row["status"] == "failed" or (row["missing_index"] and row["status"] != "processing"):
+                # Older intake versions reported completion before indexing. Keep
+                # their document ID and make the missing index retryable.
+                message = row["error"] or "Search index is missing. Retry indexing in Documents."
+                await self._db.execute(
+                    """UPDATE arkham_frame.documents SET status='failed', error=:message
+                       WHERE id=:doc AND tenant_id=:owner""",
+                    {"owner": params["owner"], "doc": row["id"], "message": message},
+                )
+                await self.record_index_result(job_id, row["id"], message)
+        return True
 
     async def _recover_pending_jobs(self) -> list[IngestJob]:
         """
@@ -1103,8 +1153,7 @@ class IngestShard(ArkhamShard):
         except (KeyError, AttributeError):
             status = JobStatus.PENDING
 
-        # Parse priority (default to USER for recovered jobs)
-        priority = JobPriority.USER
+        priority = JobPriority.__members__.get((row.get("priority") or "").upper(), JobPriority.USER)
 
         # Build FileInfo
         file_info = FileInfo(

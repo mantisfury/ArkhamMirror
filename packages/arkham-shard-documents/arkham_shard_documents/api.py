@@ -224,6 +224,24 @@ async def get_document(document_id: str, request: Request):
     return document_to_response(document)
 
 
+@router.post("/items/{document_id}/retry-index")
+async def retry_document_index(document_id: str, request: Request):
+    """Rebuild the keyword index from the saved pages without rereading the original."""
+    from arkham_frame.services.documents import DocumentError, DocumentNotFoundError
+
+    frame = get_shard(request)._frame
+    documents = frame.get_service("documents")
+    if not documents:
+        raise HTTPException(status_code=503, detail="Document service is unavailable")
+    try:
+        count = await documents.index_document(frame, document_id)
+    except DocumentNotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Document unavailable") from exc
+    except DocumentError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    return {"document_id": document_id, "chunks_saved": count}
+
+
 @router.patch("/items/{document_id}", response_model=DocumentMetadata)
 async def update_document_metadata(
     document_id: str,

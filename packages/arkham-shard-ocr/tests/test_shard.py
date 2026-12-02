@@ -49,7 +49,7 @@ async def mock_frame(tmp_path, monkeypatch):
     doc_service.get_document_pages = AsyncMock(return_value=[
         SimpleNamespace(page_number=1, image_path="page.png"),
     ])
-    doc_service.set_document_page_text = AsyncMock()
+    doc_service.index_document = AsyncMock(return_value=1)
     db = MagicMock(fetch_one=AsyncMock(return_value={"id": "doc123"}))
 
     def get_service(name):
@@ -588,6 +588,6 @@ async def test_failed_recognition_leaves_document_and_index_untouched(mock_frame
     shard.ocr_page = AsyncMock(return_value={"text": " "})
     result = await shard.ocr_document("doc123")
     assert result["status"] == "failed" and "1" in result["error"]
-    mock_frame.get_service("documents").set_document_page_text.assert_not_awaited()
+    mock_frame.get_service("documents").index_document.assert_not_awaited()
     events = mock_frame.get_service("events").emit.await_args_list
     assert [call.args[0] for call in events] == ["ocr.document.started"]

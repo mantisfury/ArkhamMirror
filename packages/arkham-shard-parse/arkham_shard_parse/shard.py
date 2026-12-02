@@ -161,9 +161,18 @@ class ParseShard(ArkhamShard):
         """Return FastAPI router for this shard."""
         return router
 
+    async def _notify(self, event_type: str, payload: dict, source: str):
+        """Notifications enrich the index. Their failure cannot undo stored text."""
+        try:
+            await self._frame.get_service("events").emit(event_type, payload, source=source)
+        except Exception:
+            logger.exception("Could not notify listeners for %s", event_type)
+
     async def _on_document_ingested(self, event: dict) -> None:
         """Process saved pages after ingestion or manual OCR."""
         payload = event.get("payload", event)
+        if payload.get("index_handled"):
+            return  # Intake and manual OCR already awaited mandatory indexing.
         doc_id = payload.get("document_id") or (payload.get("result") or {}).get("document_id")
         if doc_id:
             await self.parse_document(doc_id)
@@ -246,7 +255,7 @@ class ParseShard(ArkhamShard):
                 result = await self._parse_pages(document_id, save_chunks)
                 bus = self._frame.get_service("events")
                 if save_chunks and bus and result.get("pages_processed"):
-                    await bus.emit(
+                    await self._notify(
                         "parse.document.completed",
                         {
                             "document_id": document_id,
@@ -297,23 +306,28 @@ class ParseShard(ArkhamShard):
         all_dates = []
         all_relationships = []
 
+        metadata_error = None
         for page in pages:
             if not page.text:
                 continue
 
-            # Extract entities from this page
-            entities = self.ner_extractor.extract(page.text, document_id)
-            for entity in entities:
-                entity.page_number = page.page_number
-            all_entities.extend(entities)
+            try:
+                # Extract entities from this page
+                entities = self.ner_extractor.extract(page.text, document_id)
+                for entity in entities:
+                    entity.page_number = page.page_number
+                all_entities.extend(entities)
 
-            # Extract dates
-            dates = self.date_extractor.extract(page.text, document_id)
-            all_dates.extend(dates)
+                # Extract dates
+                dates = self.date_extractor.extract(page.text, document_id)
+                all_dates.extend(dates)
 
-            # Extract relationships
-            relationships = self.relation_extractor.extract(page.text, entities, document_id)
-            all_relationships.extend(relationships)
+                # Extract relationships
+                relationships = self.relation_extractor.extract(page.text, entities, document_id)
+                all_relationships.extend(relationships)
+            except Exception:
+                logger.exception("Optional extraction failed for %s page %s", document_id, page.page_number)
+                metadata_error = "Indexed text. Entity, relationship or date extraction was incomplete."
 
             # Chunk this page's text
             chunks = self.chunker.chunk_text(page.text, document_id, page.page_number)
@@ -331,12 +345,16 @@ class ParseShard(ArkhamShard):
         entities_saved = 0
         entity_ids = []
         entity_service = self._frame.get_service("entities")
-        if save_chunks and entity_service:
-            entities_saved, entity_ids = await self._save_entities(document_id, all_entities, entity_service)
+        if save_chunks and entity_service and not metadata_error:
+            try:
+                entities_saved, entity_ids = await self._save_entities(document_id, all_entities, entity_service)
+            except Exception:
+                logger.exception("Could not save entities for %s", document_id)
+                metadata_error = "Indexed text. Saving entity data failed."
 
         # Emit entity extraction event for Entities shard to process
         event_bus = self._frame.get_service("events")
-        if save_chunks and event_bus:
+        if save_chunks and event_bus and not metadata_error:
             entity_data = []
             for entity in all_entities:
                 entity_type_val = entity.entity_type.value if hasattr(entity.entity_type, 'value') else str(entity.entity_type)
@@ -349,7 +367,7 @@ class ParseShard(ArkhamShard):
                     "confidence": getattr(entity, 'confidence', 0.85),
                     "sentence": getattr(entity, 'sentence', None),
                 })
-            await event_bus.emit(
+            await self._notify(
                 "parse.entity.extracted",
                 {
                     "document_id": document_id,
@@ -362,7 +380,7 @@ class ParseShard(ArkhamShard):
             logger.debug(f"Emitted parse.entity.extracted event with {len(entity_data)} entities")
 
         # Emit relationship extraction event for Entities shard to process
-        if save_chunks and event_bus:
+        if save_chunks and event_bus and not metadata_error:
             relationship_data = []
             for rel in all_relationships:
                 relationship_data.append({
@@ -372,7 +390,7 @@ class ParseShard(ArkhamShard):
                     "confidence": rel.confidence,
                     "evidence_text": rel.evidence_text,
                 })
-            await event_bus.emit(
+            await self._notify(
                 "parse.relationships.extracted",
                 {
                     "document_id": document_id,
@@ -404,6 +422,7 @@ class ParseShard(ArkhamShard):
             "chunk_ids": chunk_ids,  # For provenance tracking
             "entity_ids": entity_ids,  # For provenance tracking
             "pages_processed": len(pages),
+            "metadata_warning": metadata_error,
             "processing_time_ms": processing_time,
         }
 
@@ -437,7 +456,7 @@ class ParseShard(ArkhamShard):
             event_bus = self._frame.get_service("events")
             if event_bus:
                 # Emit batch event with all chunk IDs
-                await event_bus.emit(
+                await self._notify(
                     "chunks.batch.created",
                     {
                         "document_id": document_id,
@@ -448,7 +467,7 @@ class ParseShard(ArkhamShard):
                 )
                 # Also emit individual created events for each chunk (for provenance artifact creation)
                 for chunk_id in chunk_ids:
-                    await event_bus.emit(
+                    await self._notify(
                         "chunks.chunk.created",
                         {
                             "id": chunk_id,
@@ -520,7 +539,7 @@ class ParseShard(ArkhamShard):
             event_bus = self._frame.get_service("events")
             if event_bus:
                 # Emit batch event with all entity IDs
-                await event_bus.emit(
+                await self._notify(
                     "entities.batch.created",
                     {
                         "document_id": document_id,
@@ -531,7 +550,7 @@ class ParseShard(ArkhamShard):
                 )
                 # Also emit individual created events for each entity (for provenance artifact creation)
                 for entity_id in entity_ids:
-                    await event_bus.emit(
+                    await self._notify(
                         "entities.entity.created",
                         {
                             "id": entity_id,

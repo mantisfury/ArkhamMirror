@@ -89,9 +89,9 @@ export function IngestPage() {
     try {
       const result = await uploadBatch(selectedFiles, 'user', ocrMode);
       if (result.failed > 0) {
-        toast.warning(`Uploaded ${result.total_files} file(s), ${result.failed} failed`);
+        toast.warning(`${result.failed} file(s) failed. Check the ingest queue for details or retry indexing in Documents.`);
       } else {
-        toast.success(`Uploaded ${result.total_files} file(s)`);
+        toast.success(`Received ${result.total_files} file(s). Check the queue for completion.`);
       }
       setSelectedFiles([]);
       refetchQueue();

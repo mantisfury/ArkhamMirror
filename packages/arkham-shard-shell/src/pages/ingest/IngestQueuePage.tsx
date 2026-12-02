@@ -13,8 +13,8 @@ import { useNavigate } from 'react-router-dom';
 import { Icon } from '../../components/common/Icon';
 import { useToast } from '../../context/ToastContext';
 import { useConfirm } from '../../context/ConfirmContext';
-import { usePending, useRetryJob } from './api';
-import type { PendingJob } from './api';
+import { useJobs, useRetryJob } from './api';
+import type { QueueJob } from './api';
 
 type StatusFilter = 'all' | 'pending' | 'processing' | 'completed' | 'failed';
 
@@ -25,7 +25,7 @@ export function IngestQueuePage() {
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('all');
   const [limit, setLimit] = useState(50);
 
-  const { data: pendingData, loading, error, refetch } = usePending(limit);
+  const { data: queueData, loading, error, refetch } = useJobs(statusFilter, limit);
   const { retry: retryJobMutation, loading: retrying } = useRetryJob();
 
   // Auto-refresh queue
@@ -40,15 +40,15 @@ export function IngestQueuePage() {
   const handleRetry = async (jobId: string, filename: string) => {
     const confirmed = await confirm({
       title: 'Retry Job',
-      message: `Retry job for "${filename}"? This will requeue the failed job for processing.`,
+      message: `Retry job for "${filename}"? Indexing retries use saved pages. Other failures repeat file processing.`,
       confirmLabel: 'Retry',
     });
 
     if (!confirmed) return;
 
     try {
-      await retryJobMutation(jobId);
-      toast.success(`Retrying job: ${filename}`);
+      const result = await retryJobMutation(jobId);
+      toast.success(result.status === 'completed' ? `Indexed ${filename}` : `Queued ${filename}`);
       refetch();
     } catch (error) {
       toast.error(error instanceof Error ? error.message : 'Retry failed');
@@ -88,8 +88,8 @@ export function IngestQueuePage() {
     }
   };
 
-  const filteredJobs = pendingData?.jobs ?? [];
-  const jobCount = pendingData?.count ?? 0;
+  const filteredJobs = queueData?.jobs ?? [];
+  const jobCount = queueData?.count ?? 0;
 
   return (
     <div className="ingest-queue-page">
@@ -165,7 +165,7 @@ export function IngestQueuePage() {
 
       {/* Jobs List */}
       <section className="jobs-section">
-        {loading && !pendingData ? (
+        {loading && !queueData ? (
           <div className="loading-state">
             <Icon name="Loader" size={32} className="spinner" />
             <p>Loading queue...</p>
@@ -195,15 +195,15 @@ export function IngestQueuePage() {
               <div className="col-actions">Actions</div>
             </div>
             <div className="table-body">
-              {filteredJobs.map((job: PendingJob) => (
+              {filteredJobs.map((job: QueueJob) => (
                 <div key={job.job_id} className="table-row">
                   <div className="col-status">
                     <span
                       className="status-badge"
-                      style={{ backgroundColor: getStatusColor('pending') }}
+                      style={{ backgroundColor: getStatusColor(job.status) }}
                     >
-                      <Icon name={getStatusIcon('pending')} size={14} />
-                      Pending
+                      <Icon name={getStatusIcon(job.status)} size={14} />
+                      {job.status}
                     </span>
                   </div>
                   <div className="col-filename">
@@ -211,6 +211,7 @@ export function IngestQueuePage() {
                       <Icon name="FileText" size={16} />
                       <span title={job.filename}>{job.filename}</span>
                     </div>
+                    {job.error && <div role="status" style={{ overflowWrap: 'anywhere' }}>{job.error}</div>}
                   </div>
                   <div className="col-category">
                     <span className="category-badge">{job.category}</span>
@@ -232,14 +233,16 @@ export function IngestQueuePage() {
                   </div>
                   <div className="col-created">{formatDate(job.created_at)}</div>
                   <div className="col-actions">
-                    <button
-                      className="button-icon"
-                      onClick={() => handleRetry(job.job_id, job.filename)}
-                      disabled={retrying}
-                      title="Retry job"
-                    >
-                      <Icon name="RotateCw" size={16} />
-                    </button>
+                    {(job.status === 'failed' || job.status === 'dead') && (
+                      <button
+                        className="button-icon"
+                        onClick={() => handleRetry(job.job_id, job.filename)}
+                        disabled={retrying}
+                        title="Retry job"
+                      >
+                        <Icon name="RotateCw" size={16} />
+                      </button>
+                    )}
                   </div>
                 </div>
               ))}

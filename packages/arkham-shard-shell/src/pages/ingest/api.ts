@@ -83,6 +83,17 @@ export interface PendingJob {
   created_at: string;
 }
 
+export interface QueueJob extends PendingJob {
+  status: string;
+  error: string | null;
+}
+
+export function useJobs(status: string, limit: number) {
+  return useFetch<{count: number; jobs: QueueJob[]}>(
+    `${API_PREFIX}/jobs?status=${encodeURIComponent(status)}&limit=${limit}`,
+  );
+}
+
 export interface PendingJobsResponse {
   count: number;
   jobs: PendingJob[];

@@ -187,14 +187,15 @@ class IntakeManager:
                     if existing_job:
                         self._jobs[existing_job_id] = existing_job  # Cache it
 
-                if (existing_job and existing_job.status == JobStatus.COMPLETED
+                if (existing_job and existing_job.status in (JobStatus.COMPLETED, JobStatus.FAILED, JobStatus.DEAD)
                         and self._shard and owner
                         and not await self._shard._has_document(existing_job.id, project_id)):
                     existing_job = None
 
                 if (existing_job and existing_job.tenant_id == owner
                         and existing_job.project_id == project_id
-                        and existing_job.status not in (JobStatus.FAILED, JobStatus.DEAD)):
+                        and (existing_job.status not in (JobStatus.FAILED, JobStatus.DEAD)
+                             or (existing_job.result or {}).get("retry_index"))):
                     # Clean up temp file and return existing job
                     temp_file.unlink(missing_ok=True)
                     logger.info(
@@ -290,6 +291,8 @@ class IntakeManager:
             try:
                 job = await self.receive_file(file, filename, priority, ocr_mode=ocr_mode)
                 batch.jobs.append(job)
+                batch.failed += int(job.status in (JobStatus.FAILED, JobStatus.DEAD))
+                batch.completed += int(job.status == JobStatus.COMPLETED)
             except Exception as e:
                 logger.error(f"Failed to receive {filename}: {e}")
                 batch.failed += 1
@@ -386,6 +389,10 @@ class IntakeManager:
             logger.warning(f"Job not found: {job_id}")
             return
 
+        # Never advertise completion from memory unless the database committed it.
+        if self._shard:
+            await self._shard._update_job_status(job_id, status, error, result)
+
         job.status = status
         if status in (JobStatus.COMPLETED, JobStatus.QUEUED):
             job.error = None
@@ -403,20 +410,14 @@ class IntakeManager:
             job.error = error
             job.retry_count += 1
 
-        # Persist to database
-        if self._shard:
-            try:
-                await self._shard._update_job_status(job_id, status, error, result)
-            except Exception as e:
-                logger.error(f"Failed to persist job status {job_id}: {e}")
-
         # Update batch if applicable
         batch_id = None
         for batch in self._batches.values():
             if job in batch.jobs:
                 batch_id = batch.id
                 batch.completed = sum(j.status == JobStatus.COMPLETED for j in batch.jobs)
-                batch.failed = sum(j.status in (JobStatus.FAILED, JobStatus.DEAD) for j in batch.jobs)
+                rejected = batch.total_files - len(batch.jobs)
+                batch.failed = rejected + sum(j.status in (JobStatus.FAILED, JobStatus.DEAD) for j in batch.jobs)
                 batch.completed_at = datetime.utcnow() if batch.is_complete else None
 
         # Update batch progress in database
@@ -557,7 +558,10 @@ class JobDispatcher:
         Returns:
             True if dispatched successfully
         """
-        if job.status == JobStatus.COMPLETED or job.id in self._active_jobs:
+        if job.status in (JobStatus.FAILED, JobStatus.DEAD) and (job.result or {}).get("retry_index"):
+            # A duplicate upload must not overwrite the saved pages or create a second document.
+            return False
+        if job.status in (JobStatus.COMPLETED, JobStatus.PROCESSING) or job.id in self._active_jobs:
             return True
         if not job.worker_route:
             job.error = "No processing route is available for this file"
