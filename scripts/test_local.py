@@ -28,6 +28,10 @@ def settings():
             config = json.loads(local.docker(*local.compose(providers), "config", "--format", "json"))
             assert local.validate(config, providers) == "8111"
             services = config["services"]
+            cache = [v for v in services["app"]["volumes"] if v["target"] == "/app/embedding_cache"]
+            assert len(cache) == 1 and cache[0]["source"] == "model_cache"
+            assert bool(cache[0].get("read_only")) == (not providers)
+            assert services["app"]["environment"]["HF_HUB_CACHE"] == "/app/embedding_cache"
             if providers:
                 assert services["app"]["environment"]["OPENAI_API_KEY"] == "synthetic"
             else:

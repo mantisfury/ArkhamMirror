@@ -51,6 +51,9 @@ services:
       HF_HUB_OFFLINE: "1"
       TRANSFORMERS_OFFLINE: "1"
       HF_HUB_DISABLE_TELEMETRY: "1"
+      ARKHAM_MODEL_CACHE: /app/embedding_cache
+      HF_HUB_CACHE: /app/embedding_cache
+      SENTENCE_TRANSFORMERS_HOME: /app/embedding_cache
       RATE_LIMIT_AUTH: "${RATE_LIMIT_AUTH:-10}"
       RATE_LIMIT_UPLOAD: "${RATE_LIMIT_UPLOAD:-20}"
       RATE_LIMIT_DEFAULT: "${RATE_LIMIT_DEFAULT:-100}"
@@ -61,6 +64,7 @@ services:
       JWT_LIFETIME_SECONDS: "${JWT_LIFETIME_SECONDS:-3600}"
     volumes:
       - datasilo:/app/data_silo
+      - model_cache:/app/embedding_cache:ro
       - ./config/shattered.yaml:/app/config/shattered.yaml:ro
       - worker_socket:/run/arkham-worker:ro
     depends_on:
@@ -122,6 +126,7 @@ volumes:
     name: shattered_postgres_data
   datasilo:
     name: shattered_datasilo
+  model_cache: {}
   worker_socket:
     driver_opts:
       type: tmpfs

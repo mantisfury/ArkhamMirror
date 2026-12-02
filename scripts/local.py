@@ -133,6 +133,16 @@ def status(args, config, providers, port):
                     "Unexpected browser mounts or forwarding.")
         if name == "app":
             env = dict(item.split("=", 1) for item in c["Config"]["Env"] if "=" in item)
+            require(env.get("ARKHAM_FILE_WORKER") == "required"
+                    and env.get("ARKHAM_SERVE_SHELL") == "true",
+                    "The app must use the isolated file worker and local browser.")
+            for key, target, writable in (
+                ("worker_socket", "/run/arkham-worker", False),
+                ("model_cache", "/app/embedding_cache", providers),
+            ):
+                mounts = [m for m in c["Mounts"] if m["Destination"] == target]
+                require(len(mounts) == 1 and mounts[0].get("Name") == config["volumes"][key]["name"]
+                        and mounts[0]["RW"] == writable, f"Unexpected app mount for {key}.")
             require(env.get("ARKHAM_OFFLINE_MODE") == ("false" if providers else "true"),
                     "Unexpected running app mode.")
             if not providers:

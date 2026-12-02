@@ -18,13 +18,13 @@ Use `python scripts/local.py status` to recheck the running setup or `python scr
 - Only the `browser` relay publishes a port, on `127.0.0.1`. It forwards traffic to the app and has no database connection, provider credentials or case volumes.
 - The app and database use isolated internal Docker networks without an external gateway. The app runs with offline mode enabled. Configured provider credentials in `.env` are omitted. PostgreSQL has no host port.
 - The file worker has no IP network or access to the case and database volumes. The app communicates with it through a local socket.
-- Local keyword search and bundled English OCR work offline. Missing models cannot download, and endpoints running on the host are unreachable from the app in this mode.
+- Local keyword search and bundled English OCR work offline. The app mounts a dedicated [embedding model cache](airgap_deployment.md#optional-embedding-model) read-only. Missing models cannot download, and endpoints running on the host are unreachable from the app in this mode.
 
 These controls cover the running containers. Building, updating software, your browser, other host programs and links you choose to open may still use the internet. For especially sensitive work, disconnect the computer after preparing the required software. Use encrypted backups and a separate operating system account.
 
 ## Upgrading an older shared installation
 
-Disconnect clients and back up the database, uploads and private configuration first. Stop the old stack **before updating**, using its old configuration. Do not remove its volumes. If you used the bundled Traefik proxy, retire the `shattered-traefik` container and preserve any private certificate files separately. The launcher refuses to start while that container exists. The proxy configuration has been removed.
+Disconnect clients and back up the database, uploads and private configuration first. Older downloads stored only inside the app container are lost on recreation. Preserve trusted models separately before replacing that container. Stop the old stack **before updating**, using its old configuration. Do not remove its volumes. If you used the bundled Traefik proxy, retire the `shattered-traefik` container and preserve any private certificate files separately. The launcher refuses to start while that container exists. The proxy configuration has been removed.
 
 Remove any `APP_BIND_ADDRESS` override from `.env` and your shell. The shipped configuration fixes the listener to loopback even when an old override is present. Unset old `COMPOSE_FILE` overrides and check for custom Compose files, running proxies, port forwarding and tunnels. The launcher cannot detect every program that forwards connections or remote desktop sessions. An upgrade cannot disable these on your host.
 

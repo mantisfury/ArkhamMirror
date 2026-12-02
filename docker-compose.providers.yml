@@ -4,6 +4,8 @@ services:
   app:
     networks:
       - providers
+    volumes:
+      - model_cache:/app/embedding_cache:rw
     dns: !reset []
     extra_hosts:
       - "host.docker.internal:host-gateway"
