@@ -22,6 +22,7 @@ from .models import (
     SuggestionItem,
     SimilarityRequest,
 )
+from .engines.ranking import READY, combine_warnings, document_scope
 from .filters import FilterBuilder
 
 logger = logging.getLogger(__name__)
@@ -89,6 +90,7 @@ class SuggestResponse(BaseModel):
 
 
 class SimilarResponse(BaseModel):
+    warning: str | None = None
     doc_id: str
     similar: list[dict]
     total: int
@@ -246,7 +248,7 @@ async def search(request: SearchRequest):
         offset=request.offset,
         limit=request.limit,
         has_more=has_more,
-        warning=warning or getattr(results, "warning", None),
+        warning=combine_warnings(warning, getattr(results, "warning", None)),
     )
 
 
@@ -332,6 +334,7 @@ async def find_similar_documents(
         raise HTTPException(status_code=500, detail=f"Similar search failed: {str(e)}")
 
     return SimilarResponse(
+        warning=getattr(results, "warning", None),
         doc_id=doc_id,
         similar=[_result_to_dict(r) for r in results],
         total=len(results),
@@ -707,6 +710,7 @@ class RegexMatchResponse(BaseModel):
 
 class RegexSearchResponse(BaseModel):
     """Response for regex search."""
+    warning: str | None = None
     pattern: str
     matches: list[RegexMatchResponse]
     total_matches: int
@@ -825,6 +829,7 @@ async def search_regex(request: Request, body: RegexSearchRequest):
         documents_searched=result.documents_searched,
         duration_ms=result.duration_ms,
         error=result.error,
+        warning=result.warning,
     )
 
 
@@ -986,6 +991,21 @@ class ExtractionStatsResponse(BaseModel):
     by_preset: dict[str, int]
 
 
+def _current_patterns(shard, project_id=None):
+    """Skip retired passages and collapse duplicate rows from earlier retries."""
+    scope, params = document_scope(None, project_id or shard.frame.active_project_id)
+    return f"""
+        WITH current_patterns AS (
+            SELECT DISTINCT ON (p.chunk_id, p.preset_id, p.start_offset, p.end_offset) p.*
+            FROM arkham_search.pattern_extractions p
+            JOIN arkham_frame.chunks c ON c.id=p.chunk_id AND c.document_id=p.document_id
+            JOIN arkham_frame.documents d ON d.id=p.document_id
+            WHERE {scope} AND {READY}
+            ORDER BY p.chunk_id, p.preset_id, p.start_offset, p.end_offset, p.extracted_at DESC, p.id
+        )
+    """, params
+
+
 @router.get("/regex/extractions", response_model=ExtractionsListResponse)
 async def get_pattern_extractions(
     request: Request,
@@ -1006,53 +1026,18 @@ async def get_pattern_extractions(
     if not shard._db:
         raise HTTPException(status_code=503, detail="Database not available")
 
-    query = """
-        SELECT id, document_id, preset_id, preset_name, category, match_text,
-               context, page_number, chunk_id, start_offset, end_offset,
-               line_number, extracted_at
-        FROM arkham_search.pattern_extractions
-        WHERE 1=1
-    """
-    params: dict = {}
-
-    if document_id:
-        query += " AND document_id = :document_id"
-        params["document_id"] = document_id
-
-    if preset_id:
-        query += " AND preset_id = :preset_id"
-        params["preset_id"] = preset_id
-
-    if category:
-        query += " AND category = :category"
-        params["category"] = category
-
-    # Get total count
-    count_query = """
-        SELECT COUNT(*) as total FROM arkham_search.pattern_extractions WHERE 1=1
-    """
-    if document_id:
-        count_query += " AND document_id = :document_id"
-    if preset_id:
-        count_query += " AND preset_id = :preset_id"
-    if category:
-        count_query += " AND category = :category"
-
-    try:
-        count_row = await shard._db.fetch_one(count_query, params)
-        total = count_row["total"] if count_row else 0
-    except Exception:
-        total = 0
-
-    query += " ORDER BY extracted_at DESC LIMIT :limit OFFSET :offset"
-    params["limit"] = limit
-    params["offset"] = offset
-
-    try:
-        rows = await shard._db.fetch_all(query, params)
-    except Exception as e:
-        logger.error(f"Failed to fetch extractions: {e}", exc_info=True)
-        raise HTTPException(status_code=500, detail=f"Failed to fetch extractions: {str(e)}")
+    cte, params = _current_patterns(shard)
+    source = " FROM current_patterns WHERE 1=1"
+    for key, value in (("document_id", document_id), ("preset_id", preset_id), ("category", category)):
+        if value:
+            source += f" AND {key}=:{key}"
+            params[key] = value
+    count = await shard._db.fetch_one(cte + "SELECT count(*) AS n" + source, params)
+    total = count["n"]
+    rows = await shard._db.fetch_all(
+        cte + "SELECT *" + source + " ORDER BY extracted_at DESC, id LIMIT :limit OFFSET :offset",
+        {**params, "limit": limit, "offset": offset},
+    )
 
     extractions = [
         PatternExtractionResponse(
@@ -1097,28 +1082,29 @@ async def get_extraction_stats(
     if not shard._db:
         raise HTTPException(status_code=503, detail="Database not available")
 
+    cte, params = _current_patterns(shard, project_id)
     try:
         # Total extractions
         total_row = await shard._db.fetch_one(
-            "SELECT COUNT(*) as total FROM arkham_search.pattern_extractions"
+            cte + "SELECT COUNT(*) as total FROM current_patterns", params
         )
         total = total_row["total"] if total_row else 0
 
         # Documents with patterns
         doc_row = await shard._db.fetch_one(
-            "SELECT COUNT(DISTINCT document_id) as cnt FROM arkham_search.pattern_extractions"
+            cte + "SELECT COUNT(DISTINCT document_id) as cnt FROM current_patterns", params
         )
         docs_with_patterns = doc_row["cnt"] if doc_row else 0
 
         # By category
         cat_rows = await shard._db.fetch_all(
-            "SELECT category, COUNT(*) as cnt FROM arkham_search.pattern_extractions GROUP BY category"
+            cte + "SELECT category, COUNT(*) as cnt FROM current_patterns GROUP BY category", params
         )
         by_category = {row["category"]: row["cnt"] for row in cat_rows} if cat_rows else {}
 
         # By preset
         preset_rows = await shard._db.fetch_all(
-            "SELECT preset_id, COUNT(*) as cnt FROM arkham_search.pattern_extractions GROUP BY preset_id"
+            cte + "SELECT preset_id, COUNT(*) as cnt FROM current_patterns GROUP BY preset_id", params
         )
         by_preset = {row["preset_id"]: row["cnt"] for row in preset_rows} if preset_rows else {}
 
@@ -1155,9 +1141,10 @@ async def trigger_pattern_extraction(
         raise HTTPException(status_code=503, detail="Database not available")
 
     # Check document exists
+    scope, params = document_scope(None, shard.frame.active_project_id)
     doc_row = await shard._db.fetch_one(
-        "SELECT id FROM arkham_frame.documents WHERE id = :doc_id",
-        {"doc_id": document_id}
+        f"SELECT d.id FROM arkham_frame.documents d WHERE {scope} AND {READY} AND d.id = :doc_id",
+        {**params, "doc_id": document_id}
     )
     if not doc_row:
         raise HTTPException(status_code=404, detail="Document not found")

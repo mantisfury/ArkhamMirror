@@ -2,7 +2,7 @@
 
 import logging
 import uuid
-from .ranking import ranked_page, ResultPage
+from .ranking import ranked_page
 
 from ..models import SearchFilters, SearchQuery, SearchResultItem
 
@@ -55,7 +55,10 @@ class SemanticSearchEngine:
     async def search(self, query: SearchQuery) -> list[SearchResultItem]:
         vector = await self._embed_query(query.query)
         if not vector:
-            return ResultPage(warning="Semantic search needs a working embedding model. Try keyword search.")
+            return await ranked_page(
+                self.db, query, self.project_id,
+                warning="Semantic search needs a working embedding model. Try keyword search.",
+            )
         return await ranked_page(self.db, query, self.project_id, vector=vector, model=self.encoder_name)
 
     async def find_similar(self, doc_id: str, limit: int = 10, min_similarity: float = 0.5) -> list[SearchResultItem]:

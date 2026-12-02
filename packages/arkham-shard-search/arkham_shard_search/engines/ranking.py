@@ -16,6 +16,31 @@ class ResultPage(list):
         self.warning = warning
 
 
+# Retrying OCR or parsing can leave earlier chunks in storage. Never show
+# these as current evidence until indexing has completed successfully.
+READY = "coalesce(d.status, '') NOT IN ('failed', 'processing')"
+
+
+def unavailable_count(where):
+    """Count skipped documents without consulting the possibly stale text."""
+    return f"""(SELECT count(*) FROM arkham_frame.documents d WHERE {where}
+                AND (NOT ({READY}) OR NOT EXISTS (
+                    SELECT FROM arkham_frame.chunks c WHERE c.document_id=d.id
+                )))"""
+
+
+def availability_warning(count):
+    if not count:
+        return None
+    noun = "document is" if count == 1 else "documents are"
+    return (f"{count} {noun} excluded from search because processing failed, is still running, "
+            "or produced no passages. Check the status in Documents.")
+
+
+def combine_warnings(*warnings):
+    return " ".join(w for w in warnings if w) or None
+
+
 def document_scope(filters, project_id=None):
     """Apply filters to live document metadata, even for indexes containing only IDs."""
     params = {"owner": get_current_tenant_id()}
@@ -88,7 +113,7 @@ async def ranked_page(db, query, project_id=None, keyword=None, vector=None, sim
                coalesce(nullif(d.metadata->>'title',''), d.filename) AS filename, d.created_at,
                d.mime_type, d.project_id
         FROM arkham_frame.chunks c JOIN arkham_frame.documents d ON c.document_id=d.id
-        WHERE {where}
+        WHERE {where} AND {READY}
     )"""]
     terms = sorted(set(keyword.bm25.tokenize(query.query))) if keyword else []
     if terms:
@@ -135,7 +160,8 @@ async def ranked_page(db, query, project_id=None, keyword=None, vector=None, sim
     elif terms:
         ctes.append("scores AS (SELECT * FROM keyword)")
     else:
-        return ResultPage(warning=warning)
+        row = await db.fetch_one(f"SELECT {unavailable_count(where)} AS n", params)
+        return ResultPage(warning=combine_warnings(warning, availability_warning(row["n"])))
 
     order = {SortBy.TITLE: "filename", SortBy.DATE: "created_at"}.get(query.sort_by, "score")
     direction = "ASC" if query.sort_order == SortOrder.ASC else "DESC"
@@ -145,7 +171,7 @@ async def ranked_page(db, query, project_id=None, keyword=None, vector=None, sim
     )""")
     missing = "(SELECT count(*) FROM selected) - (SELECT count(*) FROM semantic)" if vector else "0"
     sql = "WITH " + ", ".join(ctes) + f"""
-        SELECT n.total, {missing} AS missing, page.*
+        SELECT n.total, {missing} AS missing, {unavailable_count(where)} AS unavailable, page.*
         FROM (SELECT count(*) AS total FROM hits) n
         LEFT JOIN (SELECT * FROM hits ORDER BY {order} {direction}, id
                    LIMIT :limit OFFSET :offset) page ON true
@@ -153,8 +179,12 @@ async def ranked_page(db, query, project_id=None, keyword=None, vector=None, sim
     """
     rows = await db.fetch_all(sql, params)
     if rows and rows[0].get("missing", 0):
-        warning = (f"{rows[0]['missing']} chunks have no compatible embeddings in this search. "
-                   "Use keyword search or re-embed these documents.")
+        warning = combine_warnings(
+            warning, f"{rows[0]['missing']} chunks have no compatible embeddings in this search. "
+            "Use keyword search or re-embed these documents.",
+        )
+    if rows:
+        warning = combine_warnings(warning, availability_warning(rows[0].get("unavailable", 0)))
     page = ResultPage(int(rows[0]["total"]) if rows else 0, warning)
     for row in rows:
         if row["id"] is None:

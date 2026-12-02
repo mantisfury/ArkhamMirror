@@ -107,6 +107,7 @@ async def test_reparse_case_and_search(database, monkeypatch):
 
         parser = ParseShard()
         parser._frame = frame
+        frame.shards["parse"] = parser
         parser.chunker = TextChunker(method="sentence")
         parser.ner_extractor = Mock()
         parser.ner_extractor.extract.side_effect = lambda *_: [
@@ -138,6 +139,7 @@ async def test_reparse_case_and_search(database, monkeypatch):
         again = await parser.parse_document("report")
         assert get_current_tenant_id() is None
         set_current_tenant_id(owner)
+        assert await documents.index_document(frame, "report") == 2
         assert seen["parse.entity.extracted"]["complete"]
         assert seen["parse.relationships.extracted"]["complete"]
         assert again["chunk_ids"] == original["chunk_ids"] and len(original["chunk_ids"]) == 2
@@ -197,8 +199,54 @@ async def test_reparse_case_and_search(database, monkeypatch):
         with pytest.raises(FileNotFoundError):
             await parser.parse_document("other-org")
 
-        await documents.set_document_page_text("report", {1: "Ada Coast."})
-        await parser.parse_document("report")
+        from arkham_shard_search import api as search_api
+        from arkham_shard_search.shard import SearchShard
+        search_shard = SearchShard()
+        search_shard.frame, search_shard._db = frame, db
+        await search_shard._create_schema(db)
+        monkeypatch.setattr(search_api, "get_shard", lambda _: search_shard)
+        for i in range(2):
+            cursor.execute("""
+                INSERT INTO arkham_search.pattern_extractions
+                    (id, document_id, preset_id, preset_name, category, match_text, chunk_id,
+                     context, start_offset, end_offset, page_number, line_number)
+                VALUES (%s,'report','port','Port','location','Harbor',%s,'Ada Harbor.',4,10,1,1)
+            """, (str(i), chunks[0].id))
+        assert (await search_api.get_pattern_extractions(None)).total == 1
+        assert (await search_api.get_extraction_stats(None)).total_extractions == 1
+
+        # Failed retries can retain old passages and vectors. Those old
+        # records and chunkless documents must never appear as current hits.
+        cursor.execute("""
+            INSERT INTO arkham_frame.documents(id, filename, tenant_id, project_id, status)
+            VALUES ('empty', 'empty.txt', %s, 'a', 'processed')
+        """, (str(owner),))
+        cursor.execute("UPDATE arkham_frame.documents SET status='failed' WHERE id<>'unindexed' AND id<>'empty'")
+        from arkham_shard_search.engines.regex import RegexSearchEngine
+        from arkham_shard_search.models import RegexSearchQuery
+        rx = RegexSearchEngine(db, frame=frame)
+        for status in ("failed", "processing"):
+            cursor.execute("UPDATE arkham_frame.documents SET status=%s WHERE id='report'", (status,))
+            assert (await search_api.get_pattern_extractions(None)).total == 0
+            fallback = await hybrid.search(SearchQuery("Harbor"))
+            assert "keyword" in fallback.warning and "2 documents" in fallback.warning
+            assert [hit.doc_id for hit in fallback] == ["unindexed"]
+            embed.embedding_manager.embed_text.return_value = emb
+            dense = await sem.search(SearchQuery("Lake"))
+            assert dense.total == 0 and "2 documents" in dense.warning
+            assert "compatible embeddings" in dense.warning
+            embed.embedding_manager.embed_text.return_value = []
+            assert not await kw.search(SearchQuery("Lake"))
+            regex = await rx.search(RegexSearchQuery("Harbor"))
+            assert not regex.error and "2 documents" in regex.warning
+            assert [match.document_id for match in regex.matches] == ["unindexed"]
+            scoped = await rx.search(RegexSearchQuery("Lake", document_ids=["unindexed"]))
+            assert not scoped.error and not scoped.warning
+        cursor.execute("DELETE FROM arkham_frame.documents WHERE id='empty'")
+
+        await documents.index_document(frame, "report", {1: "Ada Coast."})
+        assert not (await kw.search(SearchQuery("Coast"))).warning
+        assert (await search_api.get_pattern_extractions(None)).total == 0
         cursor.execute("SELECT 1 FROM arkham_vectors.embeddings WHERE id=%s", (chunks[0].vector_id,))
         assert cursor.fetchone() is None
         assert (await kw.search(SearchQuery("Coast")))[0].doc_id == "report"
@@ -206,8 +254,7 @@ async def test_reparse_case_and_search(database, monkeypatch):
         # A scan without sentence punctuation still needs searchable passages
         # near the end. Source positions refer to this page, not the document.
         scan = "Ada  \n" + ("recorded words\tand more words\n" * 111) + "tailmarker"
-        await documents.set_document_page_text("report", {2: scan})
-        await parser.parse_document("report")
+        await documents.index_document(frame, "report", {2: scan})
         pages = {p.page_number: p.text for p in await documents.get_document_pages("report")}
         assert pages[2] == scan
         indexed = await documents.get_document_chunks("report")

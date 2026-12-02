@@ -106,6 +106,7 @@ function ProjectSearch() {
 
     try {
       const response = await findSimilar(docId, 10, 0.3);
+      if (response.warning) toast.warning(response.warning);
       setSimilarResults(response.similar);
       if (response.similar.length === 0) {
         toast.info('No similar documents found. Try embedding your documents first.');

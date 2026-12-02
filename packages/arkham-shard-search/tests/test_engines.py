@@ -75,8 +75,9 @@ class TestSemanticSearchEngineSearch:
     @pytest.mark.asyncio
     async def test_search_no_embedding(self, engine):
         engine.vectors.embed_text.return_value = None
+        engine.db.fetch_one = AsyncMock(return_value={"n": 2})
         hits = await engine.search(SearchQuery("sample"))
-        assert hits == [] and hits.warning
+        assert hits == [] and "model" in hits.warning and "2 documents" in hits.warning
         engine.db.fetch_all.assert_not_awaited()
 
     @pytest.mark.asyncio

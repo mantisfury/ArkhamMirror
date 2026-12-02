@@ -443,7 +443,8 @@ class SearchShard(ArkhamShard):
                         line_number = text[:match_start].count('\n') + 1
 
                         extractions.append({
-                            "id": str(uuid.uuid4())[:12],
+                            "id": str(uuid.uuid5(uuid.NAMESPACE_URL,
+                                      f"{chunk_id}:{preset_id}:{match_start}:{match_end}")),
                             "document_id": doc_id,
                             "preset_id": preset_id,
                             "preset_name": preset_name,
