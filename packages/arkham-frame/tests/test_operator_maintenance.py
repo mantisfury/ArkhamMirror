@@ -4,15 +4,21 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import uuid4
 
+import httpx
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import create_engine
 from sqlalchemy.engine import make_url
+from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from arkham_frame.auth import dependencies
 from arkham_frame.auth.dependencies import current_active_user, get_async_session
+from arkham_frame.auth.models import Installation, Tenant, User
 from arkham_frame.services.database import DatabaseService
+from arkham_frame.services.workers import WorkerService
 from arkham_shard_dashboard.api import router as dashboard_router
+from arkham_shard_dashboard.shard import DashboardShard
 from arkham_shard_settings.api import router as settings_router
 
 
@@ -44,6 +50,88 @@ def test_maintenance_denies_org_admin_and_multi_org_owner(operator_app):
             user.is_superuser = owner
             assert client.get("/api/dashboard/jobs").status_code == 403
             assert client.post("/api/settings/data/clear-database").status_code == 403
+
+
+async def _queue_headers(session, actor):
+    """Issue a real session before changing the installation's eligibility."""
+    if actor == "anonymous":
+        return {}
+    tenant = Tenant(id=uuid4(), name="Local", slug="local")
+    owner = actor in ("owner", "multi_org_owner", "inactive_org_owner")
+    user = User(
+        tenant=tenant, role="admin" if owner else actor, is_superuser=owner,
+        email="queue@example.org", hashed_password="unused",
+    )
+    installation = await session.get(Installation, 1)
+    installation.claimed = True
+    installation.legacy_tenant_id = tenant.id
+    session.add(user)
+    await session.commit()
+    token = await dependencies.get_jwt_strategy(session).write_token(user)
+    if actor == "multi_org_owner":
+        session.add(Tenant(name="Another organization", slug="other"))
+    elif actor == "inactive_org_owner":
+        tenant.is_active = False
+    await session.commit()
+    return {"Authorization": "Bearer " + token}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("actor, expected", [
+    ("anonymous", 401), ("viewer", 403), ("analyst", 403), ("admin", 403),
+    ("multi_org_owner", 403), ("inactive_org_owner", 403), ("owner", 200),
+])
+async def test_local_job_results_and_cancellation(
+    operator_app, release_db_url, db_pool, monkeypatch, actor, expected,
+):
+    """Exercise Dashboard's own guard, including results returned by the job list."""
+    workers = WorkerService(None)
+    workers.set_db_pool(db_pool)
+    dashboard = DashboardShard()
+    await dashboard.initialize(SimpleNamespace(workers=workers))
+    monkeypatch.setattr("arkham_shard_dashboard.api.get_dashboard_shard", lambda: dashboard)
+    await db_pool.execute("""
+        INSERT INTO arkham_jobs.jobs (id, pool, status, payload, result) VALUES
+          ('waiting-job', 'cpu-light', 'pending', '{"text":"private-input"}', NULL),
+          ('finished-job', 'cpu-light', 'completed', '{}', '{"text":"private-result"}')
+    """)
+    snapshot = "SELECT * FROM arkham_jobs.jobs ORDER BY id"
+    before = await db_pool.fetch(snapshot)
+
+    engine = create_async_engine(release_db_url)
+    maker = async_sessionmaker(engine, expire_on_commit=False)
+    monkeypatch.setattr(dependencies, "engine", engine)
+    monkeypatch.setattr(dependencies, "async_session_maker", maker)
+    try:
+        await dependencies.create_db_and_tables()
+        async with maker() as session:
+            headers = await _queue_headers(session, actor)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=operator_app),
+            base_url="http://test/api/dashboard/", headers=headers,
+        ) as client:
+            listed = await client.get("jobs")
+            cancelled = await client.post("jobs/cancel", json={"job_id": "waiting-job"})
+        assert listed.status_code == expected
+        assert cancelled.status_code == expected
+        after = await db_pool.fetch(snapshot)
+        if expected != 200:
+            for response in (listed, cancelled):
+                for marker in ("waiting-job", "finished-job", "private-input", "private-result"):
+                    assert marker not in response.text
+            assert after == before
+        else:
+            jobs = {job["id"]: job for job in listed.json()["jobs"]}
+            assert jobs["waiting-job"]["payload"] == {"text": "private-input"}
+            assert jobs["finished-job"]["result"] == {"text": "private-result"}
+            assert cancelled.json() == {"success": True, "job_id": "waiting-job"}
+            finished, waiting = after
+            assert finished == before[0]
+            assert waiting["status"] == "failed"
+            assert waiting["last_error"] == "Cancelled by user"
+            assert waiting["completed_at"] is not None
+    finally:
+        await engine.dispose()
 
 
 @pytest.mark.asyncio
