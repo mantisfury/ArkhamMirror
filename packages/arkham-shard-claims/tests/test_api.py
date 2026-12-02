@@ -6,7 +6,7 @@ Tests for FastAPI endpoints using TestClient.
 
 import pytest
 from datetime import datetime
-from unittest.mock import AsyncMock, MagicMock, patch
+from unittest.mock import AsyncMock, MagicMock
 from fastapi.testclient import TestClient
 from fastapi import FastAPI
 
@@ -49,30 +49,12 @@ def mock_shard():
 
 
 @pytest.fixture
-def mock_frame(mock_shard):
-    """Create a mock Frame that returns the mock shard."""
-    frame = MagicMock()
-    frame.get_shard = MagicMock(return_value=mock_shard)
-    return frame
-
-
-@pytest.fixture
-def app(mock_frame):
-    """Create test FastAPI app with mocked dependencies."""
-    test_app = FastAPI()
-    test_app.include_router(router)
-
-    # Patch get_frame to return our mock
-    with patch("arkham_shard_claims.api.get_frame", return_value=mock_frame):
-        yield test_app
-
-
-@pytest.fixture
-def client(app, mock_frame):
-    """Create test client with patched get_frame."""
-    with patch("arkham_shard_claims.api.get_frame", return_value=mock_frame):
-        with TestClient(app) as c:
-            yield c
+def client(mock_shard):
+    app = FastAPI()
+    app.state.claims_shard = mock_shard
+    app.include_router(router)
+    with TestClient(app) as client:
+        yield client
 
 
 @pytest.fixture
@@ -125,8 +107,7 @@ class TestCountEndpoint:
         """Test getting claim count."""
         mock_shard.get_count.return_value = 42
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/claims/count")
+        response = client.get("/api/claims/count")
 
         assert response.status_code == 200
         assert response.json()["count"] == 42
@@ -135,8 +116,7 @@ class TestCountEndpoint:
         """Test getting count with status filter."""
         mock_shard.get_count.return_value = 15
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/claims/count?status=verified")
+        response = client.get("/api/claims/count?status=verified")
 
         assert response.status_code == 200
 
@@ -152,12 +132,11 @@ class TestListEndpoint:
         mock_shard.list_claims.return_value = []
         mock_shard.get_count.return_value = 0
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/claims/")
+        response = client.get("/api/claims/")
 
         assert response.status_code == 200
         data = response.json()
-        assert data["claims"] == []
+        assert data["items"] == []
         assert data["total"] == 0
 
     def test_list_claims_with_results(self, client, mock_shard, sample_claim):
@@ -165,23 +144,21 @@ class TestListEndpoint:
         mock_shard.list_claims.return_value = [sample_claim]
         mock_shard.get_count.return_value = 1
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/claims/")
+        response = client.get("/api/claims/")
 
         assert response.status_code == 200
         data = response.json()
-        assert len(data["claims"]) == 1
-        assert data["claims"][0]["id"] == "claim-1"
+        assert len(data["items"]) == 1
+        assert data["items"][0]["id"] == "claim-1"
 
     def test_list_claims_with_filters(self, client, mock_shard):
         """Test listing claims with query filters."""
         mock_shard.list_claims.return_value = []
         mock_shard.get_count.return_value = 0
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.get(
-                "/api/claims/?status=verified&claim_type=factual&min_confidence=0.8"
-            )
+        response = client.get(
+            "/api/claims/?status=verified&claim_type=factual&min_confidence=0.8"
+        )
 
         assert response.status_code == 200
         mock_shard.list_claims.assert_called_once()
@@ -191,13 +168,12 @@ class TestListEndpoint:
         mock_shard.list_claims.return_value = []
         mock_shard.get_count.return_value = 100
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/claims/?limit=10&offset=20")
+        response = client.get("/api/claims/?page_size=10&page=3")
 
         assert response.status_code == 200
         data = response.json()
-        assert data["limit"] == 10
-        assert data["offset"] == 20
+        assert data["page_size"] == 10
+        assert data["page"] == 3
 
 
 # === Create Endpoint Tests ===
@@ -210,15 +186,14 @@ class TestCreateEndpoint:
         """Test creating a claim."""
         mock_shard.create_claim.return_value = sample_claim
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.post(
-                "/api/claims/",
-                json={
-                    "text": "The sky is blue.",
-                    "claim_type": "factual",
-                    "confidence": 0.95,
-                },
-            )
+        response = client.post(
+            "/api/claims/",
+            json={
+                "text": "The sky is blue.",
+                "claim_type": "factual",
+                "confidence": 0.95,
+            },
+        )
 
         assert response.status_code == 201
         data = response.json()
@@ -228,21 +203,19 @@ class TestCreateEndpoint:
         """Test creating a claim with minimal fields."""
         mock_shard.create_claim.return_value = sample_claim
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.post(
-                "/api/claims/",
-                json={"text": "Simple claim."},
-            )
+        response = client.post(
+            "/api/claims/",
+            json={"text": "Simple claim."},
+        )
 
         assert response.status_code == 201
 
     def test_create_claim_missing_text(self, client, mock_shard):
         """Test creating a claim without text fails."""
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.post(
-                "/api/claims/",
-                json={"claim_type": "factual"},
-            )
+        response = client.post(
+            "/api/claims/",
+            json={"claim_type": "factual"},
+        )
 
         assert response.status_code == 422  # Validation error
 
@@ -257,8 +230,7 @@ class TestGetClaimEndpoint:
         """Test getting an existing claim."""
         mock_shard.get_claim.return_value = sample_claim
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/claims/claim-1")
+        response = client.get("/api/claims/claim-1")
 
         assert response.status_code == 200
         data = response.json()
@@ -269,8 +241,7 @@ class TestGetClaimEndpoint:
         """Test getting a non-existent claim."""
         mock_shard.get_claim.return_value = None
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/claims/nonexistent")
+        response = client.get("/api/claims/nonexistent")
 
         assert response.status_code == 404
 
@@ -295,11 +266,10 @@ class TestUpdateStatusEndpoint:
         )
         mock_shard.update_claim_status.return_value = updated_claim
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.patch(
-                "/api/claims/claim-1/status",
-                json={"status": "verified", "notes": "Confirmed"},
-            )
+        response = client.patch(
+            "/api/claims/claim-1/status",
+            json={"status": "verified", "notes": "Confirmed"},
+        )
 
         assert response.status_code == 200
         data = response.json()
@@ -309,11 +279,10 @@ class TestUpdateStatusEndpoint:
         """Test updating status for non-existent claim."""
         mock_shard.update_claim_status.return_value = None
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.patch(
-                "/api/claims/nonexistent/status",
-                json={"status": "verified"},
-            )
+        response = client.patch(
+            "/api/claims/nonexistent/status",
+            json={"status": "verified"},
+        )
 
         assert response.status_code == 404
 
@@ -328,8 +297,7 @@ class TestDeleteEndpoint:
         """Test deleting (retracting) a claim."""
         mock_shard.update_claim_status.return_value = sample_claim
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.delete("/api/claims/claim-1")
+        response = client.delete("/api/claims/claim-1")
 
         assert response.status_code == 204
 
@@ -337,8 +305,7 @@ class TestDeleteEndpoint:
         """Test deleting non-existent claim."""
         mock_shard.update_claim_status.return_value = None
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.delete("/api/claims/nonexistent")
+        response = client.delete("/api/claims/nonexistent")
 
         assert response.status_code == 404
 
@@ -354,8 +321,7 @@ class TestEvidenceEndpoints:
         mock_shard.get_claim.return_value = sample_claim
         mock_shard.get_claim_evidence.return_value = [sample_evidence]
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/claims/claim-1/evidence")
+        response = client.get("/api/claims/claim-1/evidence")
 
         assert response.status_code == 200
         data = response.json()
@@ -366,8 +332,7 @@ class TestEvidenceEndpoints:
         """Test getting evidence for non-existent claim."""
         mock_shard.get_claim.return_value = None
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/claims/nonexistent/evidence")
+        response = client.get("/api/claims/nonexistent/evidence")
 
         assert response.status_code == 404
 
@@ -376,16 +341,15 @@ class TestEvidenceEndpoints:
         mock_shard.get_claim.return_value = sample_claim
         mock_shard.add_evidence.return_value = sample_evidence
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.post(
-                "/api/claims/claim-1/evidence",
-                json={
-                    "evidence_type": "document",
-                    "reference_id": "doc-123",
-                    "relationship": "supports",
-                    "strength": "strong",
-                },
-            )
+        response = client.post(
+            "/api/claims/claim-1/evidence",
+            json={
+                "evidence_type": "document",
+                "reference_id": "doc-123",
+                "relationship": "supports",
+                "strength": "strong",
+            },
+        )
 
         assert response.status_code == 201
         data = response.json()
@@ -395,14 +359,13 @@ class TestEvidenceEndpoints:
         """Test adding evidence to non-existent claim."""
         mock_shard.get_claim.return_value = None
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.post(
-                "/api/claims/nonexistent/evidence",
-                json={
-                    "evidence_type": "document",
-                    "reference_id": "doc-123",
-                },
-            )
+        response = client.post(
+            "/api/claims/nonexistent/evidence",
+            json={
+                "evidence_type": "document",
+                "reference_id": "doc-123",
+            },
+        )
 
         assert response.status_code == 404
 
@@ -425,14 +388,13 @@ class TestExtractionEndpoint:
             errors=[],
         )
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.post(
-                "/api/claims/extract",
-                json={
-                    "text": "Some text with claims.",
-                    "document_id": "doc-1",
-                },
-            )
+        response = client.post(
+            "/api/claims/extract",
+            json={
+                "text": "Some text with claims.",
+                "document_id": "doc-1",
+            },
+        )
 
         assert response.status_code == 200
         data = response.json()
@@ -448,11 +410,10 @@ class TestExtractionEndpoint:
             processing_time_ms=10.0,
         )
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.post(
-                "/api/claims/extract",
-                json={"text": "Some text."},
-            )
+        response = client.post(
+            "/api/claims/extract",
+            json={"text": "Some text."},
+        )
 
         assert response.status_code == 200
         data = response.json()
@@ -479,11 +440,10 @@ class TestSimilarityEndpoint:
             )
         ]
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.post(
-                "/api/claims/claim-1/similar",
-                json={"threshold": 0.8, "limit": 10},
-            )
+        response = client.post(
+            "/api/claims/claim-1/similar",
+            json={"threshold": 0.8, "limit": 10},
+        )
 
         assert response.status_code == 200
         data = response.json()
@@ -495,11 +455,10 @@ class TestSimilarityEndpoint:
         """Test finding similar claims for non-existent claim."""
         mock_shard.get_claim.return_value = None
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.post(
-                "/api/claims/nonexistent/similar",
-                json={"threshold": 0.8},
-            )
+        response = client.post(
+            "/api/claims/nonexistent/similar",
+            json={"threshold": 0.8},
+        )
 
         assert response.status_code == 404
 
@@ -520,11 +479,10 @@ class TestMergeEndpoint:
             entities_merged=2,
         )
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.post(
-                "/api/claims/claim-1/merge",
-                json={"claim_ids_to_merge": ["claim-2", "claim-3"]},
-            )
+        response = client.post(
+            "/api/claims/claim-1/merge",
+            json={"claim_ids_to_merge": ["claim-2", "claim-3"]},
+        )
 
         assert response.status_code == 200
         data = response.json()
@@ -536,11 +494,10 @@ class TestMergeEndpoint:
         """Test merging with non-existent primary claim."""
         mock_shard.get_claim.return_value = None
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.post(
-                "/api/claims/nonexistent/merge",
-                json={"claim_ids_to_merge": ["claim-2"]},
-            )
+        response = client.post(
+            "/api/claims/nonexistent/merge",
+            json={"claim_ids_to_merge": ["claim-2"]},
+        )
 
         assert response.status_code == 404
 
@@ -567,8 +524,7 @@ class TestStatisticsEndpoint:
             avg_evidence_per_claim=2.0,
         )
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/claims/stats/overview")
+        response = client.get("/api/claims/stats/overview")
 
         assert response.status_code == 200
         data = response.json()
@@ -588,8 +544,7 @@ class TestFilteredListEndpoints:
         mock_shard.list_claims.return_value = [sample_claim]
         mock_shard.get_count.return_value = 1
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/claims/status/unverified")
+        response = client.get("/api/claims/status/unverified")
 
         assert response.status_code == 200
 
@@ -598,8 +553,7 @@ class TestFilteredListEndpoints:
         mock_shard.list_claims.return_value = []
         mock_shard.get_count.return_value = 0
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/claims/status/verified")
+        response = client.get("/api/claims/status/verified")
 
         assert response.status_code == 200
 
@@ -608,8 +562,7 @@ class TestFilteredListEndpoints:
         mock_shard.list_claims.return_value = []
         mock_shard.get_count.return_value = 0
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/claims/status/disputed")
+        response = client.get("/api/claims/status/disputed")
 
         assert response.status_code == 200
 
@@ -617,8 +570,7 @@ class TestFilteredListEndpoints:
         """Test listing claims by document."""
         mock_shard.list_claims.return_value = []
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/claims/by-document/doc-123")
+        response = client.get("/api/claims/by-document/doc-123")
 
         assert response.status_code == 200
 
@@ -626,7 +578,6 @@ class TestFilteredListEndpoints:
         """Test listing claims by entity."""
         mock_shard.list_claims.return_value = []
 
-        with patch("arkham_shard_claims.api._get_shard", return_value=mock_shard):
-            response = client.get("/api/claims/by-entity/entity-123")
+        response = client.get("/api/claims/by-entity/entity-123")
 
         assert response.status_code == 200

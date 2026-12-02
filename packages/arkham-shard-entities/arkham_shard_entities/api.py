@@ -250,49 +250,19 @@ async def update_entity(entity_id: str, update_request: UpdateEntityRequest, req
     Returns:
         Updated entity
     """
-    if not _entity_service:
-        raise HTTPException(status_code=503, detail="Entity service not available")
-
-    try:
-        # Build updates dict from request
-        updates = {}
-        if update_request.name is not None:
-            updates["text"] = update_request.name
-        if update_request.entity_type is not None:
-            updates["entity_type"] = update_request.entity_type
-        if update_request.metadata is not None:
-            updates["metadata"] = update_request.metadata
-
-        # Update via EntityService
-        updated = await _entity_service.update_entity(entity_id, updates)
-
-        # Publish event
-        if _event_bus:
-            await _event_bus.emit(
-                "entities.entity.edited",
-                {"entity_id": entity_id, "changes": updates},
-                source="entities-shard",
-            )
-
-        return EntityResponse(
-            id=updated.id,
-            name=updated.text,
-            entity_type=updated.entity_type.value if hasattr(updated.entity_type, 'value') else str(updated.entity_type),
-            canonical_id=updated.canonical_id,
-            aliases=[],
-            metadata=updated.metadata or {},
-            mention_count=0,
-            created_at=updated.created_at.isoformat() if updated.created_at else "",
-            updated_at=updated.created_at.isoformat() if updated.created_at else "",
-        )
-
-    except Exception as e:
-        logger.error(f"Failed to update entity {entity_id}: {e}")
-        raise HTTPException(status_code=404, detail=f"Entity not found: {entity_id}")
+    shard = get_shard(request)
+    updates = update_request.model_dump(exclude_none=True)
+    updated = await shard.update_entity(entity_id, updates)
+    if not updated:
+        raise HTTPException(status_code=404, detail="Entity not found")
+    if _event_bus:
+        await _event_bus.emit("entities.entity.updated", {"entity_id": entity_id, "changes": updates},
+                              source="entities-shard")
+    return entity_to_response(updated)
 
 
 @router.delete("/items/{entity_id}")
-async def delete_entity(entity_id: str):
+async def delete_entity(entity_id: str, request: Request):
     """
     Delete an entity.
 
@@ -302,11 +272,9 @@ async def delete_entity(entity_id: str):
     Returns:
         Deletion confirmation
     """
-    if not _entity_service:
-        raise HTTPException(status_code=503, detail="Entity service not available")
-
+    shard = get_shard(request)
     try:
-        deleted = await _entity_service.delete_entity(entity_id)
+        deleted = await shard.delete_entity(entity_id)
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Entity not found: {entity_id}")
 
@@ -682,18 +650,19 @@ async def merge_entities(merge_request: MergeEntitiesRequest, request: Request):
     """
     shard = get_shard(request)
 
-    # Merge each entity into the canonical one
-    for entity_id in merge_request.entity_ids:
-        if entity_id != merge_request.canonical_id:
-            await shard.merge_entities(entity_id, merge_request.canonical_id)
-
-    # Get the updated canonical entity
-    canonical = await shard.get_entity(merge_request.canonical_id)
+    try:
+        canonical = await shard.merge_entity_group(
+            merge_request.entity_ids, merge_request.canonical_id, merge_request.canonical_name
+        )
+    except LookupError as exc:
+        raise HTTPException(404, "Entity not found") from exc
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
 
     return {
         "success": True,
         "canonical_id": merge_request.canonical_id,
-        "merged_count": len([eid for eid in merge_request.entity_ids if eid != merge_request.canonical_id]),
+        "merged_count": len(set(merge_request.entity_ids) - {merge_request.canonical_id}),
         "canonical_entity": entity_to_response(canonical) if canonical else None,
     }
 
@@ -780,81 +749,20 @@ async def get_relationship_types():
 
 
 @router.get("/relationships/stats")
-async def get_relationship_stats():
-    """Get relationship statistics."""
-    if not _entity_service:
-        return {"total": 0, "by_type": {}}
-
-    try:
-        stats = await _entity_service.get_relationship_stats()
-        return stats
-    except Exception as e:
-        logger.error(f"Failed to get relationship stats: {e}")
-        return {"total": 0, "by_type": {}}
+async def get_relationship_stats(request: Request):
+    return await get_shard(request).get_relationship_stats()
 
 
 @router.post("/relationships", response_model=RelationshipResponse)
-async def create_relationship(rel_request: CreateRelationshipRequest):
-    """
-    Create a relationship between two entities.
-
-    Args:
-        rel_request: Relationship data
-
-    Returns:
-        Created relationship
-    """
-    if not _entity_service:
-        raise HTTPException(status_code=503, detail="Entity service not available")
-
+async def create_relationship(rel_request: CreateRelationshipRequest, request: Request):
     try:
-        from arkham_frame.services.entities import RelationshipType
-
-        # Convert relationship type string to enum
-        try:
-            rel_type = RelationshipType(rel_request.relationship_type)
-        except ValueError:
-            rel_type = RelationshipType.OTHER
-
-        # Create relationship via EntityService
-        relationship = await _entity_service.create_relationship(
-            source_id=rel_request.source_id,
-            target_id=rel_request.target_id,
-            relationship_type=rel_type,
-            confidence=rel_request.confidence,
-            metadata=rel_request.metadata,
-        )
-
-        # Publish event
-        if _event_bus:
-            await _event_bus.emit(
-                "entities.relationship.created",
-                {
-                    "relationship_id": relationship.id,
-                    "source_id": relationship.source_id,
-                    "target_id": relationship.target_id,
-                    "relationship_type": relationship.relationship_type.value,
-                },
-                source="entities-shard",
-            )
-
-        return RelationshipResponse(
-            id=relationship.id,
-            source_id=relationship.source_id,
-            target_id=relationship.target_id,
-            relationship_type=relationship.relationship_type.value if hasattr(relationship.relationship_type, 'value') else str(relationship.relationship_type),
-            confidence=relationship.confidence,
-            metadata=relationship.metadata or {},
-            created_at=relationship.created_at.isoformat() if relationship.created_at else "",
-        )
-
-    except Exception as e:
-        logger.error(f"Failed to create relationship: {e}")
-        raise HTTPException(status_code=500, detail=str(e))
+        return await get_shard(request).create_relationship(**rel_request.model_dump())
+    except LookupError as exc:
+        raise HTTPException(404, "Entity not found") from exc
 
 
 @router.delete("/relationships/{relationship_id}")
-async def delete_relationship(relationship_id: str):
+async def delete_relationship(relationship_id: str, request: Request):
     """
     Delete a relationship.
 
@@ -864,11 +772,9 @@ async def delete_relationship(relationship_id: str):
     Returns:
         Deletion confirmation
     """
-    if not _entity_service:
-        raise HTTPException(status_code=503, detail="Entity service not available")
-
+    shard = get_shard(request)
     try:
-        deleted = await _entity_service.delete_relationship(relationship_id)
+        deleted = await shard.delete_relationship(relationship_id)
         if not deleted:
             raise HTTPException(status_code=404, detail=f"Relationship not found: {relationship_id}")
 
@@ -978,29 +884,17 @@ async def get_entity_mentions(
 
 
 @router.post("/batch/merge")
-async def batch_merge(requests: list[MergeEntitiesRequest]):
-    """
-    Perform multiple merge operations in batch.
-
-    Args:
-        requests: List of merge requests
-
-    Returns:
-        Batch operation results
-    """
-    # Stub implementation
-    logger.debug(f"Batch merging {len(requests)} entity groups")
-
-    # Stub: Would perform each merge in transaction
-    # - Process all merges
-    # - Return success/failure for each
-
-    return {
-        "success": True,
-        "processed": len(requests),
-        "failed": 0,
-        "errors": [],
-    }
+async def batch_merge(requests: list[MergeEntitiesRequest], request: Request):
+    """Merge each group atomically and identify rejected groups."""
+    errors = []
+    for group in requests:
+        try:
+            await merge_entities(group, request)
+        except HTTPException as exc:
+            if exc.status_code not in {400, 404}:
+                raise
+            errors.append({"canonical_id": group.canonical_id, "detail": exc.detail})
+    return {"success": not errors, "processed": len(requests), "failed": len(errors), "errors": errors}
 
 
 # --- AI Junior Analyst ---

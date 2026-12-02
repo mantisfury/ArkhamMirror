@@ -7,7 +7,7 @@ from datetime import datetime
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from fastapi.testclient import TestClient
-from httpx import AsyncClient
+from httpx import ASGITransport, AsyncClient
 
 from arkham_shard_credibility.api import router
 from arkham_shard_credibility.models import (
@@ -71,7 +71,7 @@ async def test_health_endpoint():
         app = FastAPI()
         app.include_router(router)
 
-        async with AsyncClient(app=app, base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.get("/api/credibility/health")
 
         assert response.status_code == 200
@@ -90,7 +90,7 @@ async def test_create_assessment(mock_shard, sample_assessment):
         app = FastAPI()
         app.include_router(router)
 
-        async with AsyncClient(app=app, base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.post(
                 "/api/credibility/",
                 json={
@@ -121,7 +121,7 @@ async def test_get_assessment(mock_shard, sample_assessment):
         app = FastAPI()
         app.include_router(router)
 
-        async with AsyncClient(app=app, base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.get("/api/credibility/test-123")
 
         assert response.status_code == 200
@@ -140,7 +140,7 @@ async def test_get_assessment_not_found(mock_shard):
         app = FastAPI()
         app.include_router(router)
 
-        async with AsyncClient(app=app, base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.get("/api/credibility/nonexistent")
 
         assert response.status_code == 404
@@ -157,13 +157,13 @@ async def test_list_assessments(mock_shard, sample_assessment):
         app = FastAPI()
         app.include_router(router)
 
-        async with AsyncClient(app=app, base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.get("/api/credibility/")
 
         assert response.status_code == 200
         data = response.json()
         assert data["total"] == 1
-        assert len(data["assessments"]) == 1
+        assert len(data["items"]) == 1
 
 
 @pytest.mark.asyncio
@@ -179,7 +179,7 @@ async def test_update_assessment(mock_shard, sample_assessment):
         app = FastAPI()
         app.include_router(router)
 
-        async with AsyncClient(app=app, base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.put(
                 "/api/credibility/test-123",
                 json={"score": 85}
@@ -200,7 +200,7 @@ async def test_delete_assessment(mock_shard):
         app = FastAPI()
         app.include_router(router)
 
-        async with AsyncClient(app=app, base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.delete("/api/credibility/test-123")
 
         assert response.status_code == 204
@@ -216,7 +216,7 @@ async def test_get_count(mock_shard):
         app = FastAPI()
         app.include_router(router)
 
-        async with AsyncClient(app=app, base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.get("/api/credibility/count")
 
         assert response.status_code == 200
@@ -250,7 +250,7 @@ async def test_get_statistics(mock_shard):
         app = FastAPI()
         app.include_router(router)
 
-        async with AsyncClient(app=app, base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.get("/api/credibility/stats")
 
         assert response.status_code == 200
@@ -276,7 +276,7 @@ async def test_get_standard_factors(mock_shard):
         app = FastAPI()
         app.include_router(router)
 
-        async with AsyncClient(app=app, base_url="http://test") as client:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
             response = await client.get("/api/credibility/factors")
 
         assert response.status_code == 200

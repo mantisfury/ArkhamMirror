@@ -255,15 +255,11 @@ class ClaimsShard(ArkhamShard):
                 logger.warning(f"No content found for document {document_id}, skipping claim extraction")
                 return
 
-            # Extract claims using LLM if available, otherwise simple extraction
-            if self._llm and hasattr(self._llm, 'is_available') and self._llm.is_available():
-                claims = await self._extract_claims_llm(content, document_id)
-            else:
-                claims = await self._extract_claims_simple(content, document_id)
+            claims, method, warnings = await self._extract_claims(content, document_id)
 
             # Store extracted claims
             for claim in claims:
-                await self._store_claim(claim)
+                await self._save_claim(claim)
 
             logger.info(f"Extracted and stored {len(claims)} claims from document {document_id}")
 
@@ -275,6 +271,8 @@ class ClaimsShard(ArkhamShard):
                         "document_id": document_id,
                         "claim_count": len(claims),
                         "claim_ids": [c.id for c in claims],
+                        "extraction_method": method.value,
+                        "errors": warnings,
                     },
                     source=self.name,
                 )
@@ -373,6 +371,25 @@ class ClaimsShard(ArkhamShard):
 
         return claims
 
+    async def _extract_claims(self, text: str, document_id: Optional[str]):
+        """Return the method actually used, including fallback on provider errors."""
+        reason = "LLM unavailable"
+        try:
+            if self._llm and self._llm.is_available():
+                limit = 4000
+                claims = await self._extract_claims_llm(text[:limit], document_id)
+                warnings = []
+                if len(text) > limit:
+                    warnings.append(f"Only the first {limit} characters were analyzed.")
+                if len(claims) == 50:
+                    warnings.append("The 50-claim extraction limit was reached.")
+                return claims, ExtractionMethod.LLM, warnings
+        except Exception:
+            reason = "LLM extraction failed"
+            logger.warning("Claim extraction provider failed. Using sentence rules.")
+        claims = await self._extract_claims_simple(text, document_id)
+        return claims, ExtractionMethod.RULE, [f"{reason}. Used sentence rules. Review for omissions."]
+
     async def _extract_claims_llm(self, text: str, document_id: Optional[str] = None) -> List[Claim]:
         """
         Extract claims using LLM.
@@ -389,15 +406,6 @@ class ClaimsShard(ArkhamShard):
         """
         import json as json_module
         import re
-
-        if not self._llm:
-            logger.warning("LLM not available, falling back to simple extraction")
-            return await self._extract_claims_simple(text, document_id)
-
-        # Truncate text to avoid token limits
-        max_text_length = 4000
-        if len(text) > max_text_length:
-            text = text[:max_text_length] + "..."
 
         system_prompt = """You are a claim extraction assistant. Your task is to identify factual claims from text.
 
@@ -424,136 +432,77 @@ Text:
 Return ONLY a valid JSON array, no other text. Example format:
 [{{"text": "The company was founded in 1995", "type": "factual", "confidence": 0.9}}]"""
 
-        try:
-            # Use LLM generate method
-            response = await self._llm.generate(
-                prompt,
-                system_prompt=system_prompt,
-                temperature=0.3
+        # Use LLM generate method
+        response = await self._llm.generate(
+            prompt,
+            system_prompt=system_prompt,
+            temperature=0.3
+        )
+
+        # Extract response text
+        response_text = response.text if hasattr(response, 'text') else str(response)
+        extraction_model = response.model if hasattr(response, 'model') else "unknown"
+
+        # Parse JSON from response
+        json_match = re.search(r'\[.*\]', response_text, re.DOTALL)
+        if not json_match:
+            raise ValueError("Invalid claim extraction response")
+
+        claims_data = json_module.loads(json_match.group(0))
+
+        claims = []
+        now = datetime.utcnow()
+
+        for item in claims_data:
+            claim_text = item.get("text", "").strip()
+            if not claim_text or len(claim_text) < 10:
+                continue
+
+            # Map type string to ClaimType
+            type_str = item.get("type", "factual").lower()
+            type_mapping = {
+                "factual": ClaimType.FACTUAL,
+                "quantitative": ClaimType.QUANTITATIVE,
+                "attribution": ClaimType.ATTRIBUTION,
+                "opinion": ClaimType.OPINION,
+                "prediction": ClaimType.PREDICTION,
+            }
+            claim_type = type_mapping.get(type_str, ClaimType.FACTUAL)
+
+            confidence = float(item.get("confidence", 0.8))
+            confidence = max(0.0, min(1.0, confidence))  # Clamp to 0-1
+
+            claim_id = str(uuid4())
+
+            claim = Claim(
+                id=claim_id,
+                text=claim_text[:1000],
+                claim_type=claim_type,
+                status=ClaimStatus.UNVERIFIED,
+                confidence=confidence,
+                source_document_id=document_id,
+                source_start_char=None,
+                source_end_char=None,
+                source_context=None,
+                extracted_by=ExtractionMethod.LLM,
+                extraction_model=extraction_model,
+                entity_ids=[],
+                evidence_count=0,
+                supporting_count=0,
+                refuting_count=0,
+                created_at=now,
+                updated_at=now,
+                verified_at=None,
+                metadata={"extraction_type": "llm"},
             )
+            claims.append(claim)
 
-            # Extract response text
-            response_text = response.text if hasattr(response, 'text') else str(response)
-            extraction_model = response.model if hasattr(response, 'model') else "unknown"
+            # Limit claims
+            if len(claims) >= 50:
+                break
 
-            # Parse JSON from response
-            json_match = re.search(r'\[.*\]', response_text, re.DOTALL)
-            if not json_match:
-                logger.warning("LLM response did not contain JSON array, falling back to simple extraction")
-                return await self._extract_claims_simple(text, document_id)
-
-            claims_data = json_module.loads(json_match.group(0))
-
-            claims = []
-            now = datetime.utcnow()
-
-            for item in claims_data:
-                claim_text = item.get("text", "").strip()
-                if not claim_text or len(claim_text) < 10:
-                    continue
-
-                # Map type string to ClaimType
-                type_str = item.get("type", "factual").lower()
-                type_mapping = {
-                    "factual": ClaimType.FACTUAL,
-                    "quantitative": ClaimType.QUANTITATIVE,
-                    "attribution": ClaimType.ATTRIBUTION,
-                    "opinion": ClaimType.OPINION,
-                    "prediction": ClaimType.PREDICTION,
-                }
-                claim_type = type_mapping.get(type_str, ClaimType.FACTUAL)
-
-                confidence = float(item.get("confidence", 0.8))
-                confidence = max(0.0, min(1.0, confidence))  # Clamp to 0-1
-
-                claim_id = str(uuid4())
-
-                claim = Claim(
-                    id=claim_id,
-                    text=claim_text[:1000],
-                    claim_type=claim_type,
-                    status=ClaimStatus.UNVERIFIED,
-                    confidence=confidence,
-                    source_document_id=document_id,
-                    source_start_char=None,
-                    source_end_char=None,
-                    source_context=None,
-                    extracted_by=ExtractionMethod.LLM,
-                    extraction_model=extraction_model,
-                    entity_ids=[],
-                    evidence_count=0,
-                    supporting_count=0,
-                    refuting_count=0,
-                    created_at=now,
-                    updated_at=now,
-                    verified_at=None,
-                    metadata={"extraction_type": "llm"},
-                )
-                claims.append(claim)
-
-                # Limit claims
-                if len(claims) >= 50:
-                    break
-
-            logger.info(f"LLM extracted {len(claims)} claims from document {document_id}")
-            return claims
-
-        except Exception as e:
-            logger.error(f"LLM claim extraction failed: {e}", exc_info=True)
-            return await self._extract_claims_simple(text, document_id)
-
-    async def _store_claim(self, claim: Claim) -> None:
-        """
-        Store a claim in the database.
-
-        Args:
-            claim: The Claim object to store
-        """
-        if not self._db:
-            logger.warning("Database not available, cannot store claim")
-            return
-
-        import json as json_module
-
-        params = {
-            "id": claim.id,
-            "text": claim.text,
-            "claim_type": claim.claim_type.value if isinstance(claim.claim_type, ClaimType) else claim.claim_type,
-            "status": claim.status.value if isinstance(claim.status, ClaimStatus) else claim.status,
-            "confidence": claim.confidence,
-            "source_document_id": claim.source_document_id,
-            "source_start_char": claim.source_start_char,
-            "source_end_char": claim.source_end_char,
-            "source_context": claim.source_context,
-            "extracted_by": claim.extracted_by.value if isinstance(claim.extracted_by, ExtractionMethod) else claim.extracted_by,
-            "extraction_model": claim.extraction_model,
-            "entity_ids": json_module.dumps(claim.entity_ids),
-            "evidence_count": claim.evidence_count,
-            "supporting_count": claim.supporting_count,
-            "refuting_count": claim.refuting_count,
-            "created_at": claim.created_at.isoformat() if isinstance(claim.created_at, datetime) else claim.created_at,
-            "updated_at": claim.updated_at.isoformat() if isinstance(claim.updated_at, datetime) else claim.updated_at,
-            "verified_at": claim.verified_at.isoformat() if claim.verified_at else None,
-            "metadata": json_module.dumps(claim.metadata),
-        }
-
-        await self._db.execute("""
-            INSERT INTO arkham_claims (
-                id, text, claim_type, status, confidence,
-                source_document_id, source_start_char, source_end_char,
-                source_context, extracted_by, extraction_model,
-                entity_ids, evidence_count, supporting_count, refuting_count,
-                created_at, updated_at, verified_at, metadata
-            ) VALUES (
-                :id, :text, :claim_type, :status, :confidence,
-                :source_document_id, :source_start_char, :source_end_char,
-                :source_context, :extracted_by, :extraction_model,
-                :entity_ids, :evidence_count, :supporting_count, :refuting_count,
-                :created_at, :updated_at, :verified_at, :metadata
-            )
-        """, params)
-
-        logger.debug(f"Stored claim {claim.id}: {claim.text[:50]}...")
+        logger.info(f"LLM extracted {len(claims)} claims from document {document_id}")
+        return claims
 
     # === Public API Methods ===
 
@@ -810,16 +759,12 @@ Return ONLY a valid JSON array, no other text. Example format:
         method = ExtractionMethod.RULE
 
         try:
-            # Use LLM extraction if available
-            if self._llm and hasattr(self._llm, 'is_available') and self._llm.is_available():
-                claims = await self._extract_claims_llm(text, document_id)
-                method = ExtractionMethod.LLM
-            else:
-                # Fall back to simple extraction
-                claims = await self._extract_claims_simple(text, document_id)
-                method = ExtractionMethod.RULE
-                if not self._llm:
-                    errors.append("LLM service not available, using simple extraction")
+            claims, method, warnings = await self._extract_claims(text, document_id)
+            errors.extend(warnings)
+            if method is ExtractionMethod.RULE:
+                extraction_model = None
+            elif claims:
+                extraction_model = claims[0].extraction_model
 
             # Store extracted claims and auto-link source document as evidence
             doc_title = None
@@ -833,7 +778,7 @@ Return ONLY a valid JSON array, no other text. Example format:
                     doc_title = doc_row.get("filename") or "Source Document"
 
             for claim in claims:
-                await self._store_claim(claim)
+                await self._save_claim(claim)
 
                 # Auto-link source document as evidence if we have a document_id
                 if document_id:
@@ -851,7 +796,7 @@ Return ONLY a valid JSON array, no other text. Example format:
 
         except Exception as e:
             logger.error(f"Claim extraction failed: {e}", exc_info=True)
-            errors.append(str(e))
+            errors.append("Extraction or storage failed. Check the saved claims.")
 
         processing_time = (time.time() - start_time) * 1000
 
@@ -1098,6 +1043,7 @@ Return ONLY a valid JSON array, no other text. Example format:
 
         import json
         params = {
+            "tenant_id": str(self.get_tenant_id()),
             "id": claim.id,
             "text": claim.text,
             "claim_type": claim.claim_type.value,
@@ -1127,17 +1073,17 @@ Return ONLY a valid JSON array, no other text. Example format:
                     source_context=:source_context, extracted_by=:extracted_by, extraction_model=:extraction_model,
                     entity_ids=:entity_ids, evidence_count=:evidence_count, supporting_count=:supporting_count, refuting_count=:refuting_count,
                     created_at=:created_at, updated_at=:updated_at, verified_at=:verified_at, metadata=:metadata
-                WHERE id=:id
+                WHERE id=:id AND tenant_id=:tenant_id
             """, params)
         else:
             await self._db.execute("""
                 INSERT INTO arkham_claims (
-                    id, text, claim_type, status, confidence,
+                    tenant_id, id, text, claim_type, status, confidence,
                     source_document_id, source_start_char, source_end_char,
                     source_context, extracted_by, extraction_model,
                     entity_ids, evidence_count, supporting_count, refuting_count,
                     created_at, updated_at, verified_at, metadata
-                ) VALUES (:id, :text, :claim_type, :status, :confidence,
+                ) VALUES (:tenant_id, :id, :text, :claim_type, :status, :confidence,
                     :source_document_id, :source_start_char, :source_end_char,
                     :source_context, :extracted_by, :extraction_model,
                     :entity_ids, :evidence_count, :supporting_count, :refuting_count,
@@ -1151,6 +1097,7 @@ Return ONLY a valid JSON array, no other text. Example format:
 
         import json
         params = {
+            "tenant_id": str(self.get_tenant_id()),
             "id": evidence.id,
             "claim_id": evidence.claim_id,
             "evidence_type": evidence.evidence_type.value,
@@ -1171,15 +1118,15 @@ Return ONLY a valid JSON array, no other text. Example format:
                     claim_id=:claim_id, evidence_type=:evidence_type, reference_id=:reference_id, reference_title=:reference_title,
                     relationship=:relationship, strength=:strength, excerpt=:excerpt, notes=:notes,
                     added_by=:added_by, added_at=:added_at, metadata=:metadata
-                WHERE id=:id
+                WHERE id=:id AND tenant_id=:tenant_id
             """, params)
         else:
             await self._db.execute("""
                 INSERT INTO arkham_claim_evidence (
-                    id, claim_id, evidence_type, reference_id, reference_title,
+                    tenant_id, id, claim_id, evidence_type, reference_id, reference_title,
                     relationship, strength, excerpt, notes,
                     added_by, added_at, metadata
-                ) VALUES (:id, :claim_id, :evidence_type, :reference_id, :reference_title,
+                ) VALUES (:tenant_id, :id, :claim_id, :evidence_type, :reference_id, :reference_title,
                     :relationship, :strength, :excerpt, :notes,
                     :added_by, :added_at, :metadata)
             """, params)

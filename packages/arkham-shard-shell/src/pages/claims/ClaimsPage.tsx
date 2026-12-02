@@ -155,6 +155,7 @@ export function ClaimsPage() {
     const docIds = Array.from(selectedDocuments);
     let successCount = 0;
     let totalClaims = 0;
+    const warnings = new Set<string>();
 
     for (let i = 0; i < docIds.length; i++) {
       setExtractionProgress({ current: i + 1, total: docIds.length });
@@ -168,6 +169,7 @@ export function ClaimsPage() {
         if (response.ok) {
           const result = await response.json();
           totalClaims += result.total_extracted || 0;
+          for (const message of result.errors ?? []) warnings.add(message);
           successCount++;
         }
       } catch (err) {
@@ -181,7 +183,15 @@ export function ClaimsPage() {
     setSelectedDocuments(new Set());
 
     if (successCount > 0) {
-      toast.success(`Extracted ${totalClaims} claims from ${successCount} document(s)`);
+      if (successCount < docIds.length) {
+        warnings.add(`Extraction failed for ${docIds.length - successCount} document(s).`);
+      }
+      const summary = `Extracted ${totalClaims} claims from ${successCount} document(s).`;
+      if (warnings.size) {
+        toast.warning(`${summary} ${Array.from(warnings).join(' ')}`);
+      } else {
+        toast.success(summary);
+      }
       refetch();
     } else {
       toast.error('Failed to extract claims from any documents');

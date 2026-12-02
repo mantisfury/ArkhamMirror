@@ -5,6 +5,20 @@ from unittest.mock import AsyncMock, MagicMock, patch
 from arkham_shard_entities.shard import EntitiesShard
 
 
+@pytest.fixture(autouse=True)
+def tenant_context():
+    from uuid import uuid4
+
+    from arkham_frame.middleware.tenant import get_current_tenant_id, set_current_tenant_id
+
+    previous = get_current_tenant_id()
+    set_current_tenant_id(uuid4())
+    try:
+        yield
+    finally:
+        set_current_tenant_id(previous)
+
+
 @pytest.fixture
 def mock_frame():
     """Create a mock ArkhamFrame for testing."""
@@ -13,6 +27,9 @@ def mock_frame():
     # Mock database service
     frame.db = MagicMock()
     frame.db.execute = AsyncMock()
+    frame.db.execute_affected = AsyncMock(return_value=1)
+    frame.db.fetch_one = AsyncMock(return_value=None)
+    frame.db.fetch_all = AsyncMock(return_value=[])
 
     # Mock event bus
     frame.events = MagicMock()
@@ -203,23 +220,14 @@ class TestEntitiesShardPublicMethods:
         """Test merge_entities fails if shard not initialized."""
         with pytest.raises(RuntimeError, match="not initialized"):
             await shard.merge_entities(
-                entity_ids=["id1", "id2"],
-                canonical_id="id1",
+                source_id="id2", target_id="id1",
             )
 
     @pytest.mark.asyncio
-    async def test_merge_entities_stub(self, shard, mock_frame):
-        """Test merge_entities stub implementation."""
+    async def test_missing_merge_rejected(self, shard, mock_frame):
         await shard.initialize(mock_frame)
-
-        result = await shard.merge_entities(
-            entity_ids=["id1", "id2"],
-            canonical_id="id1",
-            canonical_name="John Doe",
-        )
-
-        # Stub returns empty dict
-        assert result == {}
+        with pytest.raises(LookupError):
+            await shard.merge_entities("id1", "id2")
 
     @pytest.mark.asyncio
     async def test_create_relationship_not_initialized(self, shard):
@@ -244,8 +252,8 @@ class TestEntitiesShardPublicMethods:
             metadata={"position": "Engineer"},
         )
 
-        # Stub returns empty dict
-        assert result == {}
+        assert result["confidence"] == 0.9
+        assert result["metadata"] == {"position": "Engineer"}
 
     @pytest.mark.asyncio
     async def test_create_relationship_default_params(self, shard, mock_frame):
@@ -258,16 +266,16 @@ class TestEntitiesShardPublicMethods:
             relationship_type="WORKS_FOR",
         )
 
-        # Should work with minimal params
-        assert result == {}
+        assert result["confidence"] == 1.0
+        assert result["metadata"] == {}
 
 
 class TestEntitiesShardEventHandlers:
     """Test shard event handlers."""
 
     @pytest.mark.asyncio
-    async def test_on_entity_created_handler(self, shard, mock_frame):
-        """Test _on_entity_created event handler."""
+    async def test_on_entity_extracted_handler(self, shard, mock_frame):
+        """Test _on_entity_extracted event handler."""
         await shard.initialize(mock_frame)
 
         event_data = {
@@ -276,12 +284,12 @@ class TestEntitiesShardEventHandlers:
             "entity_type": "PERSON",
         }
 
-        # Should not raise error (stub implementation)
-        await shard._on_entity_created(event_data)
+        # Ignore incomplete event payloads.
+        await shard._on_entity_extracted(event_data)
 
     @pytest.mark.asyncio
-    async def test_on_entity_updated_handler(self, shard, mock_frame):
-        """Test _on_entity_updated event handler."""
+    async def test_on_relationships_extracted_handler(self, shard, mock_frame):
+        """Test _on_relationships_extracted event handler."""
         await shard.initialize(mock_frame)
 
         event_data = {
@@ -289,8 +297,8 @@ class TestEntitiesShardEventHandlers:
             "changes": {"name": "Jane Doe"},
         }
 
-        # Should not raise error (stub implementation)
-        await shard._on_entity_updated(event_data)
+        # Ignore incomplete event payloads.
+        await shard._on_relationships_extracted(event_data)
 
 
 class TestEntitiesShardSchema:

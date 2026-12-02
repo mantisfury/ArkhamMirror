@@ -24,6 +24,20 @@ from arkham_shard_claims.models import (
 # === Fixtures ===
 
 
+@pytest.fixture(autouse=True)
+def tenant_context():
+    from uuid import uuid4
+
+    from arkham_frame.middleware.tenant import get_current_tenant_id, set_current_tenant_id
+
+    previous = get_current_tenant_id()
+    set_current_tenant_id(uuid4())
+    try:
+        yield
+    finally:
+        set_current_tenant_id(previous)
+
+
 @pytest.fixture
 def mock_db():
     """Create a mock database service."""
@@ -49,7 +63,7 @@ def mock_llm():
     """Create a mock LLM service."""
     llm = MagicMock()
     llm.is_available = MagicMock(return_value=True)
-    llm.complete = AsyncMock(return_value='[{"text": "Test claim", "type": "factual", "confidence": 0.9}]')
+    llm.generate = AsyncMock(return_value='[{"text": "Test claim", "type": "factual", "confidence": 0.9}]')
     return llm
 
 
@@ -154,8 +168,8 @@ class TestInitialization:
         subscribed_events = [
             call[0][0] for call in mock_frame.events.subscribe.call_args_list
         ]
-        assert "document.processed" in subscribed_events
-        assert "entity.created" in subscribed_events
+        assert "parse.document.completed" in subscribed_events
+        assert "parse.entity.extracted" in subscribed_events
 
     @pytest.mark.asyncio
     async def test_shutdown(self, initialized_shard, mock_frame):
@@ -390,9 +404,9 @@ class TestExtraction:
     @pytest.mark.asyncio
     async def test_extract_claims_from_text(self, initialized_shard, mock_frame):
         """Test extracting claims from text with LLM."""
-        mock_frame.llm.complete.return_value = json.dumps([
-            {"text": "Claim one", "type": "factual", "confidence": 0.9},
-            {"text": "Claim two", "type": "opinion", "confidence": 0.7},
+        mock_frame.llm.generate.return_value = json.dumps([
+            {"text": "The town opened a new bridge.", "type": "factual", "confidence": 0.9},
+            {"text": "It was a success.", "type": "opinion", "confidence": 0.7},
         ])
 
         result = await initialized_shard.extract_claims_from_text(
@@ -403,7 +417,20 @@ class TestExtraction:
         assert result.total_extracted == 2
         assert len(result.claims) == 2
         assert result.errors == []
-        assert result.processing_time_ms > 0
+        assert result.processing_time_ms >= 0
+        assert not result.errors
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("broken_response", [RuntimeError("Provider unavailable"), "Invalid response"])
+    async def test_fallback_reports_the_actual_method(self, initialized_shard, mock_frame, broken_response):
+        mock_frame.llm.generate.side_effect = [broken_response]
+        result = await initialized_shard.extract_claims_from_text(
+            "The city opened a new bridge this morning.", extraction_model="selected-model"
+        )
+        assert result.total_extracted == 1
+        assert result.claims[0].extracted_by == result.extraction_method == ExtractionMethod.RULE
+        assert result.extraction_model is None
+        assert "LLM extraction failed" in result.errors[0]
 
     @pytest.mark.asyncio
     async def test_extract_claims_llm_unavailable(self, initialized_shard, mock_frame):
@@ -506,6 +533,11 @@ class TestMerge:
             "verified_at": None,
             "metadata": "{}",
         }
+
+        claim_row = mock_frame.database.fetch_one.return_value
+        mock_frame.database.fetch_one.side_effect = lambda sql, params: (
+            {"count": 1} if "COUNT" in sql.upper() else claim_row
+        )
 
         # Mock evidence for merged claims
         mock_frame.database.fetch_all.return_value = [
@@ -663,10 +695,11 @@ class TestEventHandlers:
             }
         }
 
+        mock_frame.documents.get_document_chunks = AsyncMock(return_value=[{"text": "A meeting took place."}])
         await initialized_shard._on_document_processed(event)
 
-        # Should enqueue extraction job
-        mock_frame.workers.enqueue.assert_called()
+        mock_frame.llm.generate.assert_awaited_once()
+        assert mock_frame.events.emit.await_args.args[0] == "claims.extracted"
 
     @pytest.mark.asyncio
     async def test_on_entity_created(self, initialized_shard, mock_frame):

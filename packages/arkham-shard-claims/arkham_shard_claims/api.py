@@ -428,10 +428,11 @@ async def extract_claims_from_document(request: Request, document_id: str):
 
     # Fetch document chunks to get text content
     chunks = await db.fetch_all(
-        """SELECT text FROM arkham_frame.chunks
-           WHERE document_id = :doc_id
-           ORDER BY chunk_index""",
-        {"doc_id": document_id}
+        """SELECT c.text FROM arkham_frame.chunks c
+           JOIN arkham_frame.documents d ON d.id = c.document_id
+           WHERE d.id = :doc_id AND d.tenant_id = :tenant_id
+           ORDER BY c.chunk_index""",
+        {"doc_id": document_id, "tenant_id": str(shard.get_tenant_id())}
     )
 
     if not chunks:

@@ -61,7 +61,7 @@ class TestGraphShardInitialization:
 
         entities_service = MagicMock()
         documents_service = MagicMock()
-        db_service = MagicMock()
+        db_service = AsyncMock()
 
         def get_service(name):
             services = {

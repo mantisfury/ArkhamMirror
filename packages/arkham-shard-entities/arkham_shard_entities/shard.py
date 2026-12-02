@@ -1,6 +1,9 @@
 """Entities Shard - Entity Browser and Management."""
 
+import asyncio
 import json
+from uuid import NAMESPACE_URL, uuid4, uuid5
+from sqlalchemy import text
 import logging
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -56,7 +59,6 @@ class EntitiesShard(ArkhamShard):
         self._entity_service = None
 
         # Cache for entities
-        self._entity_cache: Dict[str, Entity] = {}
 
     async def initialize(self, frame) -> None:
         """
@@ -121,7 +123,6 @@ class EntitiesShard(ArkhamShard):
             await self._event_bus.unsubscribe("parse.relationships.extracted", self._on_relationships_extracted)
 
         # Clear caches
-        self._entity_cache.clear()
 
         # Clear service references
         self._db = None
@@ -176,6 +177,8 @@ class EntitiesShard(ArkhamShard):
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
             )
         """)
+
+        await self._db.execute("ALTER TABLE arkham_entity_mentions ADD COLUMN IF NOT EXISTS page_number INTEGER")
 
         # Create relationships table
         await self._db.execute("""
@@ -248,7 +251,7 @@ class EntitiesShard(ArkhamShard):
                 FOREACH tbl IN ARRAY tables_to_update LOOP
                     IF NOT EXISTS (
                         SELECT 1 FROM information_schema.columns
-                        WHERE table_schema = 'public'
+                        WHERE table_schema = current_schema()
                         AND table_name = tbl
                         AND column_name = 'tenant_id'
                     ) THEN
@@ -435,197 +438,117 @@ class EntitiesShard(ArkhamShard):
     # --- Event Handlers ---
 
     async def _on_entity_extracted(self, event: dict):
-        """
-        Handle entity extraction event from parse shard.
-
-        Populates arkham_entities and arkham_entity_mentions tables.
-        Applies smart filtering to remove noise/garbage entities.
-
-        Args:
-            event: Event data with document_id and entities list
-        """
-        import uuid
-
-        # EventBus wraps events with payload
         payload = event.get("payload", event)
-        document_id = payload.get("document_id")
-        entities = payload.get("entities", [])
-
-        if not document_id or not entities:
-            logger.debug(f"No document_id or entities in event: {event}")
-            return
-
-        if not self._db:
-            logger.warning("Database not available for entity storage")
-            return
-
-        # Filter entities before processing
-        original_count = len(entities)
-        filtered_entities = [
-            e for e in entities
-            if self._is_valid_entity(e.get("text", "").strip(), e.get("entity_type", "OTHER"))
-        ]
-        filtered_count = original_count - len(filtered_entities)
-
-        if filtered_count > 0:
-            logger.info(f"Filtered {filtered_count}/{original_count} noise entities for document {document_id}")
-
-        logger.info(f"Processing {len(filtered_entities)} entities for document {document_id}")
-
-        for entity_data in filtered_entities:
-            try:
-                entity_text = entity_data.get("text", "").strip()
-                entity_type = entity_data.get("entity_type", "OTHER")
-
-                if not entity_text:
-                    continue
-
-                # Check if entity already exists (case-insensitive match)
-                existing = await self._db.fetch_one(
-                    """
-                    SELECT id, name, document_ids FROM arkham_entities
-                    WHERE LOWER(name) = LOWER(:name) AND entity_type = :entity_type
-                    """,
-                    {"name": entity_text, "entity_type": entity_type}
-                )
-
-                if existing:
-                    entity_id = existing["id"]
-                    # Update document_ids if not already present
-                    doc_ids = self._parse_jsonb(existing["document_ids"], [])
-                    if document_id not in doc_ids:
-                        doc_ids.append(document_id)
-                        await self._db.execute(
-                            """
-                            UPDATE arkham_entities
-                            SET document_ids = :doc_ids, mention_count = mention_count + 1, updated_at = CURRENT_TIMESTAMP
-                            WHERE id = :id
-                            """,
-                            {"id": entity_id, "doc_ids": json.dumps(doc_ids)}
-                        )
-                else:
-                    # Create new entity
-                    entity_id = str(uuid.uuid4())
-                    await self._db.execute(
-                        """
-                        INSERT INTO arkham_entities (id, name, entity_type, document_ids, mention_count, created_at, updated_at)
-                        VALUES (:id, :name, :entity_type, :doc_ids, 1, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-                        """,
-                        {
-                            "id": entity_id,
-                            "name": entity_text,
-                            "entity_type": entity_type,
-                            "doc_ids": json.dumps([document_id]),
-                        }
-                    )
-
-                # Create mention record
-                mention_id = str(uuid.uuid4())
-                await self._db.execute(
-                    """
-                    INSERT INTO arkham_entity_mentions (id, entity_id, document_id, mention_text, confidence, start_offset, end_offset, created_at)
-                    VALUES (:id, :entity_id, :doc_id, :text, :conf, :start, :end, CURRENT_TIMESTAMP)
-                    """,
-                    {
-                        "id": mention_id,
-                        "entity_id": entity_id,
-                        "doc_id": document_id,
-                        "text": entity_text,
-                        "conf": entity_data.get("confidence", 0.85),
-                        "start": entity_data.get("start_offset", 0),
-                        "end": entity_data.get("end_offset", 0),
-                    }
-                )
-
-            except Exception as e:
-                logger.error(f"Failed to store entity '{entity_data.get('text', 'unknown')}': {e}")
-
-        logger.info(f"Stored {len(entities)} entities and mentions for document {document_id}")
+        if self._db and payload.get("document_id") and "entities" in payload:
+            await asyncio.to_thread(self._store_extraction, payload, self._store_mentions)
 
     async def _on_relationships_extracted(self, event: dict):
-        """
-        Handle relationship extraction event from parse shard.
-
-        Populates arkham_entity_relationships table.
-
-        Args:
-            event: Event data with document_id and relationships list
-        """
-        import uuid
-
-        # EventBus wraps events with payload
         payload = event.get("payload", event)
-        document_id = payload.get("document_id")
-        relationships = payload.get("relationships", [])
+        if self._db and payload.get("document_id") and "relationships" in payload:
+            await asyncio.to_thread(self._store_extraction, payload, self._store_relationships)
 
-        if not document_id or not relationships:
-            return
+    def _store_extraction(self, payload, store):
+        """Attribute a worker result only to the recorded owner of its source file."""
+        with self._db._engine.begin() as conn:
+            document = str(payload["document_id"])
+            owner = conn.execute(text("""
+                SELECT tenant_id FROM arkham_frame.documents WHERE id = :id FOR SHARE
+            """), {"id": document}).scalar()
+            if owner is None:
+                return
+            for identity in (payload.get("tenant_id"), self.get_tenant_id_or_none()):
+                if identity is not None and str(identity) != str(owner):
+                    return
+            params = {"tenant": str(owner), "document": document}
+            # Serialize name matching across documents from the same organization.
+            conn.execute(text("SELECT pg_advisory_xact_lock(hashtext(:tenant))"), params)
+            store(conn, params, payload)
 
-        if not self._db:
-            logger.warning("Database not available for relationship storage")
-            return
+    def _store_mentions(self, conn, params, payload):
+        affected = set()
+        if payload.get("complete") is True:
+            old = conn.execute(text("""
+                DELETE FROM arkham_entity_mentions
+                WHERE document_id = :document AND tenant_id = :tenant AND page_number IS NOT NULL
+                RETURNING entity_id
+            """), params)
+            affected.update(old.scalars())
 
-        logger.info(f"Processing {len(relationships)} relationships for document {document_id}")
+        for entry in payload["entities"]:
+            name = entry.get("text", "").strip()
+            kind = entry.get("entity_type", "OTHER")
+            if not self._is_valid_entity(name, kind):
+                continue
+            args = {**params, "name": name, "kind": kind}
+            entity = conn.execute(text("""
+                SELECT COALESCE(canonical_id, id) FROM arkham_entities
+                WHERE tenant_id = :tenant AND lower(name) = lower(:name) AND entity_type = :kind
+                ORDER BY id LIMIT 1
+            """), args).scalar()
+            if not entity:
+                entity = str(uuid4())
+                conn.execute(text("""
+                    INSERT INTO arkham_entities (id, tenant_id, name, entity_type)
+                    VALUES (:entity, :tenant, :name, :kind)
+                """), {**args, "entity": entity})
+            start = entry.get("start_offset", 0)
+            end = entry.get("end_offset", 0)
+            page = entry.get("page_number") or 0
+            identity = [params["tenant"], params["document"], page, start, end, name, kind]
+            mention = str(uuid5(NAMESPACE_URL, json.dumps(identity)))
+            conn.execute(text("""
+                INSERT INTO arkham_entity_mentions
+                    (id, tenant_id, entity_id, document_id, mention_text, confidence, start_offset, end_offset, page_number)
+                SELECT :mention, :tenant, id, :document, :name, :confidence, :start, :end, :page
+                FROM arkham_entities WHERE id = :entity AND tenant_id = :tenant
+                ON CONFLICT (id) DO NOTHING
+            """), {**args, "entity": entity, "mention": mention, "start": start, "end": end,
+                   "page": page, "confidence": entry.get("confidence", 0.85)})
+            affected.add(entity)
+        for entity in affected:
+            self._refresh_mentions(conn, params["tenant"], entity)
 
-        for rel_data in relationships:
-            try:
-                source_text = rel_data.get("source_entity", "").strip()
-                target_text = rel_data.get("target_entity", "").strip()
-                rel_type = rel_data.get("relation_type", "RELATED_TO")
+    @staticmethod
+    def _refresh_mentions(conn, tenant, entity):
+        conn.execute(text("""
+            UPDATE arkham_entities SET
+                (mention_count, document_ids) = (
+                    SELECT count(*), COALESCE(jsonb_agg(DISTINCT document_id), '[]'::jsonb)
+                    FROM arkham_entity_mentions WHERE entity_id = :entity AND tenant_id = :tenant
+                ), updated_at = CURRENT_TIMESTAMP
+            WHERE id = :entity AND tenant_id = :tenant
+        """), {"entity": entity, "tenant": tenant})
 
-                if not source_text or not target_text:
-                    continue
-
-                # Find source entity ID by name
-                source_row = await self._db.fetch_one(
-                    "SELECT id FROM arkham_entities WHERE LOWER(name) = LOWER(:name)",
-                    {"name": source_text}
-                )
-                # Find target entity ID by name
-                target_row = await self._db.fetch_one(
-                    "SELECT id FROM arkham_entities WHERE LOWER(name) = LOWER(:name)",
-                    {"name": target_text}
-                )
-
-                if not source_row or not target_row:
-                    logger.debug(f"Could not find entities for relationship: {source_text} -> {target_text}")
-                    continue
-
-                source_id = source_row["id"]
-                target_id = target_row["id"]
-
-                # Check if relationship already exists
-                existing = await self._db.fetch_one(
-                    """
-                    SELECT id FROM arkham_entity_relationships
-                    WHERE source_id = :src AND target_id = :tgt AND relationship_type = :rel_type
-                    """,
-                    {"src": source_id, "tgt": target_id, "rel_type": rel_type}
-                )
-
-                if not existing:
-                    rel_id = str(uuid.uuid4())
-                    metadata = {"document_id": document_id, "evidence": rel_data.get("evidence_text")}
-                    await self._db.execute(
-                        """
-                        INSERT INTO arkham_entity_relationships
-                        (id, source_id, target_id, relationship_type, confidence, metadata, created_at, updated_at)
-                        VALUES (:id, :src, :tgt, :rel_type, :conf, :meta, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
-                        """,
-                        {
-                            "id": rel_id,
-                            "src": source_id,
-                            "tgt": target_id,
-                            "rel_type": rel_type,
-                            "conf": rel_data.get("confidence", 0.5),
-                            "meta": json.dumps(metadata),
-                        }
-                    )
-
-            except Exception as e:
-                logger.error(f"Failed to store relationship: {e}")
-
-        logger.info(f"Stored relationships for document {document_id}")
+    def _store_relationships(self, conn, params, payload):
+        if payload.get("complete") is True:
+            conn.execute(text("""
+                DELETE FROM arkham_entity_relationships
+                WHERE tenant_id = :tenant AND metadata->>'parser_document_id' = :document
+            """), params)
+        by_name = {}
+        for row in conn.execute(text("""
+            SELECT DISTINCT mention_text, entity_id FROM arkham_entity_mentions
+            WHERE tenant_id = :tenant AND document_id = :document
+        """), params):
+            by_name.setdefault(row.mention_text.casefold(), set()).add(row.entity_id)
+        for entry in payload["relationships"]:
+            sources = by_name.get(entry.get("source_entity", "").strip().casefold(), set())
+            targets = by_name.get(entry.get("target_entity", "").strip().casefold(), set())
+            if len(sources) != 1 or len(targets) != 1 or sources == targets:
+                continue
+            source, target = next(iter(sources)), next(iter(targets))
+            kind = entry.get("relation_type", "RELATED_TO")
+            identity = [params["tenant"], params["document"], source, target, kind]
+            metadata = {"document_id": params["document"], "parser_document_id": params["document"],
+                        "evidence": entry.get("evidence_text")}
+            conn.execute(text("""
+                INSERT INTO arkham_entity_relationships
+                    (id, tenant_id, source_id, target_id, relationship_type, confidence, metadata)
+                VALUES (:id, :tenant, :source, :target, :kind, :confidence, :metadata)
+                ON CONFLICT (id) DO NOTHING
+            """), {**params, "id": str(uuid5(NAMESPACE_URL, json.dumps(identity))), "source": source,
+                   "target": target, "kind": kind, "confidence": entry.get("confidence", 0.5),
+                   "metadata": json.dumps(metadata)})
 
     # --- Public API for other shards (via Frame) ---
 
@@ -660,11 +583,8 @@ class EntitiesShard(ArkhamShard):
         query = "SELECT * FROM arkham_entities WHERE 1=1"
         params: Dict[str, Any] = {}
 
-        # Add tenant filtering if tenant context is available
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            query += " AND tenant_id = :tenant_id"
-            params["tenant_id"] = str(tenant_id)
+        query += " AND tenant_id = :tenant_id"
+        params["tenant_id"] = str(self.get_tenant_id())
 
         # Filter out merged entities by default
         if not show_merged:
@@ -689,10 +609,6 @@ class EntitiesShard(ArkhamShard):
         rows = await self._db.fetch_all(query, params)
 
         entities = [self._row_to_entity(row) for row in rows]
-
-        # Update cache
-        for entity in entities:
-            self._entity_cache[entity.id] = entity
 
         return entities
 
@@ -719,11 +635,8 @@ class EntitiesShard(ArkhamShard):
         query = "SELECT COUNT(*) as count FROM arkham_entities WHERE 1=1"
         params: Dict[str, Any] = {}
 
-        # Add tenant filtering if tenant context is available
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            query += " AND tenant_id = :tenant_id"
-            params["tenant_id"] = str(tenant_id)
+        query += " AND tenant_id = :tenant_id"
+        params["tenant_id"] = str(self.get_tenant_id())
 
         # Filter out merged entities by default
         if not show_merged:
@@ -752,30 +665,6 @@ class EntitiesShard(ArkhamShard):
         Returns:
             Entity object or None if not found
         """
-        # Check cache first
-        if entity_id in self._entity_cache:
-            return self._entity_cache[entity_id]
-
-        # Use Frame's EntityService if available
-        if self._entity_service:
-            try:
-                fe = await self._entity_service.get_entity(entity_id)
-                entity = Entity(
-                    id=fe.id,
-                    name=fe.text,
-                    entity_type=EntityType(fe.entity_type.value) if hasattr(fe.entity_type, 'value') else EntityType.OTHER,
-                    canonical_id=fe.canonical_id,
-                    aliases=[],
-                    metadata=fe.metadata or {},
-                    created_at=fe.created_at,
-                    updated_at=fe.created_at,
-                )
-                self._entity_cache[entity_id] = entity
-                return entity
-            except Exception:
-                return None
-
-        # Fallback to direct DB query
         if not self._db:
             raise RuntimeError("Entities Shard not initialized")
 
@@ -783,17 +672,13 @@ class EntitiesShard(ArkhamShard):
         query = "SELECT * FROM arkham_entities WHERE id = :id"
         params: Dict[str, Any] = {"id": entity_id}
 
-        # Add tenant filtering if tenant context is available
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            query += " AND tenant_id = :tenant_id"
-            params["tenant_id"] = str(tenant_id)
+        query += " AND tenant_id = :tenant_id"
+        params["tenant_id"] = str(self.get_tenant_id())
 
         row = await self._db.fetch_one(query, params)
 
         if row:
             entity = self._row_to_entity(row)
-            self._entity_cache[entity_id] = entity
             return entity
 
         return None
@@ -818,11 +703,8 @@ class EntitiesShard(ArkhamShard):
         """
         params: Dict[str, Any] = {"entity_id": entity_id}
 
-        # Add tenant filtering if tenant context is available
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            query += " AND tenant_id = :tenant_id"
-            params["tenant_id"] = str(tenant_id)
+        query += " AND tenant_id = :tenant_id"
+        params["tenant_id"] = str(self.get_tenant_id())
 
         query += " ORDER BY created_at DESC"
 
@@ -862,16 +744,13 @@ class EntitiesShard(ArkhamShard):
                    e.metadata, e.mention_count, e.created_at, e.updated_at,
                    em.mention_text, em.confidence, em.start_offset, em.end_offset
             FROM arkham_entities e
-            INNER JOIN arkham_entity_mentions em ON e.id = em.entity_id
+            INNER JOIN arkham_entity_mentions em ON e.id = em.entity_id AND e.tenant_id = em.tenant_id
             WHERE em.document_id = :document_id
         """
         params: Dict[str, Any] = {"document_id": document_id}
 
-        # Add tenant filtering if tenant context is available
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            query += " AND e.tenant_id = :tenant_id"
-            params["tenant_id"] = str(tenant_id)
+        query += " AND e.tenant_id = :tenant_id"
+        params["tenant_id"] = str(self.get_tenant_id())
 
         query += " ORDER BY em.confidence DESC, e.name"
 
@@ -904,120 +783,113 @@ class EntitiesShard(ArkhamShard):
 
         return list(entities_map.values())
 
-    async def merge_entities(
-        self, source_id: str, target_id: str
-    ) -> Dict[str, Any]:
-        """
-        Merge source entity into target entity.
+    async def update_entity(self, entity_id: str, updates: dict) -> Optional[Entity]:
+        params = {"id": entity_id, "tenant": str(self.get_tenant_id())}
+        assignments = []
+        for field in ("name", "entity_type", "metadata", "aliases"):
+            if field in updates:
+                value = updates[field]
+                params[field] = json.dumps(value) if field in ("aliases", "metadata") else value
+                assignments.append(f"{field} = :{field}")
+        if assignments:
+            await self._db.execute(
+                "UPDATE arkham_entities SET " + ", ".join(assignments) +
+                ", updated_at = NOW() WHERE tenant_id = :tenant AND id = :id",
+                params,
+            )
+        return await self.get_entity(entity_id)
 
-        Args:
-            source_id: ID of entity to merge (will be marked as merged)
-            target_id: ID of canonical entity to merge into
+    async def delete_entity(self, entity_id: str) -> bool:
+        params = {"id": entity_id, "tenant": str(self.get_tenant_id())}
+        with self._db._engine.begin() as conn:
+            conn.execute(text("SELECT pg_advisory_xact_lock(hashtext(:tenant))"), params)
+            conn.execute(text("""
+                DELETE FROM arkham_entity_relationships
+                WHERE tenant_id = :tenant AND (source_id = :id OR target_id = :id)
+            """), params)
+            conn.execute(text("""
+                DELETE FROM arkham_entity_mentions WHERE tenant_id = :tenant AND entity_id = :id
+            """), params)
+            conn.execute(text("""
+                UPDATE arkham_entities SET canonical_id = NULL
+                WHERE tenant_id = :tenant AND canonical_id = :id
+            """), params)
+            result = conn.execute(text("""
+                DELETE FROM arkham_entities WHERE tenant_id = :tenant AND id = :id
+            """), params)
+            return result.rowcount == 1
 
-        Returns:
-            Updated canonical entity dict
-        """
-        # Use Frame's EntityService if available
-        if self._entity_service:
-            try:
-                # Link source to target (marks source as merged)
-                await self._entity_service.link_to_canonical(source_id, target_id)
+    async def merge_entities(self, source_id: str, target_id: str) -> Dict[str, Any]:
+        target = await self.merge_entity_group([source_id], target_id)
+        return {"id": target.id, "name": target.name, "entity_type": target.entity_type.value,
+                "mention_count": target.mention_count}
 
-                # Clear cache
-                if source_id in self._entity_cache:
-                    del self._entity_cache[source_id]
-                if target_id in self._entity_cache:
-                    del self._entity_cache[target_id]
-
-                # Publish event
-                if self._event_bus:
-                    await self._event_bus.emit("entities.entity.merged", {
-                        "source_id": source_id,
-                        "target_id": target_id,
-                    }, source="entities-shard")
-
-                # Return updated canonical entity
-                target = await self.get_entity(target_id)
-                return {
-                    "id": target.id,
-                    "name": target.name,
-                    "entity_type": target.entity_type.value,
-                    "mention_count": 0,
-                } if target else {}
-
-            except Exception as e:
-                logger.error(f"Failed to merge entities via EntityService: {e}")
-                # Fall through to direct DB method
-
-        # Fallback to direct DB query
+    async def merge_entity_group(self, entity_ids, canonical_id, canonical_name=None):
+        """Merge one group atomically, so a missing source cannot leave a partial merge."""
         if not self._db:
             raise RuntimeError("Entities Shard not initialized")
+        sources = sorted(set(entity_ids) - {canonical_id})
+        params = {"tenant": str(self.get_tenant_id()), "target": canonical_id, "ids": sources + [canonical_id]}
+        with self._db._engine.begin() as conn:
+            conn.execute(text("SELECT pg_advisory_xact_lock(hashtext(:tenant))"), params)
+            rows = conn.execute(text("""
+                SELECT id, name, aliases, canonical_id FROM arkham_entities
+                WHERE tenant_id = :tenant AND id = ANY(:ids) FOR UPDATE
+            """), params).all()
+            if len(rows) != len(params["ids"]):
+                raise LookupError("Entity not found")
+            if any(row.canonical_id and row.canonical_id != canonical_id for row in rows):
+                raise ValueError("Choose an active canonical entity")
+            target = next(row for row in rows if row.id == canonical_id)
+            name = canonical_name or target.name
+            aliases = {row.name for row in rows}
+            for row in rows:
+                aliases.update(self._parse_jsonb(row.aliases, []))
+            aliases.discard(name)
+            conn.execute(text("""
+                UPDATE arkham_entities SET name = :name, aliases = :aliases
+                WHERE tenant_id = :tenant AND id = :target
+            """), {**params, "name": name, "aliases": json.dumps(sorted(aliases))})
+            params["ids"] = sources
+            conn.execute(text("""
+                UPDATE arkham_entities SET canonical_id = :target, updated_at = NOW()
+                WHERE tenant_id = :tenant AND (id = ANY(:ids) OR canonical_id = ANY(:ids))
+            """), params)
+            conn.execute(text("""
+                UPDATE arkham_entity_mentions SET entity_id = :target
+                WHERE tenant_id = :tenant AND entity_id = ANY(:ids)
+            """), params)
+            conn.execute(text("""
+                UPDATE arkham_entity_relationships SET
+                    source_id = CASE WHEN source_id = ANY(:ids) THEN :target ELSE source_id END,
+                    target_id = CASE WHEN target_id = ANY(:ids) THEN :target ELSE target_id END
+                WHERE tenant_id = :tenant AND (source_id = ANY(:ids) OR target_id = ANY(:ids))
+            """), params)
+            for entity in sources + [canonical_id]:
+                self._refresh_mentions(conn, params["tenant"], entity)
 
-        # Mark source entity as merged into target
-        await self._db.execute(
-            """
-            UPDATE arkham_entities
-            SET canonical_id = :target_id, updated_at = :updated_at
-            WHERE id = :source_id
-            """,
-            {
-                "source_id": source_id,
-                "target_id": target_id,
-                "updated_at": datetime.utcnow(),
-            }
-        )
-
-        # Update mentions to point to canonical entity
-        await self._db.execute(
-            """
-            UPDATE arkham_entity_mentions
-            SET entity_id = :target_id
-            WHERE entity_id = :source_id
-            """,
-            {"source_id": source_id, "target_id": target_id}
-        )
-
-        # Recalculate mention count for target
-        count_row = await self._db.fetch_one(
-            """
-            SELECT COUNT(*) as count FROM arkham_entity_mentions
-            WHERE entity_id = :target_id
-            """,
-            {"target_id": target_id}
-        )
-        mention_count = count_row["count"] if count_row else 0
-
-        await self._db.execute(
-            """
-            UPDATE arkham_entities
-            SET mention_count = :count, updated_at = :updated_at
-            WHERE id = :target_id
-            """,
-            {"target_id": target_id, "count": mention_count, "updated_at": datetime.utcnow()}
-        )
-
-        # Clear cache
-        if source_id in self._entity_cache:
-            del self._entity_cache[source_id]
-        if target_id in self._entity_cache:
-            del self._entity_cache[target_id]
-
-        # Publish event
+        target = await self.get_entity(canonical_id)
         if self._event_bus:
-            await self._event_bus.emit("entities.entity.merged", {
-                "source_id": source_id,
-                "target_id": target_id,
-                "mention_count": mention_count,
-            })
+            for source in sources:
+                await self._event_bus.emit("entities.entity.merged", {
+                    "source_id": source, "target_id": canonical_id, "mention_count": target.mention_count,
+                }, source=self.name)
+        return target
 
-        # Return updated canonical entity
-        target = await self.get_entity(target_id)
-        return {
-            "id": target.id,
-            "name": target.name,
-            "entity_type": target.entity_type.value,
-            "mention_count": mention_count,
-        } if target else {}
+    async def delete_relationship(self, relationship_id):
+        return await self._db.execute_affected(
+            "DELETE FROM arkham_entity_relationships WHERE id = :id AND tenant_id = :tenant",
+            {"id": relationship_id, "tenant": str(self.get_tenant_id())},
+        ) == 1
+
+    async def get_relationship_stats(self):
+        rows = await self._db.fetch_all(
+            """SELECT relationship_type, COUNT(*) AS total FROM arkham_entity_relationships
+               WHERE tenant_id = :tenant GROUP BY relationship_type""",
+            {"tenant": str(self.get_tenant_id())},
+        )
+        by_type = {row["relationship_type"]: row["total"] for row in rows}
+        return {"total": sum(by_type.values()), "by_type": by_type}
 
     async def get_entity_stats(self) -> Dict[str, Any]:
         """
@@ -1026,15 +898,6 @@ class EntitiesShard(ArkhamShard):
         Returns:
             Dict with counts by entity type
         """
-        # Use Frame's EntityService if available
-        if self._entity_service:
-            service_stats = await self._entity_service.get_stats()
-            # Convert to expected format
-            stats = service_stats.get("entities_by_type", {})
-            stats["TOTAL"] = service_stats.get("total_entities", 0)
-            return stats
-
-        # Fallback to direct DB query
         if not self._db:
             raise RuntimeError("Entities Shard not initialized")
 
@@ -1046,11 +909,8 @@ class EntitiesShard(ArkhamShard):
         """
         params: Dict[str, Any] = {}
 
-        # Add tenant filtering if tenant context is available
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            query += " AND tenant_id = :tenant_id"
-            params["tenant_id"] = str(tenant_id)
+        query += " AND tenant_id = :tenant_id"
+        params["tenant_id"] = str(self.get_tenant_id())
 
         query += " GROUP BY entity_type ORDER BY count DESC"
 
@@ -1094,14 +954,17 @@ class EntitiesShard(ArkhamShard):
         import uuid
         relationship_id = str(uuid.uuid4())
 
-        await self._db.execute(
+        affected = await self._db.execute_affected(
             """
             INSERT INTO arkham_entity_relationships
-            (id, source_id, target_id, relationship_type, confidence, metadata)
-            VALUES (:id, :source_id, :target_id, :relationship_type, :confidence, :metadata)
+            (id, tenant_id, source_id, target_id, relationship_type, confidence, metadata)
+            SELECT :id, s.tenant_id, s.id, t.id, :relationship_type, :confidence, :metadata
+            FROM arkham_entities s JOIN arkham_entities t ON t.tenant_id = s.tenant_id
+            WHERE s.tenant_id = :tenant AND s.id = :source_id AND t.id = :target_id
             """,
             {
                 "id": relationship_id,
+                "tenant": str(self.get_tenant_id()),
                 "source_id": source_id,
                 "target_id": target_id,
                 "relationship_type": relationship_type,
@@ -1109,6 +972,9 @@ class EntitiesShard(ArkhamShard):
                 "metadata": json.dumps(metadata or {}),
             }
         )
+
+        if not affected:
+            raise LookupError("Entity not found")
 
         # Publish event
         if self._event_bus:
@@ -1121,6 +987,7 @@ class EntitiesShard(ArkhamShard):
 
         return {
             "id": relationship_id,
+            "created_at": datetime.utcnow().isoformat(),
             "source_id": source_id,
             "target_id": target_id,
             "relationship_type": relationship_type,
@@ -1153,17 +1020,14 @@ class EntitiesShard(ArkhamShard):
                    s.name as source_name, s.entity_type as source_type,
                    t.name as target_name, t.entity_type as target_type
             FROM arkham_entity_relationships r
-            LEFT JOIN arkham_entities s ON r.source_id = s.id
-            LEFT JOIN arkham_entities t ON r.target_id = t.id
+            LEFT JOIN arkham_entities s ON r.source_id = s.id AND r.tenant_id = s.tenant_id
+            LEFT JOIN arkham_entities t ON r.target_id = t.id AND r.tenant_id = t.tenant_id
             WHERE 1=1
         """
         params: Dict[str, Any] = {}
 
-        # Add tenant filtering if tenant context is available
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            query += " AND r.tenant_id = :tenant_id"
-            params["tenant_id"] = str(tenant_id)
+        query += " AND r.tenant_id = :tenant_id"
+        params["tenant_id"] = str(self.get_tenant_id())
 
         if relationship_type:
             query += " AND r.relationship_type = :rel_type"
@@ -1226,17 +1090,14 @@ class EntitiesShard(ArkhamShard):
                    s.name as source_name, s.entity_type as source_type,
                    t.name as target_name, t.entity_type as target_type
             FROM arkham_entity_relationships r
-            LEFT JOIN arkham_entities s ON r.source_id = s.id
-            LEFT JOIN arkham_entities t ON r.target_id = t.id
+            LEFT JOIN arkham_entities s ON r.source_id = s.id AND r.tenant_id = s.tenant_id
+            LEFT JOIN arkham_entities t ON r.target_id = t.id AND r.tenant_id = t.tenant_id
             WHERE {where_clause}
         """
         params: Dict[str, Any] = {"entity_id": entity_id}
 
-        # Add tenant filtering if tenant context is available
-        tenant_id = self.get_tenant_id_or_none()
-        if tenant_id:
-            query += " AND r.tenant_id = :tenant_id"
-            params["tenant_id"] = str(tenant_id)
+        query += " AND r.tenant_id = :tenant_id"
+        params["tenant_id"] = str(self.get_tenant_id())
 
         if relationship_type:
             query += " AND r.relationship_type = :rel_type"

@@ -38,14 +38,18 @@ class TestGraphBuilding:
     @pytest.mark.asyncio
     async def test_build_basic_graph(self):
         """Test building a basic graph."""
-        builder = GraphBuilder()
+        entities = MagicMock()
+        entities.list_entities = AsyncMock(return_value=[
+            {"id": "one", "name": "One"}, {"id": "two", "name": "Two"},
+        ])
+        builder = GraphBuilder(entities_service=entities)
 
         graph = await builder.build_graph(project_id="proj1")
 
         assert graph.project_id == "proj1"
         assert isinstance(graph.nodes, list)
         assert isinstance(graph.edges, list)
-        assert len(graph.nodes) > 0
+        assert {node.id for node in graph.nodes} == {"one", "two"}
         assert graph.metadata["min_co_occurrence"] == 1
 
     @pytest.mark.asyncio
