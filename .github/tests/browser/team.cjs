@@ -143,8 +143,18 @@ async function exercise(browser) {
   for (const privateText of ['Receipt confirmed', 'team-note.txt', 'marigold delivery', 'Case A']) {
     assert.ok(!remaining.includes(privateText), 'Revoked case remained on screen');
   }
+  await button(viewer, 'Change password').click();
+  await label(viewer, 'New password').fill(password);
+  await label(viewer, 'Confirm new password').fill(password);
+  const [changed] = await Promise.all([
+    viewer.waitForResponse(r => r.request().method() === 'PATCH' &&
+      new URL(r.url()).pathname === '/api/auth/users/me'),
+    button(viewer, 'Save password and sign out').click(),
+  ]);
+  assert.ok(changed.ok(), 'Password update failed');
+  await button(viewer, 'Sign In').waitFor();
   assert.deepEqual(errors, []);
-  console.log('Owner activation, assignment, delegation, upload, note editing, read-only search and revocation passed.');
+  console.log('Owner activation, assignment, delegation, upload, note editing, read-only search, revocation and password update passed.');
 }
 
 async function main() {

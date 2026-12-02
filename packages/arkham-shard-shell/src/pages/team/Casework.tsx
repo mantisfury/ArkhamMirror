@@ -184,7 +184,7 @@ function Notes({ path, documentId, writable, open }: {
     <h3>{documentId ? 'Document notes' : 'Project notes'}</h3>
     {writable && <>
       <label>{editing ? 'Edit your note' : 'New note'}
-        <textarea autoComplete="off" spellCheck={false} rows={3} value={draft} maxLength={8000} disabled={action.busy}
+        <textarea aria-label={editing ? 'Edit your note' : 'New note'} autoComplete="off" spellCheck={false} rows={3} value={draft} maxLength={8000} disabled={action.busy}
           onChange={e => setDraft(e.target.value)} />
       </label>
       <p>Everyone with access to this project can read the note.</p>

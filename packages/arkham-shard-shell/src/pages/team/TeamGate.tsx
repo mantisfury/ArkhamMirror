@@ -1,9 +1,10 @@
 import { ReactNode, useCallback, useEffect, useState } from 'react';
 import { Link, Navigate, useLocation } from 'react-router-dom';
 import { useAuth } from '../../context/AuthContext';
-import { Project, request, Status, TeamContext, useAction, useTeam } from './api';
+import { Project, request, RequestError, Status, TeamContext, useAction, useTeam } from './api';
 import { Access } from './Access';
 import { Casework } from './Casework';
+import { Password } from './Password';
 import './team.css';
 
 interface Snapshot {
@@ -59,9 +60,13 @@ export function TeamGate({ children }: { children: ReactNode }) {
         setHidden(false);
         clearTimeout(timer);
         if (teamPage || !status.owner) timer = setTimeout(check, 20000);
-      } catch {
+      } catch (error) {
         if (signal.aborted) return;
         clearTimeout(timer);
+        if (error instanceof RequestError && error.status === 401) {
+          logout();
+          return;
+        }
         setSnapshot(undefined);
         setError('Could not verify access. Check your connection or sign in again.');
       }
@@ -106,16 +111,19 @@ function Workspace() {
   const { user, logout } = useAuth();
   const { status, refresh } = useTeam();
   const [manage, setManage] = useState(false);
+  const [changePassword, setChangePassword] = useState(false);
   return <div className="team">
     <header className="team-header">
       <strong>ArkhamMirror <span> / Project teams</span></strong>
       <div className="team-actions">
         {status.owner && status.eligible && <Link to="/projects">Owner workspace</Link>}
         <span>{user?.email} · {status.owner ? 'Installation owner' : status.role}</span>
+        {status.enabled && <button onClick={() => setChangePassword(true)}>Change password</button>}
         <button onClick={logout}>Sign out</button>
       </div>
     </header>
     <main className="team-main">
+      {changePassword && <Password close={() => setChangePassword(false)} />}
       {!status.eligible ? <p role="alert">Project teams require a single organization. Ask the installation owner for help.</p>
         : !status.enabled ? <Enable />
         : <>
@@ -139,7 +147,7 @@ function Enable() {
     <p>Project teams are off. Enabling them permanently changes how other accounts use this installation.</p>
     <ul>
       <li>You keep the owner workspace and manage projects and user accounts there.</li>
-      <li>Other accounts lose access to organization-wide Templates, Letters, Reports and Packets. The underlying records remain.</li>
+      <li>Other accounts must sign in again and lose access to organization-wide Templates, Letters, Reports and Packets. The underlying records remain.</li>
       <li>Administrators can work in all active projects. Analysts need new assignments and viewers need a supervised delegation. Existing project member labels do not grant access.</li>
       <li>There is no switch back to organization-wide sharing. Back up the database, files and configuration first.</li>
     </ul>
