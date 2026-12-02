@@ -11,7 +11,7 @@ const button = (page, name) => page.getByRole('button', { name, exact: true });
 const heading = (page, name) => page.getByRole('heading', { name, exact: true });
 const label = (page, name) => page.getByLabel(name, { exact: true });
 
-async function signIn(browser, role, landing) {
+async function signIn(browser, role, landing, start) {
   // Each account gets a separate browser context and independent storage.
   const page = await browser.newPage({ viewport: { width: 1420, height: 940 } });
   page.setDefaultTimeout(30000);
@@ -34,6 +34,8 @@ async function signIn(browser, role, landing) {
     }
     return route.continue();
   });
+  // Install the analyst's clock before the app starts its session timers.
+  if (start !== undefined) await page.clock.setFixedTime(new Date(start));
   await page.goto(origin + landing);
   await label(page, 'Email').fill(`${role}@example.org`);
   await label(page, 'Password').fill(password);
@@ -58,8 +60,8 @@ async function chooseCase(page, name) {
 
 // Only advance this account's browser clock. The real service must still
 // acknowledge activity and revoke the sign-in at the team's idle lock.
-async function checkIdleLock(page) {
-  const start = Date.now();
+async function checkIdleLock(page, start) {
+  assert.equal(await page.evaluate(() => Date.now()), start);
   await page.clock.setFixedTime(new Date(start + 14 * 60000));
   const keep = button(page, 'Keep working');
   await keep.waitFor();
@@ -110,7 +112,8 @@ async function exercise(browser) {
   await button(admin, 'Assign viewer').click();
   await admin.getByRole('listitem').filter({ hasText: 'viewer@example.org' }).waitFor();
 
-  const analyst = await signIn(browser, 'analyst', '/documents');
+  const start = Date.now();
+  const analyst = await signIn(browser, 'analyst', '/documents', start);
   assert.equal(await label(analyst, 'Open project').inputValue(), '');
   await chooseCase(analyst, 'Case A');
   await button(analyst, 'Upload').click();
@@ -136,7 +139,7 @@ async function exercise(browser) {
   await label(analyst, 'Project').selectOption({ label: 'Case A' });
   await button(analyst, 'Delegate project').click();
   await analyst.getByRole('listitem').filter({ hasText: 'Case A' }).waitFor();
-  await checkIdleLock(analyst);
+  await checkIdleLock(analyst, start);
   await analyst.close();
 
   const viewer = await signIn(browser, 'viewer', '/reports');

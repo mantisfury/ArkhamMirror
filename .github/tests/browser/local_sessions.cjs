@@ -20,6 +20,9 @@ async function check(browser, origin) {
   });
 
   const page = await context.newPage();
+  // Establish one clock before either tab starts its session timers.
+  const start = Date.now();
+  await page.clock.setFixedTime(new Date(start));
   const button = name => page.getByRole('button', { name, exact: true });
   const login = async () => {
     await page.goto(origin + '/projects');
@@ -65,7 +68,7 @@ async function check(browser, origin) {
   await page.getByText('Password updated.', { exact: false }).waitFor();
   await login();
   // Advance the browser clock only. The server remains on real time.
-  const start = Date.now();
+  assert.equal(await page.evaluate(() => Date.now()), start);
   await page.clock.setFixedTime(new Date(start + 14 * 60000));
   await page.getByText(/Save your work now/).waitFor();
   await action('session/activity', () => button('Keep working').click());
